@@ -276,13 +276,21 @@ class ProvenanceConfigurationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runtime = object.__new__(BazelRuntime)
             runtime.execroot = Path(directory)
+            local_host = (
+                "aarch64-apple-darwin"
+                if sys.platform == "darwin"
+                else "x86_64-pc-windows-msvc"
+                if sys.platform == "win32"
+                else "x86_64-unknown-linux-gnu"
+            )
+            rustc_version = f"rustc 1.94.1 (e408947bf) host: {local_host} release: 1.94.1"
             provenance = {
                 "schemaVersion": 6,
                 "rootPackage": "nux-capi",
                 "buildSourceRevision": "revision",
                 "target": TARGET,
                 "profile": "release",
-                "rustc": "rustc 1.94.1 fixture",
+                "rustc": rustc_version,
                 "buildInputsHash": "b" * 64,
                 "contractFingerprint": "c" * 64,
             }
@@ -302,7 +310,7 @@ class ProvenanceConfigurationTests(unittest.TestCase):
                 "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
                 "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
                 "NUX_RUNTIME_BUILD_PROFILE": "release",
-                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_RUSTC_VERSION": rustc_version,
                 "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
             }
             expected_defines = tuple(f"--define={key}={env[key]}" for key in PROVENANCE_KEYS)
@@ -397,7 +405,7 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
             (config_dir / "homelab-cluster.json").write_text("{}")
             (router_dir / "route.py").write_text(
                 "runtime_build_supported = 2\n"
-                "runtime_android_build_supported = 1\n"
+                "runtime_android_build_supported = 2\n"
                 "def runtime_run_compatible(startup): return True\n"
             )
             rustc_version = "rustc 1.94.1 (e408947bf 2026-03-25) host: aarch64-apple-darwin release: 1.94.1"
@@ -469,24 +477,36 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
             runtime = object.__new__(BazelRuntime)
             runtime.startup = ["--nosystem_rc", "--nohome_rc"]
 
-            (router_dir / "route.py").write_text(
-                "runtime_build_supported = 1\n"
-                "def runtime_run_compatible(startup): return True\n"
-            )
-            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True):
-                self.assertFalse(runtime.pool_build_enabled(TARGET))
-                self.assertFalse(runtime.pool_build_enabled("aarch64-apple-ios"))
-
-            (router_dir / "route.py").write_text(
-                "runtime_build_supported = 2\n"
-                "runtime_android_build_supported = 1\n"
-                "def runtime_run_compatible(startup): return True\n"
-            )
-            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True):
-                self.assertTrue(runtime.pool_build_enabled("aarch64-linux-android"))
-                self.assertTrue(runtime.pool_build_enabled("x86_64-linux-android"))
-                for apple_target in ("aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-darwin"):
-                    self.assertFalse(runtime.pool_build_enabled(apple_target))
+            attested_env = {
+                "NUX_RUNTIME_SOURCE_REVISION": "a" * 40,
+                "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
+                "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
+                "NUX_RUNTIME_BUILD_PROFILE": "release",
+                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 (e408947bf) host: aarch64-apple-darwin release: 1.94.1",
+                "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
+            }
+            for version, router_code, expected_unattested, expected_attested in (
+                ("v0", "runtime_build_supported = 1\ndef runtime_run_compatible(startup): return True\n", False, False),
+                ("v1", "runtime_build_supported = 2\nruntime_android_build_supported = 1\ndef runtime_run_compatible(startup): return True\n", True, False),
+                ("v2", "runtime_build_supported = 2\nruntime_android_build_supported = 2\ndef runtime_run_compatible(startup): return True\n", True, True),
+            ):
+                with self.subTest(version=version):
+                    case_home = root / f"home-{version}"
+                    case_router = case_home / ".local/share/nuxie-homelab/rust"
+                    case_config = case_home / ".config/nuxie"
+                    case_router.mkdir(parents=True)
+                    case_config.mkdir(parents=True)
+                    (case_config / "homelab-cluster.json").write_text("{}")
+                    (case_router / "route.py").write_text(router_code)
+                    with patch.object(Path, "home", return_value=case_home), patch.dict(os.environ, {}, clear=True):
+                        self.assertEqual(runtime.pool_build_enabled("aarch64-linux-android"), expected_unattested)
+                        self.assertEqual(runtime.pool_build_enabled("x86_64-linux-android"), expected_unattested)
+                        self.assertEqual(
+                            runtime.pool_build_enabled("aarch64-linux-android", provenance_env=attested_env),
+                            expected_attested,
+                        )
+                        for apple_target in ("aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-darwin"):
+                            self.assertFalse(runtime.pool_build_enabled(apple_target))
 
     def test_pooled_host_platform_must_match_attested_rustc_host(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -503,6 +523,13 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
             # Missing evidence report fails closed.
             with self.assertRaisesRegex(ValueError, "missing evidence report"):
                 verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": darwin_rustc})
+
+            # Unattested builds skip host-platform verification; attested builds without `host:` fail closed.
+            verify_pooled_host_platform(delivered, homelab, {})
+            with self.assertRaisesRegex(ValueError, "must include an attested host triple"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1"})
+            with self.assertRaisesRegex(ValueError, "must include an attested host triple"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_SOURCE_REVISION": "a" * 40})
 
             # Matching macOS and Linux platforms succeed.
             self.write_homelab_report(run_dir, "macos")
@@ -544,7 +571,7 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
             (config_dir / "homelab-cluster.json").write_text("{}")
             (router_dir / "route.py").write_text(
                 "runtime_build_supported = 2\n"
-                "runtime_android_build_supported = 1\n"
+                "runtime_android_build_supported = 2\n"
                 "def runtime_run_compatible(startup): return True\n"
             )
             runtime = object.__new__(BazelRuntime)
@@ -625,6 +652,172 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "executed on 'linux'.*expected platform 'macos'"):
                     runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
 
+    def test_v1_router_and_non_versioned_ndk_handle_provenance_and_fallback_safely(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home"
+            router_dir = home / ".local/share/nuxie-homelab/rust"
+            config_dir = home / ".config/nuxie"
+            router_dir.mkdir(parents=True)
+            config_dir.mkdir(parents=True)
+            (config_dir / "homelab-cluster.json").write_text("{}")
+
+            runtime = object.__new__(BazelRuntime)
+            runtime.root = root
+            runtime.execroot = root / "execroot"
+            runtime.execroot.mkdir()
+            runtime.executable = root / "bazelisk"
+            runtime.executable.touch()
+            runtime.startup = ["--nosystem_rc", "--nohome_rc"]
+            runtime.pool_invocation = "33333333-3333-4333-8333-333333333333"
+
+            darwin_rustc = "rustc 1.94.1 (e408947bf) host: aarch64-apple-darwin release: 1.94.1"
+            linux_rustc = "rustc 1.94.1 (e408947bf) host: x86_64-unknown-linux-gnu release: 1.94.1"
+            darwin_env = {
+                "NUX_RUNTIME_SOURCE_REVISION": "a" * 40,
+                "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
+                "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
+                "NUX_RUNTIME_BUILD_PROFILE": "release",
+                "NUX_RUNTIME_RUSTC_VERSION": darwin_rustc,
+                "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
+            }
+            linux_env = dict(darwin_env, NUX_RUNTIME_RUSTC_VERSION=linux_rustc)
+            darwin_provenance = {
+                "schemaVersion": 6,
+                "rootPackage": "nux-capi",
+                "buildSourceRevision": "a" * 40,
+                "target": TARGET,
+                "profile": "release",
+                "rustc": darwin_rustc,
+                "buildInputsHash": "b" * 64,
+                "contractFingerprint": "c" * 64,
+            }
+            local_so = runtime.execroot / "bazel-out/shipping/libnux_capi.so"
+            local_so.parent.mkdir(parents=True)
+            local_so.write_bytes(self.minimal_elf(provenance=darwin_provenance))
+
+            # 1. v1 router + Darwin-attested provenance on Darwin -> builds locally (never routes to v1).
+            (router_dir / "route.py").write_text(
+                "runtime_build_supported = 2\n"
+                "runtime_android_build_supported = 1\n"
+                "def runtime_run_compatible(startup): return True\n"
+            )
+            invoked = []
+
+            def local_run(argv, **kwargs):
+                invoked.append(argv)
+                if "cquery" in argv:
+                    return SimpleNamespace(returncode=0, stdout="bazel-out/shipping/libnux_capi.so\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(Path, "home", return_value=home), \
+                    patch("tools.bazel_runtime_build._local_platform", return_value="macos"), \
+                    patch.dict(os.environ, darwin_env, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=local_run):
+                runtime.build(LABEL, TARGET, root / "out/v1-local.so")
+            self.assertEqual(len(invoked), 2)
+            for argv in invoked:
+                self.assertEqual(argv[0], str(runtime.executable))
+
+            # 2. v1 router + Linux-attested provenance on Darwin -> fails closed before invoking Bazel.
+            with patch.object(Path, "home", return_value=home), \
+                    patch("tools.bazel_runtime_build._local_platform", return_value="macos"), \
+                    patch.dict(os.environ, linux_env, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "does not match local host 'macos'"):
+                    runtime.build(LABEL, TARGET, root / "out/v1-mismatch.so")
+                mock_run.assert_not_called()
+
+            # 3. Unattested dev build + v1 router -> still allowed to pool.
+            run_dir = root / ".nuxie/homelab/run-dev"
+            pooled_dev = run_dir / "products/libnux_capi.so"
+            pooled_dev.parent.mkdir(parents=True)
+            pooled_dev.write_bytes(self.minimal_elf())
+            dev_invoked = []
+
+            def pooled_dev_run(argv, **kwargs):
+                dev_invoked.append(argv)
+                if "cquery" in argv:
+                    return SimpleNamespace(returncode=0, stdout=str(pooled_dev) + "\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(Path, "home", return_value=home), \
+                    patch.dict(os.environ, {}, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=pooled_dev_run):
+                runtime.build(LABEL, TARGET, root / "out/v1-dev.so")
+            self.assertEqual(len(dev_invoked), 2)
+            self.assertEqual(dev_invoked[0][:3], [sys.executable, "-I", str(router_dir / "route.py")])
+
+            # 4. v2 router + Darwin-attested provenance dispatches to pool even from a Linux caller
+            #    and verifies report.json matches macos; unpacked non-versioned NDK (android-ndk-r29)
+            #    still falls back cleanly to local bazelisk.
+            v2_home = root / "home-v2"
+            v2_router_dir = v2_home / ".local/share/nuxie-homelab/rust"
+            v2_config_dir = v2_home / ".config/nuxie"
+            v2_router_dir.mkdir(parents=True)
+            v2_config_dir.mkdir(parents=True)
+            (v2_config_dir / "homelab-cluster.json").write_text("{}")
+            (v2_router_dir / "route.py").write_text(
+                "runtime_build_supported = 2\n"
+                "runtime_android_build_supported = 2\n"
+                "def runtime_run_compatible(startup): return True\n"
+            )
+            v2_run_dir = root / ".nuxie/homelab/run-v2"
+            v2_delivered = v2_run_dir / "products/libnux_capi.so"
+            v2_delivered.parent.mkdir(parents=True)
+            v2_delivered.write_bytes(self.minimal_elf(provenance=darwin_provenance))
+            self.write_homelab_report(v2_run_dir, "macos")
+            v2_invoked = []
+
+            def v2_pool_run(argv, **kwargs):
+                v2_invoked.append(argv)
+                if "cquery" in argv:
+                    return SimpleNamespace(returncode=0, stdout=str(v2_delivered) + "\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(Path, "home", return_value=v2_home), \
+                    patch("tools.bazel_runtime_build._local_platform", return_value="linux"), \
+                    patch.dict(os.environ, darwin_env, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=v2_pool_run):
+                runtime.build(LABEL, TARGET, root / "out/v2-pooled.so")
+            self.assertEqual(len(v2_invoked), 2)
+            self.assertEqual(v2_invoked[0][:3], [sys.executable, "-I", str(v2_router_dir / "route.py")])
+
+            unpacked_ndk = root / "android-ndk-r29"
+            (unpacked_ndk / "toolchains/llvm/prebuilt/test-host/sysroot").mkdir(parents=True)
+            (unpacked_ndk / "source.properties").write_text("Pkg.Revision = 29.0.14206865\n")
+            ndk_invoked = []
+
+            def ndk_local_run(argv, **kwargs):
+                ndk_invoked.append(argv)
+                if "cquery" in argv:
+                    return SimpleNamespace(returncode=0, stdout="bazel-out/shipping/libnux_capi.so\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            ndk_env = dict(darwin_env, ANDROID_NDK_HOME=str(unpacked_ndk))
+            with patch.object(Path, "home", return_value=v2_home), \
+                    patch("tools.bazel_runtime_build._local_platform", return_value="macos"), \
+                    patch.dict(os.environ, ndk_env, clear=True), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=ndk_local_run):
+                runtime.build(LABEL, TARGET, root / "out/ndk-local.so")
+            self.assertEqual(len(ndk_invoked), 2)
+            for argv in ndk_invoked:
+                self.assertEqual(argv[0], str(runtime.executable))
+
+            # Non-versioned NDK with mismatched attested host OS fails closed before invoking Bazel.
+            ndk_mismatch_env = dict(linux_env, ANDROID_NDK_HOME=str(unpacked_ndk))
+            with patch.object(Path, "home", return_value=v2_home), \
+                    patch("tools.bazel_runtime_build._local_platform", return_value="macos"), \
+                    patch.dict(os.environ, ndk_mismatch_env, clear=True), \
+                    patch("tools.bazel_runtime_build.subprocess.run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "does not match local host 'macos'"):
+                    runtime.build(LABEL, TARGET, root / "out/ndk-mismatch.so")
+                mock_run.assert_not_called()
+
     def test_partial_android_provenance_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -635,7 +828,7 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
                 "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
                 "NUX_RUNTIME_BUILD_PROFILE": "release",
-                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 (e408947bf) host: aarch64-apple-darwin release: 1.94.1",
                 "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
             }
             for missing_key in PROVENANCE_KEYS:
@@ -655,17 +848,29 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                     elf, TARGET, dict(full_env, NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE="other-pkg")
                 )
 
-            # Non-routed build with partial provenance also fails closed.
+            # Short rustc version omitting `host: <triple>` is rejected both directly and pre-dispatch.
+            short_rustc_env = dict(full_env, NUX_RUNTIME_RUSTC_VERSION="rustc 1.94.1")
+            with self.assertRaisesRegex(ValueError, "must include an attested host triple"):
+                verify_android_artifact(elf, TARGET, short_rustc_env)
+
+            # Non-routed build with partial or host-less provenance fails closed before invoking Bazel.
             runtime = object.__new__(BazelRuntime)
             runtime.execroot = root
             source = root / "bazel-out/shipping/libnux_capi.so"
             source.parent.mkdir(parents=True)
             source.write_bytes(self.minimal_elf())
-            runtime.run = lambda command, *args: "" if command == "build" else "bazel-out/shipping/libnux_capi.so\n"
             with patch.dict(os.environ, {"NUX_RUNTIME_SOURCE_REVISION": "a" * 40}, clear=True), \
-                    patch.object(BazelRuntime, "options", return_value=["--platforms=selected"]):
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=selected"]), \
+                    patch("tools.bazel_runtime_build.subprocess.run") as mock_run:
                 with self.assertRaisesRegex(ValueError, "partial Android provenance"):
                     runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
+                mock_run.assert_not_called()
+            with patch.dict(os.environ, short_rustc_env, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=selected"]), \
+                    patch("tools.bazel_runtime_build.subprocess.run") as mock_run:
+                with self.assertRaisesRegex(ValueError, "must include an attested host triple"):
+                    runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
+                mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

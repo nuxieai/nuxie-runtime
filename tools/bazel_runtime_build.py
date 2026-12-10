@@ -78,13 +78,58 @@ def _local_platform():
     return sys.platform
 
 
+def _parse_android_provenance(provenance_env=None):
+    """Validate Android provenance environment variables and extract the attested host OS."""
+    env = provenance_env or {}
+    present = [key for key in PROVENANCE_KEYS if key in env]
+    if not present:
+        return None
+    root_package = env.get("NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE")
+    if root_package and root_package != "nux-capi":
+        raise ValueError(f"unsupported Android distribution root package: {root_package!r}")
+    missing = [key for key in PROVENANCE_KEYS if not env.get(key)]
+    if missing:
+        raise ValueError(
+            f"partial Android provenance environment cannot be verified; missing: {', '.join(missing)}"
+        )
+    rustc_version = env["NUX_RUNTIME_RUSTC_VERSION"]
+    match = re.search(r"\bhost:\s*(\S+)", rustc_version)
+    if match is None:
+        raise ValueError(
+            f"NUX_RUNTIME_RUSTC_VERSION must include an attested host triple ('host: <triple>'): {rustc_version!r}"
+        )
+    host = match.group(1)
+    return {
+        "host": host,
+        "platform": _expected_platform_for_host(host),
+        "env": env,
+    }
+
+
+def _ndk_path_is_pool_compatible(flags=None, env=None):
+    """Pool routers derive the NDK version from the ANDROID_NDK_HOME path basename."""
+    for flag in flags or ():
+        if flag.startswith("--repo_env=ANDROID_NDK_HOME="):
+            ndk_value = flag.split("=", 2)[2]
+            return Path(ndk_value).name == ANDROID_NDK_VERSION
+    if env is not None:
+        ndk_value = env.get("ANDROID_NDK_HOME") or env.get("ANDROID_NDK_ROOT")
+        if ndk_value:
+            return Path(ndk_value).resolve().name == ANDROID_NDK_VERSION
+    return True
+
+
 def verify_pooled_host_platform(selected, homelab_root, provenance_env=None):
     """Fail-closed check that a pooled build executed on the OS attested in NUX_RUNTIME_RUSTC_VERSION."""
     env = provenance_env or {}
+    if not any(key in env for key in PROVENANCE_KEYS):
+        return
     rustc_version = env.get("NUX_RUNTIME_RUSTC_VERSION", "")
     match = re.search(r"\bhost:\s*(\S+)", rustc_version)
     if match is None:
-        return
+        raise ValueError(
+            f"NUX_RUNTIME_RUSTC_VERSION must include an attested host triple ('host: <triple>'): {rustc_version!r}"
+        )
     host = match.group(1)
     expected_platform = _expected_platform_for_host(host)
     resolved = Path(selected).resolve()
@@ -159,17 +204,9 @@ def verify_android_artifact(path, target, provenance_env=None):
         raise ValueError(f"returned Android artifact has no ELF LOAD segments: {path}")
     if total_filesz == 0:
         raise ValueError(f"returned Android artifact has empty ELF LOAD segments: {path}")
-    env = provenance_env or {}
-    present = [key for key in PROVENANCE_KEYS if key in env]
-    if present:
-        root_package = env.get("NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE")
-        if root_package and root_package != "nux-capi":
-            raise ValueError(f"unsupported Android distribution root package: {root_package!r}")
-        missing = [key for key in PROVENANCE_KEYS if not env.get(key)]
-        if missing:
-            raise ValueError(
-                f"partial Android provenance environment cannot be verified; missing: {', '.join(missing)}"
-            )
+    attested = _parse_android_provenance(provenance_env)
+    if attested is not None:
+        env = attested["env"]
         matches = PROVENANCE_RECORD.findall(data)
         if len(matches) != 1:
             raise ValueError(
@@ -273,8 +310,12 @@ class BazelRuntime:
         self.external_root = Path(self.run("info", "output_base").strip()) / "external"
         self.installbase = Path(self.run("info", "install_base").strip())
 
-    def pool_build_enabled(self, target):
+    def pool_build_enabled(self, target, *, flags=None, provenance_env=None):
         if target not in ANDROID_TARGETS:
+            return False
+        env = os.environ if provenance_env is None else provenance_env
+        attested = _parse_android_provenance(env)
+        if not _ndk_path_is_pool_compatible(flags=flags, env=env):
             return False
         startup = getattr(self, "startup", None)
         if startup is None:
@@ -282,7 +323,8 @@ class BazelRuntime:
         router = pool_router(startup)
         if router is None:
             return False
-        return getattr(router, "runtime_android_build_supported", 0) >= 1
+        required_version = 2 if attested is not None else 1
+        return getattr(router, "runtime_android_build_supported", 0) >= required_version
 
     def run(self, command, *arguments, routed=False):
         if os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2":
@@ -489,7 +531,14 @@ class BazelRuntime:
     def build(self, label, target, output, **versions):
         flags = self.options(target, **versions)
         flags.extend(self.provenance_options())
-        routed = self.pool_build_enabled(target)
+        attested = _parse_android_provenance(os.environ) if target.endswith("linux-android") else None
+        routed = self.pool_build_enabled(target, flags=flags, provenance_env=os.environ)
+        if attested is not None and not routed and _local_platform() != attested["platform"]:
+            raise ValueError(
+                f"Android provenance attests host {attested['host']!r} "
+                f"(platform {attested['platform']!r}), which does not match local host "
+                f"{_local_platform()!r}, and pool routing cannot guarantee OS-matched placement"
+            )
         if routed:
             self.run("build", label, *flags, routed=True)
             files = self.run("cquery", label, *flags, "--output=files", routed=True).strip().splitlines()

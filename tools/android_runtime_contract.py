@@ -1110,6 +1110,7 @@ def validate_cross_host_report(
     report_path: pathlib.Path,
     *,
     repo_root: pathlib.Path,
+    artifact_root: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if not report_path.is_file() or report_path.is_symlink():
         raise ContractError(f"cross-host distribution report must be an ordinary file: {report_path}")
@@ -1162,6 +1163,7 @@ def validate_cross_host_report(
 
     # Authenticate the report against the local homelab runner's separate receipt channel
     # under <repo_root>/.nuxie/homelab/<runId>/ (never trusting the artifact directory alone).
+    repo_root_resolved = repo_root.resolve()
     nuxie_dir = repo_root / ".nuxie"
     homelab_dir = nuxie_dir / "homelab"
     run_dir = homelab_dir / run_id
@@ -1170,11 +1172,25 @@ def validate_cross_host_report(
         or homelab_dir.is_symlink()
         or run_dir.is_symlink()
         or not run_dir.is_dir()
-        or not run_dir.resolve().is_relative_to(repo_root.resolve())
+        or not run_dir.resolve().is_relative_to(repo_root_resolved)
     ):
         raise ContractError(
             f"cross-host distribution report is not authenticated by local homelab run directory: {run_dir}"
         )
+    if artifact_root is not None:
+        artifact_root_resolved = artifact_root.resolve()
+        nuxie_dir_resolved = nuxie_dir.resolve()
+        homelab_dir_resolved = homelab_dir.resolve()
+        receipt_dir_resolved = run_dir.resolve()
+        if (
+            receipt_dir_resolved.is_relative_to(artifact_root_resolved)
+            or artifact_root_resolved.is_relative_to(receipt_dir_resolved)
+            or artifact_root_resolved == nuxie_dir_resolved
+            or artifact_root_resolved.is_relative_to(homelab_dir_resolved)
+        ):
+            raise ContractError(
+                f"artifact root {artifact_root} must be separate from trusted homelab receipts under {homelab_dir}"
+            )
     receipt_path = run_dir / "modal-result.json"
     if not receipt_path.is_file() or receipt_path.is_symlink():
         raise ContractError(f"homelab receipt modal-result.json is missing: {receipt_path}")
@@ -1417,7 +1433,9 @@ def verify_artifact(
     input_bytes = inputs_path.read_bytes()
     build_inputs = validate_build_inputs(json.loads(input_bytes), input_bytes)
     if cross_host_report is not None:
-        report = validate_cross_host_report(cross_host_report, repo_root=repo_root)
+        report = validate_cross_host_report(
+            cross_host_report, repo_root=repo_root, artifact_root=artifact_root
+        )
         verify_cross_host_report_outputs(artifact_root, report)
         prebuilt = resolve_ndk_prebuilt(ndk_root)
         verify_cross_host_inputs(repo_root, build_inputs, ndk_root, prebuilt, report)

@@ -17,11 +17,15 @@ nested_source_revision=""
 nested_source_date_epoch=""
 nested_rev_given=0
 nested_epoch_given=0
+expect_source_revision=""
+expect_source_date_epoch=""
+expect_rev_given=0
+expect_epoch_given=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --plan)
-            if [[ "${output_given}" -ne 0 || "${nested_rev_given}" -ne 0 || "${nested_epoch_given}" -ne 0 || $# -ne 1 ]]; then
+            if [[ "${output_given}" -ne 0 || "${nested_rev_given}" -ne 0 || "${nested_epoch_given}" -ne 0 || "${expect_rev_given}" -ne 0 || "${expect_epoch_given}" -ne 0 || $# -ne 1 ]]; then
                 echo "usage: $0 [output-directory] | --plan" >&2
                 exit 2
             fi
@@ -52,6 +56,24 @@ while [[ $# -gt 0 ]]; do
             fi
             nested_source_date_epoch="$2"
             nested_epoch_given=1
+            shift 2
+            ;;
+        --expect-source-revision)
+            if [[ $# -lt 2 || "${expect_rev_given}" -ne 0 ]]; then
+                echo "usage: $0 [output-directory] | --plan" >&2
+                exit 2
+            fi
+            expect_source_revision="$2"
+            expect_rev_given=1
+            shift 2
+            ;;
+        --expect-source-date-epoch)
+            if [[ $# -lt 2 || "${expect_epoch_given}" -ne 0 ]]; then
+                echo "usage: $0 [output-directory] | --plan" >&2
+                exit 2
+            fi
+            expect_source_date_epoch="$2"
+            expect_epoch_given=1
             shift 2
             ;;
         -*)
@@ -91,6 +113,18 @@ fi
 if [[ "${nested_rev_given}" -ne "${nested_epoch_given}" ]]; then
     echo "--nested-source-revision and --nested-source-date-epoch must be provided together" >&2
     exit 2
+fi
+if [[ "${nested_rev_given}" -eq 1 && ( "${expect_rev_given}" -eq 1 || "${expect_epoch_given}" -eq 1 ) ]]; then
+    echo "--nested-source-* and --expect-source-* are mutually exclusive" >&2
+    exit 2
+fi
+if [[ "${expect_rev_given}" -eq 1 && ! "${expect_source_revision}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "expected source revision is not a full Git SHA: ${expect_source_revision}" >&2
+    exit 3
+fi
+if [[ "${expect_epoch_given}" -eq 1 && ! "${expect_source_date_epoch}" =~ ^[0-9]+$ ]]; then
+    echo "expected source date epoch is not a non-negative integer: ${expect_source_date_epoch}" >&2
+    exit 3
 fi
 
 if [[ "${output_given}" -eq 0 ]]; then
@@ -133,6 +167,14 @@ else
         exit 4
     fi
     source_date_epoch="$(git -C "${repo_root}" show -s --format=%ct HEAD)"
+    if [[ "${expect_rev_given}" -eq 1 && "${source_revision}" != "${expect_source_revision}" ]]; then
+        echo "HEAD source revision changed from expected ${expect_source_revision} to ${source_revision}" >&2
+        exit 4
+    fi
+    if [[ "${expect_epoch_given}" -eq 1 && "${source_date_epoch}" != "${expect_source_date_epoch}" ]]; then
+        echo "HEAD source date epoch changed from expected ${expect_source_date_epoch} to ${source_date_epoch}" >&2
+        exit 4
+    fi
 fi
 
 for variable in \

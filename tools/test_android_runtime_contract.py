@@ -848,9 +848,25 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             repo, ndk, local_prebuilt, artifact_root, document, report_path, report_data = self._build_fixture(root)
 
             # Valid Linux-attested cross-host evidence authenticated by local homelab receipt passes.
-            report = validate_cross_host_report(report_path, repo_root=repo)
+            report = validate_cross_host_report(report_path, repo_root=repo, artifact_root=artifact_root)
             verify_cross_host_report_outputs(artifact_root, report)
             verify_cross_host_inputs(repo, document, ndk, local_prebuilt, report)
+
+            # Trusted homelab receipts must be completely separate from imported artifact_root trees.
+            run_id = report_data["runId"]
+            other_homelab = repo / ".nuxie/homelab/other-run/products"
+            other_homelab.mkdir(parents=True)
+            for overlapping_root in (
+                repo,
+                repo / ".nuxie",
+                repo / ".nuxie/homelab",
+                repo / ".nuxie/homelab" / run_id,
+                repo / ".nuxie/homelab" / run_id / "products",
+                other_homelab,
+            ):
+                with self.subTest(overlapping_root=str(overlapping_root)):
+                    with self.assertRaisesRegex(ContractError, "must be separate from trusted homelab receipts"):
+                        validate_cross_host_report(report_path, repo_root=repo, artifact_root=overlapping_root)
 
             # Symlink report is rejected.
             link = root / "report-link.json"

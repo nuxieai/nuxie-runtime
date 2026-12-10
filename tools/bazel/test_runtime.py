@@ -445,6 +445,18 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=none", run.call_args.args[0])
         self.assertIn("--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none", run.call_args.args[0])
 
+    def test_darwin_host_always_disables_proc_macro_stripping(self):
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(runtime.sys, "platform", "darwin"), \
+             patch.object(runtime, "packages_from_workspace", return_value={}), \
+             patch.object(runtime, "materialize", return_value=["//core:core"]), \
+             patch.object(runtime, "bazel_command", return_value=["bazel"]), \
+             patch.object(runtime.subprocess, "check_output", return_value=""), \
+             patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
+             patch("sys.argv", ["runtime.py", "build", "-p", "core"]):
+            self.assertEqual(runtime.main(), 0)
+        self.assertIn("--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none", run.call_args.args[0])
+
     def test_panic_abort_selects_the_abort_config_without_widening_action_env(self):
         def arguments(panic):
             environment = {} if panic is None else {"NUX_RUNTIME_PANIC": panic}

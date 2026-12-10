@@ -443,6 +443,8 @@ def main():
         elif options["profile"] == "release-apple":
             flags += ["--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=none",
                       "--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none"]
+        if sys.platform == "darwin" and "--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none" not in flags:
+            flags.append("--@rules_rust//rust/settings:extra_exec_rustc_flag=-Cstrip=none")
         if options["jobs"] and os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") != "2":
             flags.append("--jobs=" + options["jobs"])
         apple_target = options["target"] and "apple" in options["target"]

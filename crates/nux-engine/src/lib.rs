@@ -12,6 +12,7 @@ pub mod layout;
 pub mod media;
 pub mod motion;
 pub mod nxcb;
+pub mod player;
 pub mod rig;
 pub mod scene;
 pub mod script;
@@ -43,6 +44,11 @@ pub use motion::{
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, ObjectRefSlice, SCHEMA_DIGEST, SurfaceFlightRef, SurfaceFlightSlice, TargetSlice,
+};
+pub use player::{
+    EngineArtboardDef, EngineDriver, EngineDriverRound, EngineFile, EngineFocusInput,
+    EngineInputChange, EngineMotionMeta, EnginePlayer, EnginePlayerEvent, EnginePointerEvent,
+    EngineStepInput, EngineStepOutput, EngineWriter, MAX_DRIVER_ROUNDS, PlayerError,
 };
 pub use rig::{
     BoneEntry, ConstraintEntry, ConstraintKind, RigSolveStats, RigTable, SkinEntry, TendonEntry,

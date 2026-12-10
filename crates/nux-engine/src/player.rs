@@ -1,0 +1,997 @@
+//! Host-facing session and player facade (`EngineFile` & `EnginePlayer`).
+//!
+//! Bridges `nux-engine`'s flat DOD [`Scene`] to embedding hosts (`nux-capi`,
+//! native SDKs, Editor / WASM) with zero `mechanical_port` dependency:
+//! - [`EngineFile`] owns named & indexed assets (fonts, images, videos, scripts)
+//!   and artboard definitions (either empty CSS-mode surfaces or `.riv` artboards
+//!   lowered by `nux-riv-convert`).
+//! - [`EnginePlayer`] wraps a [`Scene`], lazily syncs late-arriving file assets
+//!   before `step()` / `draw()`, executes the transactional multi-round
+//!   [`EngineDriver`] loop (up to [`MAX_DRIVER_ROUNDS`] = 8), and returns a
+//!   complete [`EngineStepOutput`] matching `nux_player_step`.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use nux_kernels::text::text_engine::FontRef;
+use nuxie_render_api::{Factory, RenderImage, Renderer};
+
+use crate::id::{NodeIdx, ObjectRef};
+use crate::motion::StateChangeReport;
+use crate::nxcb::BorrowedValue;
+use crate::scene::{AdvanceStats, ApplyError, BatchReceipt, FrameDrawStats, PressReport, Scene};
+use crate::scroll::SwipeReport;
+use crate::semantics::SemanticNodeSnapshot;
+use crate::video::VideoAssetEntry;
+
+/// Maximum driver rounds executed in a single [`EnginePlayer::step`] call
+/// (matching `NUX_PLAYER_DRIVER_MAX_ROUNDS`).
+pub const MAX_DRIVER_ROUNDS: usize = 8;
+
+/// Error returned by [`EngineFile`] / [`EnginePlayer`] lifecycle operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerError {
+    ArtboardOutOfRange { index: usize, count: usize },
+    InvalidSize,
+    InitCommandFailed(String),
+    DriverFault(String),
+}
+
+impl std::fmt::Display for PlayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ArtboardOutOfRange { index, count } => {
+                write!(f, "artboard index {index} out of range (count {count})")
+            }
+            Self::InvalidSize => write!(f, "artboard width and height must be finite and >= 0"),
+            Self::InitCommandFailed(msg) => write!(f, "initial artboard NXCB failed: {msg}"),
+            Self::DriverFault(msg) => write!(f, "host driver fault: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PlayerError {}
+
+/// Metadata for a linear animation or state machine defined inside an artboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineMotionMeta {
+    pub name: String,
+    pub definition_id: u64,
+    pub is_state_machine: bool,
+}
+
+/// One artboard template stored inside an [`EngineFile`].
+#[derive(Clone, Debug)]
+pub struct EngineArtboardDef {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    /// Optional initial `NXCB` command buffer applied when instantiating this artboard
+    /// (empty for `EngineFile::new_empty`, populated by `nux-riv-convert` for `.riv` files).
+    pub init_nxcb: Vec<u8>,
+    pub animations: Vec<EngineMotionMeta>,
+    pub state_machines: Vec<EngineMotionMeta>,
+}
+
+impl EngineArtboardDef {
+    pub fn empty(name: impl Into<String>, width: f32, height: f32) -> Self {
+        Self {
+            name: name.into(),
+            width,
+            height,
+            init_nxcb: Vec::new(),
+            animations: Vec::new(),
+            state_machines: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoredFont {
+    asset_id: u32,
+    name: String,
+    font: FontRef,
+}
+
+#[derive(Clone)]
+struct StoredImage {
+    asset_id: u32,
+    name: String,
+    image: Rc<dyn RenderImage>,
+}
+
+#[derive(Clone)]
+struct StoredVideo {
+    name: String,
+    entry: VideoAssetEntry,
+}
+
+#[derive(Clone)]
+struct StoredScript {
+    asset_id: u32,
+    name: String,
+    bytecode: Vec<u8>,
+}
+
+/// Shared mutable asset store owned by [`EngineFile`] and observed by live
+/// [`EnginePlayer`] instances so late-arriving `register_*` calls take effect
+/// automatically on the next `step()` or `draw()`.
+#[derive(Default)]
+struct EngineAssetStore {
+    revision: u64,
+    next_asset_id: u32,
+    fonts: Vec<StoredFont>,
+    font_by_name: HashMap<String, usize>,
+    default_font: Option<FontRef>,
+    images: Vec<StoredImage>,
+    image_by_name: HashMap<String, usize>,
+    videos: Vec<StoredVideo>,
+    video_by_name: HashMap<String, usize>,
+    scripts: Vec<StoredScript>,
+    script_by_name: HashMap<String, usize>,
+}
+
+impl EngineAssetStore {
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_asset_id;
+        self.next_asset_id = self.next_asset_id.saturating_add(1);
+        id
+    }
+
+    fn note_external_id(&mut self, asset_id: u32) {
+        if asset_id >= self.next_asset_id {
+            self.next_asset_id = asset_id.saturating_add(1);
+        }
+    }
+
+    fn register_font(
+        &mut self,
+        explicit_id: Option<u32>,
+        name: &str,
+        font: FontRef,
+    ) -> (u32, bool) {
+        if let Some(&slot) = self.font_by_name.get(name) {
+            let entry = &mut self.fonts[slot];
+            entry.font = font;
+            self.revision = self.revision.saturating_add(1);
+            return (entry.asset_id, false);
+        }
+        let asset_id = match explicit_id {
+            Some(id) => {
+                self.note_external_id(id);
+                id
+            }
+            None => self.alloc_id(),
+        };
+        let slot = self.fonts.len();
+        self.fonts.push(StoredFont {
+            asset_id,
+            name: name.to_owned(),
+            font,
+        });
+        self.font_by_name.insert(name.to_owned(), slot);
+        self.revision = self.revision.saturating_add(1);
+        (asset_id, true)
+    }
+
+    fn register_image(
+        &mut self,
+        explicit_id: Option<u32>,
+        name: &str,
+        image: Rc<dyn RenderImage>,
+    ) -> (u32, bool) {
+        if let Some(&slot) = self.image_by_name.get(name) {
+            let entry = &mut self.images[slot];
+            entry.image = image;
+            self.revision = self.revision.saturating_add(1);
+            return (entry.asset_id, false);
+        }
+        let asset_id = match explicit_id {
+            Some(id) => {
+                self.note_external_id(id);
+                id
+            }
+            None => self.alloc_id(),
+        };
+        let slot = self.images.len();
+        self.images.push(StoredImage {
+            asset_id,
+            name: name.to_owned(),
+            image,
+        });
+        self.image_by_name.insert(name.to_owned(), slot);
+        self.revision = self.revision.saturating_add(1);
+        (asset_id, true)
+    }
+
+    fn register_video(&mut self, name: &str, mut entry: VideoAssetEntry) -> (u32, bool) {
+        if let Some(&slot) = self.video_by_name.get(name) {
+            let existing_id = self.videos[slot].entry.asset_id;
+            entry.asset_id = existing_id;
+            self.videos[slot].entry = entry;
+            self.revision = self.revision.saturating_add(1);
+            return (existing_id, false);
+        }
+        if entry.asset_id == u32::MAX {
+            entry.asset_id = self.alloc_id();
+        } else {
+            self.note_external_id(entry.asset_id);
+        }
+        let asset_id = entry.asset_id;
+        let slot = self.videos.len();
+        self.videos.push(StoredVideo {
+            name: name.to_owned(),
+            entry,
+        });
+        self.video_by_name.insert(name.to_owned(), slot);
+        self.revision = self.revision.saturating_add(1);
+        (asset_id, true)
+    }
+
+    fn register_script(
+        &mut self,
+        explicit_id: Option<u32>,
+        name: &str,
+        bytecode: Vec<u8>,
+    ) -> (u32, bool) {
+        if let Some(&slot) = self.script_by_name.get(name) {
+            let entry = &mut self.scripts[slot];
+            entry.bytecode = bytecode;
+            self.revision = self.revision.saturating_add(1);
+            return (entry.asset_id, false);
+        }
+        let asset_id = match explicit_id {
+            Some(id) => {
+                self.note_external_id(id);
+                id
+            }
+            None => self.alloc_id(),
+        };
+        let slot = self.scripts.len();
+        self.scripts.push(StoredScript {
+            asset_id,
+            name: name.to_owned(),
+            bytecode,
+        });
+        self.script_by_name.insert(name.to_owned(), slot);
+        self.revision = self.revision.saturating_add(1);
+        (asset_id, true)
+    }
+
+    fn sync_into_scene(&self, scene: &mut Scene) {
+        if let Some(default_font) = self.default_font.as_ref() {
+            scene.set_default_font(Arc::clone(default_font));
+        }
+        for f in &self.fonts {
+            scene.register_named_font(f.asset_id, f.name.clone(), Arc::clone(&f.font));
+        }
+        for img in &self.images {
+            scene.register_named_image(img.asset_id, img.name.clone(), Rc::clone(&img.image));
+        }
+        for vid in &self.videos {
+            scene.register_named_video_asset(vid.name.clone(), vid.entry.clone());
+        }
+        for sc in &self.scripts {
+            scene.register_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
+        }
+    }
+}
+
+/// DOD runtime file owning artboard definitions and named/indexed assets.
+#[derive(Clone)]
+pub struct EngineFile {
+    artboards: Vec<EngineArtboardDef>,
+    assets: Rc<RefCell<EngineAssetStore>>,
+}
+
+impl EngineFile {
+    /// Construct an empty CSS-mode file with one default artboard `"main"`
+    /// (matching `nux_file_new_empty`).
+    pub fn new_empty(width: f32, height: f32) -> Result<Self, PlayerError> {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(PlayerError::InvalidSize);
+        }
+        Ok(Self {
+            artboards: vec![EngineArtboardDef::empty("main", width, height)],
+            assets: Rc::new(RefCell::new(EngineAssetStore::default())),
+        })
+    }
+
+    /// Construct an [`EngineFile`] from artboard definitions (e.g. converted from `.riv`
+    /// by `nux-riv-convert`).
+    pub fn from_artboards(artboards: Vec<EngineArtboardDef>) -> Self {
+        Self {
+            artboards,
+            assets: Rc::new(RefCell::new(EngineAssetStore::default())),
+        }
+    }
+
+    /// Append a new empty CSS-mode artboard and return its index.
+    pub fn add_empty_artboard(
+        &mut self,
+        name: impl Into<String>,
+        width: f32,
+        height: f32,
+    ) -> Result<usize, PlayerError> {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(PlayerError::InvalidSize);
+        }
+        let idx = self.artboards.len();
+        self.artboards
+            .push(EngineArtboardDef::empty(name, width, height));
+        Ok(idx)
+    }
+
+    #[inline]
+    pub fn artboard_count(&self) -> usize {
+        self.artboards.len()
+    }
+
+    pub fn artboard(&self, index: usize) -> Option<&EngineArtboardDef> {
+        self.artboards.get(index)
+    }
+
+    pub fn artboard_index_by_name(&self, name: &str) -> Option<usize> {
+        self.artboards.iter().position(|a| a.name == name)
+    }
+
+    /// Set a fallback font used when a `TextStyle` does not name a specific font asset.
+    pub fn set_default_font(&mut self, font: FontRef) {
+        let mut store = self.assets.borrow_mut();
+        store.default_font = Some(font);
+        store.revision = store.revision.saturating_add(1);
+    }
+
+    /// Register or update a decoded font asset by name. Returns `(asset_id, is_new)`.
+    pub fn register_font(&mut self, name: &str, font: FontRef) -> (u32, bool) {
+        self.assets.borrow_mut().register_font(None, name, font)
+    }
+
+    /// Register or update a decoded font asset with an explicit numeric `asset_id` and `name`.
+    pub fn register_font_with_id(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        font: FontRef,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_font(Some(asset_id), name, font)
+    }
+
+    /// Register or update a decoded GPU image asset by name. Returns `(asset_id, is_new)`.
+    pub fn register_image(&mut self, name: &str, image: Rc<dyn RenderImage>) -> (u32, bool) {
+        self.assets.borrow_mut().register_image(None, name, image)
+    }
+
+    /// Register or update a decoded GPU image asset with an explicit numeric `asset_id` and `name`.
+    pub fn register_image_with_id(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        image: Rc<dyn RenderImage>,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_image(Some(asset_id), name, image)
+    }
+
+    /// Register or update a `VideoAsset` entry by name. Returns `(asset_id, is_new)`.
+    pub fn register_video(&mut self, name: &str, entry: VideoAssetEntry) -> (u32, bool) {
+        self.assets.borrow_mut().register_video(name, entry)
+    }
+
+    /// Register or update compiled Luau script bytecode by name. Returns `(asset_id, is_new)`.
+    pub fn register_script(&mut self, name: &str, bytecode: Vec<u8>) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_script(None, name, bytecode)
+    }
+
+    /// Register or update compiled Luau script bytecode with an explicit numeric `asset_id`.
+    pub fn register_script_with_id(
+        &mut self,
+        asset_id: u32,
+        name: &str,
+        bytecode: Vec<u8>,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_script(Some(asset_id), name, bytecode)
+    }
+
+    /// Instantiate a live [`EnginePlayer`] for `artboard_index`.
+    pub fn instantiate(&self, artboard_index: usize) -> Result<EnginePlayer, PlayerError> {
+        let Some(def) = self.artboards.get(artboard_index) else {
+            return Err(PlayerError::ArtboardOutOfRange {
+                index: artboard_index,
+                count: self.artboards.len(),
+            });
+        };
+        let mut scene = Scene::with_size(def.width, def.height);
+        let synced_asset_revision = {
+            let store = self.assets.borrow();
+            store.sync_into_scene(&mut scene);
+            store.revision
+        };
+        if !def.init_nxcb.is_empty() {
+            scene
+                .apply_command_buffer(&def.init_nxcb)
+                .map_err(|err| PlayerError::InitCommandFailed(format!("{err:?}")))?;
+        }
+        Ok(EnginePlayer {
+            scene,
+            assets: Rc::clone(&self.assets),
+            synced_asset_revision,
+            driver: None,
+            undelivered_events: VecDeque::new(),
+            drag_start_distance: 4.0,
+            artboard_index,
+            artboard_name: def.name.clone(),
+        })
+    }
+}
+
+/// State-machine input change delivered in [`EngineStepInput`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineInputChange {
+    Bool { name: String, value: bool },
+    Number { name: String, value: f32 },
+    Trigger { name: String },
+}
+
+/// Pointer event delivered in [`EngineStepInput`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnginePointerEvent {
+    Down { x: f32, y: f32 },
+    Move { x: f32, y: f32, dt: f32 },
+    Up { x: f32, y: f32 },
+    Cancel,
+    Wheel { x: f32, y: f32, dx: f32, dy: f32 },
+}
+
+/// Keyboard/focus input delivered in [`EngineStepInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineFocusInput {
+    SetFocus(Option<ObjectRef>),
+    AdvanceFocus { reverse: bool },
+    InsertText(String),
+    Backspace,
+    DeleteForward,
+}
+
+/// One event reported to [`EngineDriver::drive`] and returned in [`EngineStepOutput`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnginePlayerEvent {
+    Press(PressReport),
+    Swipe(SwipeReport),
+    StateChange(StateChangeReport),
+    FocusChanged(Option<NodeIdx>),
+}
+
+/// Input packet for [`EnginePlayer::step`].
+#[derive(Clone, Debug, Default)]
+pub struct EngineStepInput {
+    pub dt: f32,
+    pub input_changes: Vec<EngineInputChange>,
+    pub pointer_events: Vec<EnginePointerEvent>,
+    pub focus_inputs: Vec<EngineFocusInput>,
+}
+
+/// Output packet returned by [`EnginePlayer::step`].
+#[derive(Clone, Debug, Default)]
+pub struct EngineStepOutput {
+    pub owes_time: bool,
+    pub settled: bool,
+    pub pointer_hit: bool,
+    pub taken_pointer: bool,
+    pub rounds_run: usize,
+    pub presses: Vec<PressReport>,
+    pub swipes: Vec<SwipeReport>,
+    pub state_changes: Vec<StateChangeReport>,
+    pub focus_changed: bool,
+    pub focused_node: Option<NodeIdx>,
+    pub advance: AdvanceStats,
+}
+
+/// Context passed into each round of [`EngineDriver::drive`].
+pub struct EngineDriverRound<'a> {
+    pub index: usize,
+    pub events: &'a [EnginePlayerEvent],
+}
+
+/// Scoped mutation handle passed to [`EngineDriver::drive`].
+pub struct EngineWriter<'a> {
+    scene: &'a mut Scene,
+    wrote: bool,
+}
+
+impl<'a> EngineWriter<'a> {
+    pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
+        let receipt = self.scene.apply_command_buffer(bytes)?;
+        self.wrote = true;
+        Ok(receipt)
+    }
+
+    pub fn set_number(&mut self, target: ObjectRef, property: u16, value: f32) -> bool {
+        let changed = self.scene.set_driver_number(target, property, value);
+        if changed {
+            self.wrote = true;
+        }
+        changed
+    }
+
+    pub fn set_unsigned(&mut self, target: ObjectRef, property: u16, value: u32) -> bool {
+        let changed = self.scene.set_driver_unsigned(target, property, value);
+        if changed {
+            self.wrote = true;
+        }
+        changed
+    }
+
+    pub fn set_bool(&mut self, target: ObjectRef, property: u16, value: bool) -> bool {
+        let changed = self.scene.set_driver_bool(target, property, value);
+        if changed {
+            self.wrote = true;
+        }
+        changed
+    }
+
+    pub fn set_color(&mut self, target: ObjectRef, property: u16, value: u32) -> bool {
+        let changed = self.scene.set_driver_color(target, property, value);
+        if changed {
+            self.wrote = true;
+        }
+        changed
+    }
+
+    pub fn set_text(&mut self, target: ObjectRef, property: u16, value: &str) -> bool {
+        let changed = self.scene.set_driver_text(target, property, value);
+        if changed {
+            self.wrote = true;
+        }
+        changed
+    }
+
+    #[inline]
+    pub fn scene(&self) -> &Scene {
+        self.scene
+    }
+
+    #[inline]
+    pub fn wrote(&self) -> bool {
+        self.wrote
+    }
+}
+
+/// External host driver callback executed inside [`EnginePlayer::step`]
+/// (matching `PagePlayer`'s `HostDriver` / `nux_player_driver_set`).
+pub trait EngineDriver {
+    fn drive(
+        &mut self,
+        round: EngineDriverRound<'_>,
+        writer: &mut EngineWriter<'_>,
+    ) -> Result<(), String>;
+}
+
+/// Single-source-of-truth DOD player wrapping [`Scene`] and [`EngineDriver`].
+pub struct EnginePlayer {
+    pub scene: Scene,
+    assets: Rc<RefCell<EngineAssetStore>>,
+    synced_asset_revision: u64,
+    driver: Option<Box<dyn EngineDriver>>,
+    undelivered_events: VecDeque<EnginePlayerEvent>,
+    drag_start_distance: f32,
+    artboard_index: usize,
+    artboard_name: String,
+}
+
+impl EnginePlayer {
+    #[inline]
+    pub fn artboard_index(&self) -> usize {
+        self.artboard_index
+    }
+
+    #[inline]
+    pub fn artboard_name(&self) -> &str {
+        &self.artboard_name
+    }
+
+    pub fn set_driver(&mut self, driver: Option<Box<dyn EngineDriver>>) {
+        self.driver = driver;
+    }
+
+    pub fn set_reduce_motion(&mut self, on: bool) {
+        self.scene.set_reduce_motion(on);
+    }
+
+    #[inline]
+    pub fn reduce_motion(&self) -> bool {
+        self.scene.reduce_motion()
+    }
+
+    pub fn set_drag_start_distance(&mut self, points: f32) {
+        if points.is_finite() && points >= 0.0 {
+            self.drag_start_distance = points;
+        }
+    }
+
+    #[inline]
+    pub fn drag_start_distance(&self) -> f32 {
+        self.drag_start_distance
+    }
+
+    pub fn set_layout_size(&mut self, width: f32, height: f32) -> Result<(), PlayerError> {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return Err(PlayerError::InvalidSize);
+        }
+        self.scene.set_viewport_size(width, height);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn layout_size(&self) -> (f32, f32) {
+        self.scene.viewport_size()
+    }
+
+    #[inline]
+    pub fn content_height(&self) -> f32 {
+        self.scene.content_height()
+    }
+
+    /// Pull any late-arriving asset registrations from the owning [`EngineFile`].
+    pub fn sync_assets(&mut self) {
+        let store = self.assets.borrow();
+        if store.revision != self.synced_asset_revision {
+            store.sync_into_scene(&mut self.scene);
+            self.synced_asset_revision = store.revision;
+        }
+    }
+
+    /// Execute one transactional player step: sync assets, apply inputs/pointers/focus,
+    /// advance the scene, and run the multi-round host driver loop (up to [`MAX_DRIVER_ROUNDS`]).
+    pub fn step(&mut self, input: &EngineStepInput) -> Result<EngineStepOutput, PlayerError> {
+        self.sync_assets();
+
+        // 1. State-machine input changes.
+        for change in &input.input_changes {
+            match change {
+                EngineInputChange::Bool { name, value } => {
+                    self.scene
+                        .motions
+                        .set_input_by_name(name, BorrowedValue::Bool(*value));
+                }
+                EngineInputChange::Number { name, value } => {
+                    self.scene
+                        .motions
+                        .set_input_by_name(name, BorrowedValue::Number(*value));
+                }
+                EngineInputChange::Trigger { name } => {
+                    self.scene.motions.fire_trigger_by_name(name);
+                }
+            }
+        }
+
+        // 2. Pointer events.
+        let mut pointer_hit = false;
+        let mut taken_pointer = false;
+        for ev in &input.pointer_events {
+            match *ev {
+                EnginePointerEvent::Down { x, y } => {
+                    let out = self.scene.pointer_down(x, y);
+                    pointer_hit |= out.hit.is_some();
+                    taken_pointer |= out.scroll_active.is_some()
+                        || out.drag_active.is_some()
+                        || out.pressed_node.is_some();
+                }
+                EnginePointerEvent::Move { x, y, dt } => {
+                    let out = self.scene.pointer_move(x, y, dt);
+                    pointer_hit |= out.hit.is_some();
+                    taken_pointer |= out.scroll_active.is_some() || out.drag_active.is_some();
+                }
+                EnginePointerEvent::Up { x, y } => {
+                    let out = self.scene.pointer_up(x, y);
+                    pointer_hit |= out.hit.is_some();
+                    taken_pointer |= out.clicked_node.is_some() || out.swipe.is_some();
+                }
+                EnginePointerEvent::Cancel => {
+                    let _ = self.scene.pointer_cancel();
+                }
+                EnginePointerEvent::Wheel { x, y, dx, dy } => {
+                    if self.scene.scroll_wheel(x, y, dx, dy) {
+                        pointer_hit = true;
+                        taken_pointer = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Focus / text-editing inputs.
+        for focus in &input.focus_inputs {
+            match focus {
+                EngineFocusInput::SetFocus(target) => {
+                    let _ = self.scene.set_focus(*target);
+                }
+                EngineFocusInput::AdvanceFocus { reverse } => {
+                    let _ = self.scene.advance_focus(*reverse);
+                }
+                EngineFocusInput::InsertText(text) => {
+                    let _ = self.scene.insert_text(text);
+                }
+                EngineFocusInput::Backspace => {
+                    let _ = self.scene.backspace();
+                }
+                EngineFocusInput::DeleteForward => {
+                    let _ = self.scene.delete_forward();
+                }
+            }
+        }
+
+        // 4. Primary scene advance.
+        let mut report = self.scene.step(input.dt);
+        let mut all_presses = std::mem::take(&mut report.presses);
+        let mut all_swipes = std::mem::take(&mut report.swipes);
+        let mut all_state_changes = std::mem::take(&mut report.state_changes);
+        let mut any_focus_changed = report.focus_changed;
+        let mut last_advance = report.advance;
+        let mut owes_time = report.owes_time;
+
+        let mut round_events: Vec<EnginePlayerEvent> = self.undelivered_events.drain(..).collect();
+        collect_events(
+            &all_presses,
+            &all_swipes,
+            &all_state_changes,
+            report.focus_changed,
+            report.focused_node,
+            &mut round_events,
+        );
+
+        // 5. Transactional multi-round driver loop (up to MAX_DRIVER_ROUNDS = 8).
+        let mut settled = true;
+        let mut rounds_run = 0usize;
+        if let Some(mut driver) = self.driver.take() {
+            let mut driver_err: Option<PlayerError> = None;
+            for round_idx in 0..MAX_DRIVER_ROUNDS {
+                rounds_run = round_idx + 1;
+                let mut writer = EngineWriter {
+                    scene: &mut self.scene,
+                    wrote: false,
+                };
+                let res = driver.drive(
+                    EngineDriverRound {
+                        index: round_idx,
+                        events: &round_events,
+                    },
+                    &mut writer,
+                );
+                let wrote = writer.wrote;
+                if let Err(msg) = res {
+                    driver_err = Some(PlayerError::DriverFault(msg));
+                    break;
+                }
+                if !wrote {
+                    break;
+                }
+                // Settle driver writes within the same frame with dt = 0.0.
+                let settle = self.scene.step(0.0);
+                owes_time |= settle.owes_time;
+                last_advance = settle.advance;
+                any_focus_changed |= settle.focus_changed;
+
+                round_events.clear();
+                collect_events(
+                    &settle.presses,
+                    &settle.swipes,
+                    &settle.state_changes,
+                    settle.focus_changed,
+                    settle.focused_node,
+                    &mut round_events,
+                );
+                all_presses.extend(settle.presses);
+                all_swipes.extend(settle.swipes);
+                all_state_changes.extend(settle.state_changes);
+
+                if round_idx + 1 == MAX_DRIVER_ROUNDS {
+                    settled = false;
+                    self.undelivered_events.extend(round_events.drain(..));
+                }
+            }
+            self.driver = Some(driver);
+            if let Some(err) = driver_err {
+                return Err(err);
+            }
+        }
+
+        Ok(EngineStepOutput {
+            owes_time,
+            settled,
+            pointer_hit,
+            taken_pointer,
+            rounds_run,
+            presses: all_presses,
+            swipes: all_swipes,
+            state_changes: all_state_changes,
+            focus_changed: any_focus_changed,
+            focused_node: self.scene.input.focused_node(),
+            advance: last_advance,
+        })
+    }
+
+    /// Sync late assets and draw the current frame into `renderer`.
+    pub fn draw(
+        &mut self,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) -> FrameDrawStats {
+        self.sync_assets();
+        self.scene.draw(renderer, factory)
+    }
+
+    /// Build the flat accessibility semantics snapshot for the current frame.
+    pub fn semantic_snapshot(&self) -> Vec<SemanticNodeSnapshot> {
+        self.scene.semantic_snapshot()
+    }
+}
+
+fn collect_events(
+    presses: &[PressReport],
+    swipes: &[SwipeReport],
+    state_changes: &[StateChangeReport],
+    focus_changed: bool,
+    focused_node: Option<NodeIdx>,
+    out: &mut Vec<EnginePlayerEvent>,
+) {
+    for p in presses {
+        out.push(EnginePlayerEvent::Press(*p));
+    }
+    for s in swipes {
+        out.push(EnginePlayerEvent::Swipe(*s));
+    }
+    for sc in state_changes {
+        out.push(EnginePlayerEvent::StateChange(*sc));
+    }
+    if focus_changed {
+        out.push(EnginePlayerEvent::FocusChanged(focused_node));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nxcb::NxcbBuilder;
+    use crate::scene::{PROP_NODE_X, TYPE_LAYOUT_COMPONENT};
+    use crate::shape::{
+        PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_RECTANGLE,
+        TYPE_SHAPE, TYPE_SOLID_COLOR,
+    };
+    use nuxie_render_api::{RecordingFactory, RenderImageSizeState};
+    use std::any::Any;
+
+    struct StubImg {
+        size: RenderImageSizeState,
+        w: u32,
+        h: u32,
+    }
+    impl StubImg {
+        fn new(w: u32, h: u32) -> Rc<Self> {
+            Rc::new(Self {
+                size: RenderImageSizeState::default(),
+                w,
+                h,
+            })
+        }
+    }
+    impl RenderImage for StubImg {
+        fn image_size_state(&self) -> &RenderImageSizeState {
+            &self.size
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn retain_image(&self) -> Rc<dyn RenderImage> {
+            Self::new(self.w, self.h)
+        }
+        fn image_identity(&self) -> usize {
+            ((self.w as usize) << 16) | (self.h as usize)
+        }
+        fn width(&self) -> u32 {
+            self.w
+        }
+        fn height(&self) -> u32 {
+            self.h
+        }
+    }
+
+    #[test]
+    fn engine_file_player_multi_round_driver_and_late_asset_sync() {
+        let mut file = EngineFile::new_empty(320.0, 200.0).expect("empty file");
+        assert_eq!(file.artboard_count(), 1);
+        assert_eq!(file.artboard(0).expect("ab0").name, "main");
+
+        let mut player = file.instantiate(0).expect("player");
+
+        // Driver builds a box + rect in round 0, shifts x in round 1, then settles in round 2.
+        struct TwoRoundDriver;
+        impl EngineDriver for TwoRoundDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                match round.index {
+                    0 => {
+                        let mut b = NxcbBuilder::new();
+                        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+                            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+                            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+                            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 40.0)
+                            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 20.0)
+                            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+                            .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+                            .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xff112233);
+                        writer
+                            .apply_command_buffer(&b.finish())
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
+                    1 => {
+                        writer.set_number(ObjectRef::Id(2), PROP_NODE_X, 55.0);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(TwoRoundDriver)));
+        let out = player.step(&EngineStepInput::default()).expect("step");
+        assert!(out.settled);
+        assert_eq!(out.rounds_run, 3);
+        let shape_idx = player.scene.resolve_ref(ObjectRef::Id(2)).expect("shape");
+        assert_eq!(player.scene.transforms.world(shape_idx)[4], 55.0);
+
+        // Late-arriving named image registered on EngineFile syncs automatically on draw/step.
+        let (aid, is_new) = file.register_image("hero", StubImg::new(64, 32));
+        assert!(is_new);
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = player.draw(&mut renderer, &mut factory);
+        assert_eq!(draw.draw.shapes_drawn, 1);
+        assert!(player.scene.media.asset(aid).is_some());
+
+        // Viewport resize updates layout size cleanly.
+        player.set_layout_size(400.0, 300.0).expect("resize");
+        assert_eq!(player.layout_size(), (400.0, 300.0));
+    }
+
+    #[test]
+    fn engine_player_cuts_off_unsettled_driver_at_max_rounds() {
+        let file = EngineFile::new_empty(100.0, 100.0).expect("file");
+        let mut player = file.instantiate(0).expect("player");
+
+        struct AlwaysWritesDriver(f32);
+        impl EngineDriver for AlwaysWritesDriver {
+            fn drive(
+                &mut self,
+                round: EngineDriverRound<'_>,
+                writer: &mut EngineWriter<'_>,
+            ) -> Result<(), String> {
+                if round.index == 0 && writer.scene().resolve_ref(ObjectRef::Id(1)).is_none() {
+                    let mut b = NxcbBuilder::new();
+                    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None);
+                    let _ = writer.apply_command_buffer(&b.finish());
+                } else {
+                    self.0 += 1.0;
+                    writer.set_number(ObjectRef::Id(1), PROP_NODE_X, self.0);
+                }
+                Ok(())
+            }
+        }
+
+        player.set_driver(Some(Box::new(AlwaysWritesDriver(0.0))));
+        let out = player.step(&EngineStepInput::default()).expect("step");
+        assert!(!out.settled);
+        assert_eq!(out.rounds_run, MAX_DRIVER_ROUNDS);
+    }
+}

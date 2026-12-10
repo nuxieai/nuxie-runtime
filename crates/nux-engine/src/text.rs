@@ -179,6 +179,7 @@ pub struct TextTable {
     free_axes: Vec<u32>,
     free_features: Vec<u32>,
     fonts: HashMap<u32, FontRef>,
+    font_names: HashMap<String, u32>,
     default_font: Option<FontRef>,
 }
 
@@ -197,6 +198,7 @@ impl TextTable {
             free_axes: Vec::new(),
             free_features: Vec::new(),
             fonts: HashMap::new(),
+            font_names: HashMap::new(),
             default_font: None,
         }
     }
@@ -204,6 +206,14 @@ impl TextTable {
     /// Register a decoded font under `asset_id` (and mark all live texts using it dirty).
     pub fn register_font(&mut self, asset_id: u32, font: FontRef) {
         self.fonts.insert(asset_id, font);
+        self.invalidate_all_fonts();
+    }
+
+    /// Register a decoded font under both `asset_id` and `name` so `NXCB`
+    /// `BorrowedValue::Asset(name)` resolves directly to `asset_id`.
+    pub fn register_named_font(&mut self, asset_id: u32, name: impl Into<String>, font: FontRef) {
+        self.fonts.insert(asset_id, font);
+        self.font_names.insert(name.into(), asset_id);
         self.invalidate_all_fonts();
     }
 
@@ -765,33 +775,40 @@ impl TextTable {
         property: u16,
         value: BorrowedValue<'_>,
     ) -> Option<TextId> {
+        let resolved_font_asset = match (property, value) {
+            (PROP_TEXT_STYLE_FONT_ASSET_ID, BorrowedValue::Unsigned(v)) => Some(v),
+            (PROP_TEXT_STYLE_FONT_ASSET_ID, BorrowedValue::Asset(name)) => {
+                self.font_names.get(name).copied()
+            }
+            _ => None,
+        };
         let entry = self.styles.get_mut(id.as_usize())?;
         if !entry.alive {
             return None;
         }
         let owner = entry.owner_text;
-        let changed = match (property, value) {
-            (PROP_TEXT_STYLE_FONT_SIZE, BorrowedValue::Number(v)) => {
-                set_f32(&mut entry.font_size, v)
+        let changed = if let Some(next) = resolved_font_asset {
+            if entry.font_asset_id != next {
+                entry.font_asset_id = next;
+                entry.font_options_dirty = true;
+                entry.resolved_font = None;
+                true
+            } else {
+                false
             }
-            (PROP_TEXT_STYLE_LINE_HEIGHT, BorrowedValue::Number(v)) => {
-                set_f32(&mut entry.line_height, v)
-            }
-            (PROP_TEXT_STYLE_LETTER_SPACING, BorrowedValue::Number(v)) => {
-                set_f32(&mut entry.letter_spacing, v)
-            }
-            (PROP_TEXT_STYLE_FONT_ASSET_ID, BorrowedValue::Unsigned(v)) => {
-                let next = v as u32;
-                if entry.font_asset_id != next {
-                    entry.font_asset_id = next;
-                    entry.font_options_dirty = true;
-                    entry.resolved_font = None;
-                    true
-                } else {
-                    false
+        } else {
+            match (property, value) {
+                (PROP_TEXT_STYLE_FONT_SIZE, BorrowedValue::Number(v)) => {
+                    set_f32(&mut entry.font_size, v)
                 }
+                (PROP_TEXT_STYLE_LINE_HEIGHT, BorrowedValue::Number(v)) => {
+                    set_f32(&mut entry.line_height, v)
+                }
+                (PROP_TEXT_STYLE_LETTER_SPACING, BorrowedValue::Number(v)) => {
+                    set_f32(&mut entry.letter_spacing, v)
+                }
+                _ => false,
             }
-            _ => false,
         };
         if changed {
             self.mark_shape_dirty(owner);

@@ -78,6 +78,7 @@ pub struct MediaTable {
     images: Vec<ImageEntry>,
     free_images: Vec<ImageId>,
     assets: HashMap<u32, Rc<dyn RenderImage>>,
+    asset_names: HashMap<String, u32>,
 }
 
 impl MediaTable {
@@ -86,12 +87,25 @@ impl MediaTable {
             images: Vec::new(),
             free_images: Vec::new(),
             assets: HashMap::new(),
+            asset_names: HashMap::new(),
         }
     }
 
     /// Register a decoded GPU `RenderImage` under `asset_id`.
     pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
         self.assets.insert(asset_id, image);
+    }
+
+    /// Register a decoded GPU `RenderImage` under both `asset_id` and `name`
+    /// so `NXCB` `BorrowedValue::Asset(name)` resolves directly to `asset_id`.
+    pub fn register_named_image(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        image: Rc<dyn RenderImage>,
+    ) {
+        self.assets.insert(asset_id, image);
+        self.asset_names.insert(name.into(), asset_id);
     }
 
     #[inline]
@@ -166,22 +180,28 @@ impl MediaTable {
         property: u16,
         value: BorrowedValue<'_>,
     ) -> bool {
+        let resolved_asset = match (property, value) {
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(v)) => Some(v),
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => {
+                self.asset_names.get(name).copied()
+            }
+            _ => None,
+        };
         let Some(entry) = self.images.get_mut(id.as_usize()) else {
             return false;
         };
         if !entry.alive {
             return false;
         }
+        if let Some(next) = resolved_asset {
+            return if entry.asset_id != next {
+                entry.asset_id = next;
+                true
+            } else {
+                false
+            };
+        }
         match (property, value) {
-            (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(v)) => {
-                let next = v as u32;
-                if entry.asset_id != next {
-                    entry.asset_id = next;
-                    true
-                } else {
-                    false
-                }
-            }
             (PROP_IMAGE_ORIGIN_X, BorrowedValue::Number(v)) => set_f32(&mut entry.origin_x, v),
             (PROP_IMAGE_ORIGIN_Y, BorrowedValue::Number(v)) => set_f32(&mut entry.origin_y, v),
             (PROP_IMAGE_FIT, BorrowedValue::Unsigned(v)) => {

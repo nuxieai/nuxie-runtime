@@ -182,7 +182,9 @@ pub struct VideoAdvanceStats {
 /// Flat pool of `Video` nodes and `VideoAsset` registrations.
 pub struct VideoTable {
     assets: HashMap<u32, VideoAssetEntry>,
+    asset_names: HashMap<String, u32>,
     posters: HashMap<u32, Rc<dyn RenderImage>>,
+    poster_names: HashMap<String, u32>,
     videos: Vec<VideoEntry>,
     free_videos: Vec<VideoId>,
 }
@@ -191,7 +193,9 @@ impl VideoTable {
     pub fn new() -> Self {
         Self {
             assets: HashMap::new(),
+            asset_names: HashMap::new(),
             posters: HashMap::new(),
+            poster_names: HashMap::new(),
             videos: Vec::new(),
             free_videos: Vec::new(),
         }
@@ -213,12 +217,28 @@ impl VideoTable {
         }
     }
 
+    pub fn register_named_asset(&mut self, name: impl Into<String>, entry: VideoAssetEntry) {
+        let id = entry.asset_id;
+        self.asset_names.insert(name.into(), id);
+        self.register_asset(entry);
+    }
+
     pub fn asset(&self, asset_id: u32) -> Option<&VideoAssetEntry> {
         self.assets.get(&asset_id)
     }
 
     pub fn register_poster(&mut self, poster_asset_id: u32, image: Rc<dyn RenderImage>) {
         self.posters.insert(poster_asset_id, image);
+    }
+
+    pub fn register_named_poster(
+        &mut self,
+        poster_asset_id: u32,
+        name: impl Into<String>,
+        image: Rc<dyn RenderImage>,
+    ) {
+        self.posters.insert(poster_asset_id, image);
+        self.poster_names.insert(name.into(), poster_asset_id);
     }
 
     pub fn alloc_video(&mut self, node: NodeIdx) -> VideoId {
@@ -326,10 +346,23 @@ impl VideoTable {
                 Some((aid, self.assets.get(&aid).map(|a| a.duration)))
             }
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => self
-                .assets
-                .values()
-                .find(|a| a.source_key == name)
-                .map(|a| (a.asset_id, Some(a.duration))),
+                .asset_names
+                .get(name)
+                .copied()
+                .and_then(|aid| self.assets.get(&aid).map(|a| (aid, Some(a.duration))))
+                .or_else(|| {
+                    self.assets
+                        .values()
+                        .find(|a| a.source_key == name)
+                        .map(|a| (a.asset_id, Some(a.duration)))
+                }),
+            _ => None,
+        };
+        let resolved_poster = match (property, value) {
+            (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Unsigned(pid)) => Some(pid),
+            (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset(name)) => {
+                self.poster_names.get(name).copied()
+            }
             _ => None,
         };
         let Some(v) = self.video_mut(id) else {
@@ -344,6 +377,11 @@ impl VideoTable {
                 v.duration = dur;
             }
             return changed;
+        }
+        if let Some(pid) = resolved_poster {
+            let c = v.poster_asset_id != pid;
+            v.poster_asset_id = pid;
+            return c;
         }
         match (property, value) {
             (PROP_IMAGE_ORIGIN_X, BorrowedValue::Number(n)) => {

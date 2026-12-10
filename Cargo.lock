@@ -1256,6 +1256,8 @@ dependencies = [
  "ed25519-dalek",
  "luaur-common",
  "luaur-compiler",
+ "nux-engine",
+ "nux-riv-convert",
  "nuxie",
  "nuxie-binary",
  "nuxie-image-codec",

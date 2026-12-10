@@ -17,11 +17,14 @@ use nux_engine::motion::{
     MotionPart, PROP_KEYED_OBJECT_ID, TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE,
 };
 use nux_engine::nxcb::NxcbBuilder;
+use nux_engine::player::{EngineArtboardDef, EngineFile, EngineMotionMeta};
 use nux_engine::scene::{
     PROP_LAYOUT_HEIGHT, PROP_LAYOUT_WIDTH, PROP_PARENT_ID, TYPE_LAYOUT_COMPONENT,
 };
+use nux_engine::video::VideoAssetEntry;
 use nux_engine::{CommandId, ObjectRef};
 use nux_kernels::css_layout::keys as css_keys;
+use nux_kernels::text::font_hb::HbFont;
 use nuxie_binary::{FieldValue, RuntimeFile, RuntimeObject};
 use nuxie_schema::{FieldKind, definition_by_type_key, property_by_key_in_hierarchy};
 
@@ -162,6 +165,82 @@ pub fn convert_runtime_file(
         assets,
         artboards,
     })
+}
+
+/// Convert `.riv` bytes directly into a ready-to-instantiate [`EngineFile`] plus
+/// its full [`ConvertedRiv`] manifest/diagnostics.
+///
+/// Embedded `FontAsset`, `ScriptAsset`, and `VideoAsset` entries are registered
+/// automatically on the returned `EngineFile`. Embedded `ImageAsset` bytes can be
+/// decoded by the host's renderer `Factory` and attached via `file.register_image_with_id`.
+pub fn convert_riv_to_engine_file(
+    bytes: &[u8],
+    options: &ConvertOptions,
+) -> Result<(EngineFile, ConvertedRiv), ConvertError> {
+    let converted = convert_riv_bytes(bytes, options)?;
+    let artboards = converted
+        .artboards
+        .iter()
+        .map(|ab| EngineArtboardDef {
+            name: ab.name.clone(),
+            width: ab.width,
+            height: ab.height,
+            init_nxcb: ab.nxcb.clone(),
+            animations: ab
+                .animations
+                .iter()
+                .map(|m| EngineMotionMeta {
+                    name: m.name.clone(),
+                    definition_id: m.definition_id,
+                    is_state_machine: false,
+                })
+                .collect(),
+            state_machines: ab
+                .state_machines
+                .iter()
+                .map(|m| EngineMotionMeta {
+                    name: m.name.clone(),
+                    definition_id: m.definition_id,
+                    is_state_machine: true,
+                })
+                .collect(),
+        })
+        .collect();
+    let mut engine_file = EngineFile::from_artboards(artboards);
+    for asset in &converted.assets {
+        match asset.type_name.as_str() {
+            "FontAsset" => {
+                if let Some(font_bytes) = asset.bytes.as_deref()
+                    && let Some(font) = HbFont::decode(font_bytes)
+                {
+                    engine_file.register_font_with_id(asset.asset_id, &asset.name, font);
+                }
+            }
+            "ScriptAsset" => {
+                if let Some(bc) = asset.bytes.as_ref() {
+                    engine_file.register_script_with_id(asset.asset_id, &asset.name, bc.clone());
+                }
+            }
+            "VideoAsset" => {
+                engine_file.register_video(
+                    &asset.name,
+                    VideoAssetEntry {
+                        asset_id: asset.asset_id,
+                        source_key: asset.name.clone(),
+                        content_type: asset
+                            .extension
+                            .as_deref()
+                            .map(|ext| format!("video/{ext}"))
+                            .unwrap_or_else(|| "video/mp4".to_owned()),
+                        duration: 0.0,
+                        encoded_bytes: asset.bytes.clone(),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok((engine_file, converted))
 }
 
 fn extract_assets(file: &RuntimeFile) -> Vec<ConvertedAsset> {
@@ -764,5 +843,36 @@ mod tests {
             .apply_command_buffer(&ab.nxcb)
             .expect("converted published-font-metrics NXCB must apply cleanly");
         scene.advance(0.016);
+    }
+
+    #[test]
+    fn converts_riv_directly_to_engine_file_and_steps_engine_player() {
+        use nux_engine::EngineStepInput;
+
+        let riv_bytes = include_bytes!("../tests/fixtures/android-gpu-canvas.riv");
+        let (engine_file, converted) = convert_riv_to_engine_file(
+            riv_bytes,
+            &ConvertOptions {
+                artboard_index: None,
+                auto_play_first_animation: true,
+            },
+        )
+        .expect("convert riv to EngineFile");
+        assert_eq!(engine_file.artboard_count(), converted.artboards.len());
+
+        let mut player = engine_file.instantiate(0).expect("instantiate player");
+        let out = player
+            .step(&EngineStepInput {
+                dt: 0.016,
+                ..Default::default()
+            })
+            .expect("step");
+        assert!(out.settled);
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let draw = player.draw(&mut renderer, &mut factory);
+        assert!(
+            draw.draw.shapes_drawn > 0 || draw.draw.boxes_drawn > 0 || draw.draw.texts_drawn > 0
+        );
     }
 }

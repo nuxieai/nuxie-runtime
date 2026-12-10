@@ -28,6 +28,8 @@ path = "lib.rs"
 
 [dependencies]
 "anyhow" = { "version" = "1" }
+"nux-engine" = { "path" = "../nux-engine" }
+"nux-riv-convert" = { "path" = "../nux-riv-convert" }
 "nuxie-binary" = { "path" = "../nuxie-binary" }
 "nuxie-image-codec" = { "path" = "../nuxie-image-codec" }
 "nuxie-render-api" = { "path" = "../nuxie-render-api" }

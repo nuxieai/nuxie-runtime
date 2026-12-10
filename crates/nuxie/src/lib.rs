@@ -8,6 +8,8 @@
 //! Host authorization and allocation limits are explicit import boundaries.
 //! Applications and bindings must migrate to this API separately.
 
+pub use nux_engine as engine;
+pub use nux_riv_convert as riv_convert;
 pub use nuxie_runtime::source as runtime;
 pub use nuxie_runtime::{hosted_scene, live_move, page_player, spring_interpolator, video};
 // Renderer DTOs have their own namespace; the primary math names below are

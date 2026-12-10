@@ -68,7 +68,10 @@ if [[ "${remote_tag_revision}" != "${source_revision}" ]]; then
 fi
 
 verify_cross_host_args=()
-if [[ -f "${artifact_root}/build/cross-host-report.json" ]]; then
+if [[ -L "${artifact_root}/build/cross-host-report.json" ]]; then
+    echo "refusing symlinked cross-host report: ${artifact_root}/build/cross-host-report.json" >&2
+    exit 4
+elif [[ -f "${artifact_root}/build/cross-host-report.json" ]]; then
     verify_cross_host_args=(--cross-host-report "${artifact_root}/build/cross-host-report.json")
 fi
 

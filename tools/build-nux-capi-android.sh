@@ -219,7 +219,7 @@ do
     fi
 done
 
-if [[ "${_NUXIE_POOL_NESTED:-}" != "1" ]]; then
+if [[ "${_NUXIE_POOL_NESTED:-}" != "1" && "${_NUXIE_LOCAL_FIRST_DECISION:-}" != "local" ]]; then
     dist_status=0
     python3 "${script_dir}/bazel_runtime_build.py" android-distribution \
         --repo-root "${repo_root}" \

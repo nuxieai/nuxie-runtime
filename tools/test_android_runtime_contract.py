@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import os
 import pathlib
@@ -6,6 +7,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -732,6 +734,41 @@ class PipelineContractTests(unittest.TestCase):
 
 
 class CrossHostAndNestedVerificationTests(unittest.TestCase):
+    @staticmethod
+    def _write_homelab_receipt(
+        repo: pathlib.Path,
+        run_id: str,
+        report_bytes: bytes,
+        *,
+        call_id: str = "fc-modal-test-1",
+        exit_code: int = 0,
+        embed_as_symlink: bool = False,
+    ) -> tuple[pathlib.Path, pathlib.Path]:
+        run_dir = repo / ".nuxie/homelab" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        tarball_path = run_dir / "result.tar.gz"
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            info = tarfile.TarInfo("evidence/report.json")
+            if embed_as_symlink:
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                archive.addfile(info)
+            else:
+                info.size = len(report_bytes)
+                archive.addfile(info, io.BytesIO(report_bytes))
+        tarball_bytes = buffer.getvalue()
+        tarball_path.write_bytes(tarball_bytes)
+        receipt = {
+            "runId": run_id,
+            "exitCode": exit_code,
+            "callId": call_id,
+            "resultSha256": sha256_bytes(tarball_bytes),
+        }
+        receipt_path = run_dir / "modal-result.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        return receipt_path, tarball_path
+
     def _build_fixture(self, root: pathlib.Path):
         repo = root / "repo"
         repo.mkdir()
@@ -785,8 +822,10 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             (artifact_root / filename).write_bytes(payload)
             outputs[f"products/{filename}"] = sha256_bytes(payload)
 
+        run_id = "11111111-2222-4333-8444-abcdef012345"
         report_data = {
             "schema": "nuxie-android-distribution-result.v1",
+            "runId": run_id,
             "exitCode": 0,
             "invocation": {
                 "platform": "linux",
@@ -798,7 +837,9 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             "outputs": outputs,
         }
         report_path = root / "report.json"
-        report_path.write_text(json.dumps(report_data), encoding="utf-8")
+        report_bytes = json.dumps(report_data).encode("utf-8")
+        report_path.write_bytes(report_bytes)
+        self._write_homelab_receipt(repo, run_id, report_bytes)
         return repo, ndk, local_prebuilt, artifact_root, document, report_path, report_data
 
     def test_cross_host_verification_passes_on_matching_linux_evidence_and_fails_closed_on_mismatches(self) -> None:
@@ -806,8 +847,8 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             root = pathlib.Path(directory).resolve()
             repo, ndk, local_prebuilt, artifact_root, document, report_path, report_data = self._build_fixture(root)
 
-            # Valid Linux-attested cross-host evidence passes against macOS local NDK.
-            report = validate_cross_host_report(report_path)
+            # Valid Linux-attested cross-host evidence authenticated by local homelab receipt passes.
+            report = validate_cross_host_report(report_path, repo_root=repo)
             verify_cross_host_report_outputs(artifact_root, report)
             verify_cross_host_inputs(repo, document, ndk, local_prebuilt, report)
 
@@ -815,12 +856,15 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             link = root / "report-link.json"
             link.symlink_to(report_path)
             with self.assertRaisesRegex(ContractError, "ordinary file"):
-                validate_cross_host_report(link)
+                validate_cross_host_report(link, repo_root=repo)
 
-            # Missing/extra/bad outputs, missing owner, wrong platform, wrong schema, non-zero exitCode fail closed.
+            # Missing/extra/bad outputs, bad runId, missing owner, wrong platform, wrong schema, non-zero exitCode fail closed.
             for patch_fn, pattern in (
                 (lambda r: r.update(schema="other.v1"), "unexpected cross-host distribution report schema"),
                 (lambda r: r.update(exitCode=1), "non-zero exitCode"),
+                (lambda r: r.pop("runId"), "canonical UUID"),
+                (lambda r: r.update(runId="not-a-uuid"), "invalid runId"),
+                (lambda r: r.update(runId=r["runId"].upper()), "canonical UUID"),
                 (lambda r: r["invocation"].update(platform="macos"), "must execute on 'linux'"),
                 (lambda r: r["hostAdmission"].update(owner=""), "missing verified hostAdmission\\.owner"),
                 (lambda r: r.pop("outputs"), "missing outputs map"),
@@ -834,7 +878,49 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                     bad_path = root / "bad-report.json"
                     bad_path.write_text(json.dumps(bad), encoding="utf-8")
                     with self.assertRaisesRegex(ContractError, pattern):
-                        validate_cross_host_report(bad_path)
+                        validate_cross_host_report(bad_path, repo_root=repo)
+
+            # Receipt authentication failures:
+            # 1. Forged report with valid schema & UUID but no local .nuxie/homelab/<runId>/ directory.
+            forged = copy.deepcopy(report_data)
+            forged["runId"] = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+            forged_path = root / "forged-report.json"
+            forged_path.write_text(json.dumps(forged), encoding="utf-8")
+            with self.assertRaisesRegex(ContractError, "not authenticated by local homelab run directory"):
+                validate_cross_host_report(forged_path, repo_root=repo)
+
+            # 2. Report differs by 1 byte from evidence/report.json inside result.tar.gz.
+            modified_report = root / "one-byte-off.json"
+            modified_report.write_bytes(report_path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ContractError, "differs byte-for-byte from authenticated evidence/report\\.json"):
+                validate_cross_host_report(modified_report, repo_root=repo)
+
+            # 3. Missing modal-result.json, mismatched resultSha256, missing result.tar.gz, symlink member in tarball.
+            run_id = report_data["runId"]
+            receipt_path = repo / ".nuxie/homelab" / run_id / "modal-result.json"
+            tarball_path = repo / ".nuxie/homelab" / run_id / "result.tar.gz"
+            original_receipt = receipt_path.read_bytes()
+            original_tarball = tarball_path.read_bytes()
+            try:
+                receipt_path.unlink()
+                with self.assertRaisesRegex(ContractError, "modal-result\\.json is missing"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+
+                receipt_path.write_bytes(original_receipt)
+                tarball_path.write_bytes(original_tarball + b"x")
+                with self.assertRaisesRegex(ContractError, "result\\.tar\\.gz SHA-256 mismatch"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+
+                tarball_path.unlink()
+                with self.assertRaisesRegex(ContractError, "result\\.tar\\.gz is missing"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+
+                self._write_homelab_receipt(repo, run_id, report_path.read_bytes(), embed_as_symlink=True)
+                with self.assertRaisesRegex(ContractError, "ordinary regular file"):
+                    validate_cross_host_report(report_path, repo_root=repo)
+            finally:
+                receipt_path.write_bytes(original_receipt)
+                tarball_path.write_bytes(original_tarball)
 
             # Tampering with any of the 4 artifact files fails verify_cross_host_report_outputs.
             for filename in (

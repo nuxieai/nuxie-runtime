@@ -1,5 +1,7 @@
 import copy
+import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -8,7 +10,15 @@ from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.bazel_runtime_build import BazelRuntime, canonical, digest, retain_packaging_tool
+from tools.bazel_runtime_build import (
+    BazelRuntime,
+    PROVENANCE_KEYS,
+    canonical,
+    digest,
+    retain_packaging_tool,
+    verify_android_artifact,
+    verify_pooled_host_platform,
+)
 
 
 TARGET = "aarch64-linux-android"
@@ -206,6 +216,7 @@ class AndroidConfigurationTests(unittest.TestCase):
             ndk = (sdk / "ndk/29.0.14206865").resolve()
             prebuilt = ndk / "toolchains/llvm/prebuilt/test-host"
             (prebuilt / "sysroot").mkdir(parents=True)
+            (ndk / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = 29.0.14206865\n")
             with patch.dict("os.environ", {"ANDROID_HOME": str(sdk)}, clear=True):
                 options = BazelRuntime.options(TARGET)
             self.assertIn(f"--repo_env=ANDROID_NDK_HOME={ndk}", options)
@@ -213,6 +224,28 @@ class AndroidConfigurationTests(unittest.TestCase):
             self.assertIn(f"--action_env=BINDGEN_EXTRA_CLANG_ARGS=--target={TARGET}23 "
                           f"--sysroot={prebuilt}/sysroot -I{prebuilt}/sysroot/usr/include/{TARGET}", options)
             self.assertIn("--@rules_rust//rust/settings:extra_rustc_flag=-Clink-arg=-Wl,-z,max-page-size=16384", options)
+
+    def test_ndk_validates_source_properties_without_requiring_version_directory_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            unpacked = root / "android-ndk-r29"
+            prebuilt = unpacked / "toolchains/llvm/prebuilt/test-host"
+            (prebuilt / "sysroot").mkdir(parents=True)
+            (unpacked / "source.properties").write_text("Pkg.Desc = Android NDK\nPkg.Revision = 29.0.14206865\n")
+            with patch.dict("os.environ", {"ANDROID_NDK_HOME": str(unpacked)}, clear=True):
+                options = BazelRuntime.options(TARGET)
+            self.assertIn(f"--repo_env=ANDROID_NDK_HOME={unpacked}", options)
+
+            missing_props = root / "ndk/29.0.14206865"
+            (missing_props / "toolchains/llvm/prebuilt/test-host/sysroot").mkdir(parents=True)
+            with patch.dict("os.environ", {"ANDROID_NDK_HOME": str(missing_props)}, clear=True):
+                with self.assertRaisesRegex(ValueError, "source\\.properties"):
+                    BazelRuntime.options(TARGET)
+
+            (missing_props / "source.properties").write_text("Pkg.Revision = 28.0.13004108\n")
+            with patch.dict("os.environ", {"ANDROID_NDK_HOME": str(missing_props)}, clear=True):
+                with self.assertRaisesRegex(ValueError, "Android NDK must be 29\\.0\\.14206865"):
+                    BazelRuntime.options(TARGET)
 
 
 class ProvenanceConfigurationTests(unittest.TestCase):
@@ -243,9 +276,19 @@ class ProvenanceConfigurationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runtime = object.__new__(BazelRuntime)
             runtime.execroot = Path(directory)
+            provenance = {
+                "schemaVersion": 6,
+                "rootPackage": "nux-capi",
+                "buildSourceRevision": "revision",
+                "target": TARGET,
+                "profile": "release",
+                "rustc": "rustc 1.94.1 fixture",
+                "buildInputsHash": "b" * 64,
+                "contractFingerprint": "c" * 64,
+            }
             source = runtime.execroot / "bazel-out/shipping/libshipping.so"
             source.parent.mkdir(parents=True)
-            source.write_bytes(b"independently selected artifact")
+            source.write_bytes(PoolRoutingAndVerificationTests.minimal_elf(provenance=provenance))
             calls = []
 
             def run(command, *arguments):
@@ -254,14 +297,24 @@ class ProvenanceConfigurationTests(unittest.TestCase):
 
             runtime.run = run
             destination = runtime.execroot / "published/libshipping.so"
-            with patch.dict("os.environ", {"NUX_RUNTIME_SOURCE_REVISION": "revision"}, clear=True), patch.object(
+            env = {
+                "NUX_RUNTIME_SOURCE_REVISION": "revision",
+                "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
+                "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
+                "NUX_RUNTIME_BUILD_PROFILE": "release",
+                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
+            }
+            expected_defines = tuple(f"--define={key}={env[key]}" for key in PROVENANCE_KEYS)
+            with patch.dict("os.environ", env, clear=True), patch.object(
                 BazelRuntime, "options", return_value=["--platforms=selected"]
             ):
                 runtime.build(LABEL, TARGET, destination)
             self.assertEqual(destination.read_bytes(), source.read_bytes())
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o644)
             self.assertEqual(calls, [
-                ("build", (LABEL, "--platforms=selected", "--define=NUX_RUNTIME_SOURCE_REVISION=revision")),
-                ("cquery", (LABEL, "--platforms=selected", "--define=NUX_RUNTIME_SOURCE_REVISION=revision", "--output=files")),
+                ("build", (LABEL, "--platforms=selected", *expected_defines)),
+                ("cquery", (LABEL, "--platforms=selected", *expected_defines, "--output=files")),
             ])
 
 
@@ -297,8 +350,7 @@ class AppleConfigurationTests(unittest.TestCase):
 
 class PoolRoutingAndVerificationTests(unittest.TestCase):
     @staticmethod
-    def minimal_elf(machine=183, alignment=0x4000, provenance=None):
-        import json as _json
+    def minimal_elf(machine=183, alignment=0x4000, provenance=None, offset=0, vaddr=0, filesz=None, memsz=None):
         import struct as _struct
 
         header = bytearray(64)
@@ -309,15 +361,30 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
         _struct.pack_into("<HH", header, 16, 3, machine)  # ET_DYN
         _struct.pack_into("<Q", header, 32, 64)  # e_phoff
         _struct.pack_into("<HH", header, 54, 56, 1)  # e_phentsize, e_phnum
-        phdr = bytearray(56)
-        _struct.pack_into("<I", phdr, 0, 1)  # PT_LOAD
-        _struct.pack_into("<Q", phdr, 8, 0x4000)  # p_offset
-        _struct.pack_into("<Q", phdr, 16, 0x4000)  # p_vaddr
-        _struct.pack_into("<Q", phdr, 48, alignment)  # p_align
         payload = b""
         if provenance is not None:
-            payload = b"\x00" + _json.dumps(provenance, separators=(",", ":")).encode("utf-8") + b"\x00"
+            payload = b"\x00" + json.dumps(provenance, separators=(",", ":")).encode("utf-8") + b"\x00"
+        total_len = 64 + 56 + len(payload)
+        resolved_filesz = total_len - offset if filesz is None else filesz
+        resolved_memsz = resolved_filesz if memsz is None else memsz
+        phdr = bytearray(56)
+        _struct.pack_into("<I", phdr, 0, 1)  # PT_LOAD
+        _struct.pack_into("<Q", phdr, 8, offset)  # p_offset
+        _struct.pack_into("<Q", phdr, 16, vaddr)  # p_vaddr
+        _struct.pack_into("<Q", phdr, 32, resolved_filesz)  # p_filesz
+        _struct.pack_into("<Q", phdr, 40, resolved_memsz)  # p_memsz
+        _struct.pack_into("<Q", phdr, 48, alignment)  # p_align
         return bytes(header) + bytes(phdr) + payload
+
+    @staticmethod
+    def write_homelab_report(run_dir, platform):
+        report = Path(run_dir) / "evidence/report.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps({
+            "schema": "nuxie-native-result.v1",
+            "invocation": {"command": "build", "platform": platform},
+        }))
+        return report
 
     def test_android_distribution_routes_through_installed_pool_router_and_verifies_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -333,6 +400,7 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 "runtime_android_build_supported = 1\n"
                 "def runtime_run_compatible(startup): return True\n"
             )
+            rustc_version = "rustc 1.94.1 (e408947bf 2026-03-25) host: aarch64-apple-darwin release: 1.94.1"
             provenance = {
                 "schemaVersion": 6,
                 "rootPackage": "nux-capi",
@@ -341,13 +409,15 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 "target": TARGET,
                 "profile": "release",
                 "features": "android-vulkan,android-authored-wgsl,scripting",
-                "rustc": "rustc 1.94.1 fixture",
+                "rustc": rustc_version,
                 "buildInputsHash": "b" * 64,
                 "contractFingerprint": "c" * 64,
             }
-            delivered = root / ".nuxie/homelab/run-1/products/libnux_capi.so"
+            run_dir = root / ".nuxie/homelab/run-1"
+            delivered = run_dir / "products/libnux_capi.so"
             delivered.parent.mkdir(parents=True)
             delivered.write_bytes(self.minimal_elf(machine=183, alignment=0x4000, provenance=provenance))
+            self.write_homelab_report(run_dir, "macos")
 
             runtime = object.__new__(BazelRuntime)
             runtime.root = root
@@ -371,7 +441,7 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
                 "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
                 "NUX_RUNTIME_BUILD_PROFILE": "release",
-                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_RUSTC_VERSION": rustc_version,
                 "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
             }
             destination = root / "out/libnux_capi.so"
@@ -381,12 +451,13 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                     patch("tools.bazel_runtime_build.subprocess.run", side_effect=fake_run):
                 runtime.build(LABEL, TARGET, destination)
             self.assertEqual(destination.read_bytes(), delivered.read_bytes())
+            self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o644)
             self.assertEqual(len(invoked), 2)
             for argv in invoked:
                 self.assertEqual(argv[:3], [sys.executable, "-I", str(router_dir / "route.py")])
                 self.assertEqual(argv[3], str(runtime.executable))
 
-    def test_older_pool_router_without_android_support_does_not_route_android_builds(self):
+    def test_pool_build_enabled_only_routes_supported_android_targets_and_never_apple_targets(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             home = root / "home"
@@ -395,17 +466,74 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
             router_dir.mkdir(parents=True)
             config_dir.mkdir(parents=True)
             (config_dir / "homelab-cluster.json").write_text("{}")
+            runtime = object.__new__(BazelRuntime)
+            runtime.startup = ["--nosystem_rc", "--nohome_rc"]
+
             (router_dir / "route.py").write_text(
                 "runtime_build_supported = 1\n"
                 "def runtime_run_compatible(startup): return True\n"
             )
-            runtime = object.__new__(BazelRuntime)
-            runtime.startup = ["--nosystem_rc", "--nohome_rc"]
             with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True):
                 self.assertFalse(runtime.pool_build_enabled(TARGET))
-                self.assertTrue(runtime.pool_build_enabled("aarch64-apple-ios"))
+                self.assertFalse(runtime.pool_build_enabled("aarch64-apple-ios"))
 
-    def test_pooled_android_artifact_rejects_escape_wrong_arch_alignment_and_provenance(self):
+            (router_dir / "route.py").write_text(
+                "runtime_build_supported = 2\n"
+                "runtime_android_build_supported = 1\n"
+                "def runtime_run_compatible(startup): return True\n"
+            )
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, {}, clear=True):
+                self.assertTrue(runtime.pool_build_enabled("aarch64-linux-android"))
+                self.assertTrue(runtime.pool_build_enabled("x86_64-linux-android"))
+                for apple_target in ("aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-darwin"):
+                    self.assertFalse(runtime.pool_build_enabled(apple_target))
+
+    def test_pooled_host_platform_must_match_attested_rustc_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            homelab = root / ".nuxie/homelab"
+            run_dir = homelab / "run-host"
+            delivered = run_dir / "products/libnux_capi.so"
+            delivered.parent.mkdir(parents=True)
+            delivered.write_bytes(self.minimal_elf())
+
+            darwin_rustc = "rustc 1.94.1 (e408947bf) host: aarch64-apple-darwin release: 1.94.1"
+            linux_rustc = "rustc 1.94.1 (e408947bf) host: x86_64-unknown-linux-gnu release: 1.94.1"
+
+            # Missing evidence report fails closed.
+            with self.assertRaisesRegex(ValueError, "missing evidence report"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": darwin_rustc})
+
+            # Matching macOS and Linux platforms succeed.
+            self.write_homelab_report(run_dir, "macos")
+            verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": darwin_rustc})
+            # Linux-attested build executed on macOS fails closed.
+            with self.assertRaisesRegex(ValueError, "executed on 'macos'.*expected platform 'linux'"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": linux_rustc})
+
+            self.write_homelab_report(run_dir, "linux")
+            verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": linux_rustc})
+            # Darwin-attested build executed on Linux fails closed.
+            with self.assertRaisesRegex(ValueError, "executed on 'linux'.*expected platform 'macos'"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": darwin_rustc})
+
+            # Malformed report and missing invocation.platform fail closed.
+            report = run_dir / "evidence/report.json"
+            report.write_text("{not json")
+            with self.assertRaisesRegex(ValueError, "evidence report is malformed"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": linux_rustc})
+            report.write_text(json.dumps({"invocation": {}}))
+            with self.assertRaisesRegex(ValueError, "missing invocation\\.platform"):
+                verify_pooled_host_platform(delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": linux_rustc})
+
+            # Unknown host triple fails closed.
+            self.write_homelab_report(run_dir, "linux")
+            with self.assertRaisesRegex(ValueError, "unsupported attested rustc host triple"):
+                verify_pooled_host_platform(
+                    delivered, homelab, {"NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 host: sparc-unknown-solaris"}
+                )
+
+    def test_pooled_android_artifact_rejects_escape_wrong_arch_alignment_bounds_and_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             home = root / "home"
@@ -440,23 +568,30 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "escapes owned workspace"):
                     runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
 
-            delivered = root / ".nuxie/homelab/run-2/products/libnux_capi.so"
+            run_dir = root / ".nuxie/homelab/run-2"
+            delivered = run_dir / "products/libnux_capi.so"
             delivered.parent.mkdir(parents=True)
+            self.write_homelab_report(run_dir, "macos")
+            rustc_version = "rustc 1.94.1 (e408947bf) host: aarch64-apple-darwin release: 1.94.1"
             env = {
                 "NUX_RUNTIME_SOURCE_REVISION": "a" * 40,
                 "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
                 "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
                 "NUX_RUNTIME_BUILD_PROFILE": "release",
-                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_RUSTC_VERSION": rustc_version,
                 "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
             }
             bad_cases = [
                 (self.minimal_elf(machine=62), "wrong ELF type/arch"),
                 (self.minimal_elf(alignment=0x1000), "below 16 KiB"),
+                (self.minimal_elf(offset=0, vaddr=0x1000), "not 16 KiB congruent"),
+                (self.minimal_elf(filesz=1024, memsz=1024), "extends past EOF"),
+                (self.minimal_elf(filesz=0, memsz=0), "empty ELF LOAD segments"),
+                (self.minimal_elf(filesz=64, memsz=32), "p_filesz .* exceeds p_memsz"),
                 (self.minimal_elf(provenance={
                     "schemaVersion": 6, "rootPackage": "nux-capi",
                     "buildSourceRevision": "0" * 40, "target": TARGET,
-                    "profile": "release", "rustc": "rustc 1.94.1 fixture",
+                    "profile": "release", "rustc": rustc_version,
                     "buildInputsHash": "b" * 64, "contractFingerprint": "c" * 64,
                 }), "provenance mismatch"),
             ]
@@ -471,6 +606,66 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                             ]):
                         with self.assertRaisesRegex(ValueError, pattern):
                             runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
+
+            # Cross-host mismatch caught end-to-end inside runtime.build().
+            valid_payload = self.minimal_elf(provenance={
+                "schemaVersion": 6, "rootPackage": "nux-capi",
+                "buildSourceRevision": "a" * 40, "target": TARGET,
+                "profile": "release", "rustc": rustc_version,
+                "buildInputsHash": "b" * 64, "contractFingerprint": "c" * 64,
+            })
+            delivered.write_bytes(valid_payload)
+            self.write_homelab_report(run_dir, "linux")
+            with patch.object(Path, "home", return_value=home), patch.dict(os.environ, env, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=//bazel/platforms:" + TARGET]), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=[
+                        SimpleNamespace(returncode=0, stdout="", stderr=""),
+                        SimpleNamespace(returncode=0, stdout=str(delivered) + "\n", stderr=""),
+                    ]):
+                with self.assertRaisesRegex(ValueError, "executed on 'linux'.*expected platform 'macos'"):
+                    runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
+
+    def test_partial_android_provenance_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            elf = root / "libnux_capi.so"
+            elf.write_bytes(self.minimal_elf())
+            full_env = {
+                "NUX_RUNTIME_SOURCE_REVISION": "a" * 40,
+                "NUX_RUNTIME_BUILD_INPUTS_HASH": "b" * 64,
+                "NUX_RUNTIME_CONTRACT_FINGERPRINT": "c" * 64,
+                "NUX_RUNTIME_BUILD_PROFILE": "release",
+                "NUX_RUNTIME_RUSTC_VERSION": "rustc 1.94.1 fixture",
+                "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE": "nux-capi",
+            }
+            for missing_key in PROVENANCE_KEYS:
+                with self.subTest(missing_key=missing_key):
+                    partial = {k: v for k, v in full_env.items() if k != missing_key}
+                    with self.assertRaisesRegex(ValueError, f"partial Android provenance.*{missing_key}"):
+                        verify_android_artifact(elf, TARGET, partial)
+                    blank = dict(full_env, **{missing_key: ""})
+                    with self.assertRaisesRegex(ValueError, f"partial Android provenance.*{missing_key}"):
+                        verify_android_artifact(elf, TARGET, blank)
+
+            with self.assertRaisesRegex(ValueError, "partial Android provenance"):
+                verify_android_artifact(elf, TARGET, {"NUX_RUNTIME_BUILD_INPUTS_HASH": ""})
+
+            with self.assertRaisesRegex(ValueError, "unsupported Android distribution root package"):
+                verify_android_artifact(
+                    elf, TARGET, dict(full_env, NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE="other-pkg")
+                )
+
+            # Non-routed build with partial provenance also fails closed.
+            runtime = object.__new__(BazelRuntime)
+            runtime.execroot = root
+            source = root / "bazel-out/shipping/libnux_capi.so"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(self.minimal_elf())
+            runtime.run = lambda command, *args: "" if command == "build" else "bazel-out/shipping/libnux_capi.so\n"
+            with patch.dict(os.environ, {"NUX_RUNTIME_SOURCE_REVISION": "a" * 40}, clear=True), \
+                    patch.object(BazelRuntime, "options", return_value=["--platforms=selected"]):
+                with self.assertRaisesRegex(ValueError, "partial Android provenance"):
+                    runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
 
 
 if __name__ == "__main__":

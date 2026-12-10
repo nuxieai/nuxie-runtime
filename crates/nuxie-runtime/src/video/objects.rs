@@ -64,6 +64,9 @@ pub struct Video {
     captions_valid: bool,
     poster: Option<CoreHandle>,
     showing_poster: bool,
+    /// Decoded video frame retained while an explicit authored `poster=` is
+    /// held before playback or a seek begins (`holds_explicit_poster() == true`).
+    deferred_frame: Option<(u64, Rc<dyn RenderImage>, f64)>,
     pub(crate) sync_clock: Option<(Option<super::sync::MediaClock>, f64)>,
     pub(crate) sync_groups: Vec<std::rc::Weak<super::sync::RegisteredSynchronizationGroup>>,
     /// Only the scripts that read this video draw it.
@@ -80,6 +83,7 @@ impl Default for Video {
             captions_valid: true,
             poster: None,
             showing_poster: true,
+            deferred_frame: None,
             sync_clock: None,
             sync_groups: Vec::new(),
             drawn_by_script: false,
@@ -110,7 +114,9 @@ impl Video {
         &mut self,
         value: super::properties::Write,
     ) -> Result<(), super::playback::PlaybackError> {
-        self.playback.write_property(value)
+        self.playback.write_property(value)?;
+        self.promote_deferred_frame();
+        Ok(())
     }
     pub(crate) fn set_property_bool(
         &mut self,
@@ -166,6 +172,7 @@ impl Video {
     pub(crate) fn draw_occurrence(owner: &CoreHandle, renderer: &mut Renderer) {
         let drawn_by_script = owner
             .with_downcast_mut::<Self, _>(|video| {
+                video.promote_deferred_frame();
                 if video.showing_poster {
                     video.refresh_poster();
                 }
@@ -210,7 +217,37 @@ impl Video {
     }
     /// Frames must come from the same persistent renderer factory as this scene.
     /// The retained image owns any native surface until the renderer releases it.
+    /// When an explicit authored `poster=` is held while paused before playback
+    /// or a seek starts (`holds_explicit_poster()`), the explicit poster remains
+    /// displayed (`showing_poster = true`) and the decoded frame is retained so
+    /// it can be promoted immediately once playback begins.
     pub fn present(&mut self, generation: u64, image: Rc<dyn RenderImage>, pts: f64) -> bool {
+        if self.holds_explicit_poster() {
+            if !self.playback.can_accept_frame(generation, pts) {
+                return false;
+            }
+            self.deferred_frame = Some((generation, image, pts));
+            self.showing_poster = true;
+            self.refresh_poster();
+            return false;
+        }
+        self.deferred_frame = None;
+        if !self.playback.accept_frame(generation, pts) {
+            return false;
+        }
+        self.showing_poster = false;
+        self.image.set_runtime_frame(Some(image));
+        self.mark_frame_layer_masks_dirty();
+        true
+    }
+    /// Promote any deferred decoded frame once `holds_explicit_poster()` clears.
+    pub fn promote_deferred_frame(&mut self) -> bool {
+        if self.holds_explicit_poster() {
+            return false;
+        }
+        let Some((generation, image, pts)) = self.deferred_frame.take() else {
+            return false;
+        };
         if !self.playback.accept_frame(generation, pts) {
             return false;
         }
@@ -252,6 +289,12 @@ impl Video {
             return None;
         }
         if self.showing_poster {
+            if !self.holds_explicit_poster()
+                && let Some((generation, ref image, _)) = self.deferred_frame
+                && generation == self.playback.generation()
+            {
+                return Some(image.clone());
+            }
             self.poster_image()
         } else {
             self.image.render_image()
@@ -272,6 +315,11 @@ impl Video {
     }
     pub fn has_video_frame(&self) -> bool {
         !self.showing_poster
+            || (!self.holds_explicit_poster()
+                && self
+                    .deferred_frame
+                    .as_ref()
+                    .is_some_and(|(generation, _, _)| *generation == self.playback.generation()))
     }
     pub fn has_poster(&self) -> bool {
         self.poster.as_ref().is_some_and(|p| {
@@ -309,6 +357,7 @@ impl Video {
     }
     pub fn clear_frame(&mut self) {
         let had_frame = !self.showing_poster;
+        self.deferred_frame = None;
         self.showing_poster = true;
         self.refresh_poster();
         if had_frame {
@@ -389,7 +438,21 @@ impl Video {
                 }
                 video.poster_asset_id = poster_asset_id;
                 video.poster = poster;
-                if video.showing_poster {
+                if video.holds_explicit_poster() {
+                    if !video.showing_poster {
+                        if let Some(frame) = video.image.render_image() {
+                            video.deferred_frame = Some((
+                                video.playback.generation(),
+                                frame,
+                                video.playback.position(),
+                            ));
+                        }
+                        video.showing_poster = true;
+                    }
+                    video.refresh_poster();
+                    video.mark_frame_layer_masks_dirty();
+                    video.image.asset_updated();
+                } else if video.showing_poster && !video.promote_deferred_frame() {
                     video.refresh_poster();
                     video.mark_frame_layer_masks_dirty();
                     video.image.asset_updated();
@@ -444,6 +507,7 @@ impl Video {
         if self.drawn_by_script {
             return;
         }
+        self.promote_deferred_frame();
         if self.showing_poster {
             self.refresh_poster();
         }
@@ -628,6 +692,7 @@ impl CoreObject for Video {
             captions_valid: self.captions_valid,
             poster: self.poster.clone(),
             showing_poster: true,
+            deferred_frame: None,
             sync_clock: None,
             sync_groups: Vec::new(),
             drawn_by_script: self.drawn_by_script,
@@ -643,7 +708,10 @@ impl CoreObject for Video {
             }
             super::properties::POSITION => {
                 let value = f64::from(reader.read_float32());
-                let _ = self.write_property(super::properties::Write::Number(key, value));
+                if value.is_finite() {
+                    let _ =
+                        self.write_property(super::properties::Write::Number(key, value.max(0.0)));
+                }
                 return true;
             }
             _ => {}
@@ -653,8 +721,18 @@ impl CoreObject for Video {
             60003 => settings.autoplay = reader.read_var_uint_as::<u32>() != 0,
             60004 => settings.looping = reader.read_var_uint_as::<u32>() != 0,
             60005 => settings.muted = reader.read_var_uint_as::<u32>() != 0,
-            60006 => settings.volume = reader.read_float32(),
-            60007 => settings.rate = reader.read_float32(),
+            60006 => {
+                let value = reader.read_float32();
+                if value.is_finite() {
+                    settings.volume = value.clamp(0.0, 1.0);
+                }
+            }
+            60007 => {
+                let value = reader.read_float32();
+                if value.is_finite() {
+                    settings.rate = value.clamp(0.25, 4.0);
+                }
+            }
             60008 => settings.priority = reader.read_var_uint_as::<u32>(),
             60009 => self.poster_asset_id = reader.read_var_uint_as::<u32>(),
             60010 => settings.audio_policy = reader.read_var_uint_as::<u32>(),

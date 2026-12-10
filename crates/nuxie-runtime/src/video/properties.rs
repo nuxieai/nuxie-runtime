@@ -78,14 +78,12 @@ impl Write {
             Self::Bool(MUTED, value) => Command::Mute(value),
             Self::Bool(PAUSED, true) => Command::Pause,
             Self::Bool(PAUSED, false) => Command::Play,
-            Self::Number(POSITION, value) => Command::Seek(value),
-            Self::Number(VOLUME, value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
-                Command::Volume(value as f32)
+            Self::Number(POSITION, value) if value.is_finite() => Command::Seek(value.max(0.0)),
+            Self::Number(VOLUME, value) if value.is_finite() => {
+                Command::Volume((value as f32).clamp(0.0, 1.0))
             }
-            Self::Number(RATE, value)
-                if value.is_finite() && value > 0.0 && value <= f64::from(f32::MAX) =>
-            {
-                Command::Rate(value as f32)
+            Self::Number(RATE, value) if value.is_finite() => {
+                Command::Rate((value as f32).clamp(0.25, 4.0))
             }
             Self::Number(LOOP_START, start) => Command::LoopRange {
                 start,

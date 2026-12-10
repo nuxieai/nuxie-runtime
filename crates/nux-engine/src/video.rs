@@ -581,16 +581,16 @@ impl VideoTable {
             );
             if hidden && !v.suspended {
                 v.suspended = true;
-                if !v.paused {
+                if !v.paused && v.asset_id != u32::MAX {
                     v.pending_actions.push(VideoDecoderAction::Pause);
                 }
             } else if !hidden && v.suspended {
                 v.suspended = false;
-                if !v.paused && !v.ended {
+                if !v.paused && !v.ended && v.asset_id != u32::MAX {
                     v.pending_actions.push(VideoDecoderAction::Play);
                 }
             }
-            if v.paused || v.suspended || v.ended {
+            if v.asset_id == u32::MAX || v.paused || v.suspended || v.ended {
                 continue;
             }
             v.state = VideoPlaybackState::Playing;
@@ -818,5 +818,31 @@ mod tests {
         ));
         assert!(table.set_video_property(id, PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset("")));
         assert_eq!(table.video(id).unwrap().poster_asset_id, u32::MAX);
+
+        // UNIV-8366 P2: VideoTable::advance must remain idle when assetId == u32::MAX
+        // even when paused == false, and resume once a real source is bound.
+        let tree = TreeTable::new(0);
+        let vid = table.alloc_video(NodeIdx::ROOT);
+        assert!(table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip_a")));
+        assert!(table.set_video_property(vid, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false)));
+        let playing_stats = table.advance(0.5, &tree);
+        assert_eq!(playing_stats.playing_videos, 1);
+        assert!(playing_stats.owes_time);
+        assert!(table.video(vid).unwrap().position > 0.0);
+
+        assert!(table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("")));
+        let cleared_stats = table.advance(0.5, &tree);
+        assert_eq!(cleared_stats.playing_videos, 0);
+        assert!(!cleared_stats.owes_time);
+        let cleared = table.video(vid).unwrap();
+        assert_eq!(cleared.position, 0.0);
+        assert_eq!(cleared.state, VideoPlaybackState::Opening);
+
+        assert!(table.set_video_property(vid, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip_b")));
+        let rebound_stats = table.advance(0.5, &tree);
+        assert_eq!(rebound_stats.playing_videos, 1);
+        assert!(rebound_stats.owes_time);
+        assert_eq!(table.video(vid).unwrap().state, VideoPlaybackState::Playing);
+        assert!((table.video(vid).unwrap().position - 0.5).abs() < 1e-6);
     }
 }

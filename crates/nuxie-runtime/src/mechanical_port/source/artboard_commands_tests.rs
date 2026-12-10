@@ -18333,6 +18333,45 @@ fn a_video_by_command_supports_live_sets_refuses_starting_sets_and_disposes_on_d
         assert_ne!(v.playback.state(), PlaybackState::Failed);
     });
 
+    // UNIV-8366 P1: Command::Create / Target::New initial dynamic out-of-range
+    // volume, playbackRate, and position values clamp cleanly and never fault.
+    for (base_id, vol, rate, pos, exp_vol, exp_rate, exp_pos) in [
+        (200u64, -0.5f32, 0.0f32, -1.0f32, 0.0f64, 0.25f64, 0.0f64),
+        (210u64, 1.5f32, 0.1f32, -5.0f32, 1.0f64, 0.25f64, 0.0f64),
+        (220u64, 0.5f32, 8.0f32, 0.0f32, 0.5f64, 4.0f64, 0.0f64),
+        (230u64, 2.5f32, -1.0f32, 2.5f32, 1.0f64, 0.25f64, 2.5f64),
+    ] {
+        let mut cmds = video_commands(base_id, Some("clip"), None, false);
+        let vid_ref = ObjectRef::Id(base_id + 5);
+        cmds.push(Command::Set {
+            object: vid_ref,
+            property: key("Video", "volume"),
+            value: CommandValue::Number(vol),
+        });
+        cmds.push(Command::Set {
+            object: vid_ref,
+            property: key("Video", "playbackRate"),
+            value: CommandValue::Number(rate),
+        });
+        cmds.push(Command::Set {
+            object: vid_ref,
+            property: key("Video", "position"),
+            value: CommandValue::Number(pos),
+        });
+        live.apply(&cmds)
+            .expect("out-of-range initial video properties clamp without faulting");
+        let created = live.object(base_id + 5);
+        created.with_downcast::<Video, _>(|v| {
+            assert_eq!(v.playback.state(), PlaybackState::Opening);
+            assert_eq!(v.property_number(key("Video", "volume")), Some(exp_vol));
+            assert_eq!(
+                v.property_number(key("Video", "playbackRate")),
+                Some(exp_rate)
+            );
+            assert_eq!(v.property_number(key("Video", "position")), Some(exp_pos));
+        });
+    }
+
     // Starting attributes on an existing Video remain refused.
     for (prop_name, value) in [
         ("autoplay", CommandValue::Unsigned(0)),

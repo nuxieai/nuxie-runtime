@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -684,7 +685,14 @@ class BazelRuntime:
                 pending.unlink(missing_ok=True)
 
 
-def _stage_file_copy(source, directory, prefix, *, expected_sha256=None):
+def _lstat_if_exists(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _stage_file_copy(source, directory, prefix, *, expected_sha256=None, mode=0o644):
     source, directory = Path(source), Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     pending = None
@@ -695,7 +703,7 @@ def _stage_file_copy(source, directory, prefix, *, expected_sha256=None):
                 shutil.copyfileobj(reader, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.chmod(pending, 0o644)
+        os.chmod(pending, mode)
         if expected_sha256 is not None and digest(pending) != expected_sha256:
             raise ValueError(f"artifact changed while being staged: {source.name}")
         staged = pending
@@ -758,7 +766,8 @@ def _exclusive_publish_lock(output_root):
     output_root = Path(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
     lock_path = output_root / ".nux-capi-android.publish.lock"
-    if lock_path.is_symlink() or lock_path.is_dir():
+    lock_st = _lstat_if_exists(lock_path)
+    if lock_st is not None and not stat.S_ISREG(lock_st.st_mode):
         raise ValueError(f"publish lock path must be an ordinary file: {lock_path}")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, flags, 0o644)
@@ -777,26 +786,50 @@ def _publish_android_distribution_transaction(
     output_root,
     products_dir,
     expected_hashes,
-    report_path,
-    report_sha256,
+    report_path=None,
+    report_sha256=None,
 ):
-    """Stage all 4 assets + build/{prebuilt,cross-host-report.json,BUILD_INPUTS.json} and promote atomically."""
+    """Stage all 4 assets + build/{prebuilt,BUILD_INPUTS.json[,cross-host-report.json]} and promote atomically."""
+    if (report_path is None) != (report_sha256 is None):
+        raise ValueError("report_path and report_sha256 must either both be provided or both be None")
     output_root = Path(output_root)
     with _exclusive_publish_lock(output_root):
         for name in ANDROID_DISTRIBUTION_FILES:
             dest = output_root / name
-            if dest.is_symlink() or dest.is_dir():
+            dest_st = _lstat_if_exists(dest)
+            if dest_st is not None and not stat.S_ISREG(dest_st.st_mode):
                 raise ValueError(f"refusing to overwrite non-regular destination path: {dest}")
         build_dest = output_root / "build"
-        if build_dest.is_symlink() or (build_dest.exists() and not build_dest.is_dir()):
+        build_st = _lstat_if_exists(build_dest)
+        if build_st is not None and not stat.S_ISDIR(build_st.st_mode):
             raise ValueError(f"refusing to overwrite non-directory build path: {build_dest}")
 
         staged_files = {}
         backup_files = {}
+        retained_backups = set()
         staged_build = None
         build_backup = None
+        retained_build_backup = False
         promoted_files = []
         build_promoted = False
+
+        def _cleanup():
+            nonlocal staged_build, build_backup
+            for name in list(staged_files):
+                staged_files.pop(name).unlink(missing_ok=True)
+            for name in list(backup_files):
+                backup = backup_files.pop(name)
+                if backup not in retained_backups:
+                    backup.unlink(missing_ok=True)
+            if staged_build is not None:
+                if staged_build.exists():
+                    shutil.rmtree(staged_build, ignore_errors=True)
+                staged_build = None
+            if build_backup is not None and not retained_build_backup:
+                if build_backup.exists():
+                    shutil.rmtree(build_backup, ignore_errors=True)
+                build_backup = None
+
         try:
             for name in ANDROID_DISTRIBUTION_FILES:
                 staged_files[name] = _stage_file_copy(
@@ -811,13 +844,14 @@ def _publish_android_distribution_transaction(
                 staged_files["NuxieRuntimeAndroid.zip"],
                 staged_build / "prebuilt",
             )
-            staged_report = _stage_file_copy(
-                report_path,
-                staged_build,
-                ".cross-host-report.json-",
-                expected_sha256=report_sha256,
-            )
-            os.replace(staged_report, staged_build / "cross-host-report.json")
+            if report_path is not None:
+                staged_report = _stage_file_copy(
+                    report_path,
+                    staged_build,
+                    ".cross-host-report.json-",
+                    expected_sha256=report_sha256,
+                )
+                os.replace(staged_report, staged_build / "cross-host-report.json")
             staged_inputs = _stage_file_copy(
                 staged_files["NuxieRuntimeAndroid-BUILD_INPUTS.json"],
                 staged_build,
@@ -826,52 +860,68 @@ def _publish_android_distribution_transaction(
             )
             os.replace(staged_inputs, staged_build / "BUILD_INPUTS.json")
 
-            # Copy (never move) pre-existing live release files so live paths stay intact until replaced.
-            for name in ANDROID_DISTRIBUTION_FILES:
-                dest = output_root / name
-                if dest.exists():
-                    backup_files[name] = _stage_file_copy(
-                        dest,
-                        output_root,
-                        f".{name}.backup-",
-                    )
-
+            # Defer SIGTERM/SIGINT across live-asset backup, promotion, rollback, and cleanup
+            # so any deferred termination signal is replayed only after cleanup finishes.
             with _defer_termination_signals():
                 try:
+                    # Copy (never move) pre-existing live release files so live paths stay intact until replaced.
+                    for name in ANDROID_DISTRIBUTION_FILES:
+                        dest = output_root / name
+                        dest_st = _lstat_if_exists(dest)
+                        if dest_st is not None:
+                            if not stat.S_ISREG(dest_st.st_mode):
+                                raise ValueError(f"refusing to overwrite non-regular destination path: {dest}")
+                            backup_files[name] = _stage_file_copy(
+                                dest,
+                                output_root,
+                                f".{name}.backup-",
+                                mode=stat.S_IMODE(dest_st.st_mode),
+                            )
+
                     for name in ANDROID_DISTRIBUTION_FILES:
                         staged = staged_files[name]
                         os.replace(staged, output_root / name)
                         staged_files.pop(name, None)
                         promoted_files.append(name)
-                    if build_dest.exists():
+                    build_st = _lstat_if_exists(build_dest)
+                    if build_st is not None:
+                        if not stat.S_ISDIR(build_st.st_mode):
+                            raise ValueError(f"refusing to overwrite non-directory build path: {build_dest}")
                         build_backup = output_root / f".build.backup-{uuid.uuid4().hex}"
                         os.rename(build_dest, build_backup)
                     os.rename(staged_build, build_dest)
                     staged_build = None
                     build_promoted = True
                 except BaseException:
-                    if build_promoted and build_dest.exists():
-                        shutil.rmtree(build_dest, ignore_errors=True)
+                    if build_promoted and _lstat_if_exists(build_dest) is not None:
+                        try:
+                            shutil.rmtree(build_dest)
+                        except OSError:
+                            pass
                     if build_backup is not None and build_backup.exists():
-                        os.rename(build_backup, build_dest)
-                        build_backup = None
+                        try:
+                            os.rename(build_backup, build_dest)
+                            build_backup = None
+                        except OSError:
+                            retained_build_backup = True
                     for name in reversed(promoted_files):
                         dest = output_root / name
                         backup = backup_files.pop(name, None)
                         if backup is not None and backup.exists():
-                            os.replace(backup, dest)
+                            try:
+                                os.replace(backup, dest)
+                            except OSError:
+                                retained_backups.add(backup)
                         else:
-                            dest.unlink(missing_ok=True)
+                            try:
+                                dest.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                     raise
+                finally:
+                    _cleanup()
         finally:
-            for leftover in staged_files.values():
-                leftover.unlink(missing_ok=True)
-            for backup in backup_files.values():
-                backup.unlink(missing_ok=True)
-            if staged_build is not None and staged_build.exists():
-                shutil.rmtree(staged_build, ignore_errors=True)
-            if build_backup is not None and build_backup.exists():
-                shutil.rmtree(build_backup, ignore_errors=True)
+            _cleanup()
 
 
 def run_android_distribution(*, repo_root, output_root, source_revision, source_date_epoch, ndk_root):
@@ -889,165 +939,222 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
     router = pool_router(["--nosystem_rc", "--nohome_rc"])
     if router is None or getattr(router, "runtime_android_distribution_supported", 0) < 1:
         return ANDROID_DISTRIBUTION_FALLBACK_EXIT
-    local_command = ["/bin/bash", str(repo_root / "tools/build-nux-capi-android.sh"), str(output_root)]
     signature = inspect.signature(router.android_distribution)
     accepts_local_command = (
         "local_command" in signature.parameters
         or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
     )
-    if accepts_local_command:
-        outcome = router.android_distribution(
-            repo_root, source_revision, source_date_epoch, local_command=local_command
-        )
-    else:
-        outcome = router.android_distribution(repo_root, source_revision, source_date_epoch)
-    if outcome is None:
-        return ANDROID_DISTRIBUTION_FALLBACK_EXIT
-
-    exit_code, delivered_dir = outcome
-    if delivered_dir is None:
-        if exit_code != 0:
-            raise ValueError(f"local-first Android distribution failed with exit code {exit_code}")
-        return 0
-    if exit_code != 0:
-        raise ValueError(f"pooled Android distribution failed with exit code {exit_code}")
-
-    delivered_path = Path(delivered_dir)
-    if not delivered_path.is_dir() or delivered_path.is_symlink():
-        raise ValueError(f"pooled Android distribution output must be an ordinary directory: {delivered_path}")
-    homelab_root = (repo_root / ".nuxie/homelab").resolve()
-    delivered_resolved = delivered_path.resolve()
-    if not delivered_resolved.is_relative_to(homelab_root) or delivered_resolved == homelab_root:
-        raise ValueError(f"pooled Android distribution output escapes homelab directory: {delivered_path}")
-
-    evidence_dir = delivered_resolved / "evidence"
-    if not evidence_dir.is_dir() or evidence_dir.is_symlink():
-        raise ValueError(f"pooled Android distribution evidence directory missing: {evidence_dir}")
-    report_path = evidence_dir / "report.json"
-    if not report_path.is_file() or report_path.is_symlink():
-        raise ValueError(f"pooled Android distribution missing evidence report: {report_path}")
-    report_bytes = report_path.read_bytes()
-    report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+    local_staging_root = None
     try:
-        report = json.loads(report_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"pooled Android distribution evidence report is malformed: {report_path}") from error
-    if not isinstance(report, dict):
-        raise ValueError(f"pooled Android distribution evidence report must be a JSON object: {report_path}")
-    if report.get("schema") != "nuxie-android-distribution-result.v1":
-        raise ValueError(f"unexpected Android distribution report schema: {report.get('schema')!r}")
-    if report.get("exitCode") != 0:
-        raise ValueError(f"pooled Android distribution report recorded non-zero exitCode: {report.get('exitCode')!r}")
-
-    invocation = report.get("invocation")
-    if not isinstance(invocation, dict):
-        raise ValueError("pooled Android distribution report missing invocation metadata")
-    if invocation.get("platform") != "linux":
-        raise ValueError(f"pooled Android distribution must execute on 'linux', found {invocation.get('platform')!r}")
-    if invocation.get("sourceRevision") != source_revision:
-        raise ValueError(
-            f"pooled Android distribution sourceRevision mismatch: {invocation.get('sourceRevision')!r}"
-        )
-    if invocation.get("sourceDateEpoch") != source_date_epoch:
-        raise ValueError(
-            f"pooled Android distribution sourceDateEpoch mismatch: {invocation.get('sourceDateEpoch')!r}"
-        )
-    if invocation.get("ndkVersion") != ANDROID_NDK_VERSION:
-        raise ValueError(f"pooled Android distribution ndkVersion mismatch: {invocation.get('ndkVersion')!r}")
-
-    outputs = report.get("outputs")
-    if not isinstance(outputs, dict):
-        raise ValueError("pooled Android distribution report missing outputs map")
-    expected_keys = {f"products/{name}" for name in ANDROID_DISTRIBUTION_FILES}
-    if set(outputs) != expected_keys:
-        raise ValueError(
-            "pooled Android distribution report outputs differ from expected 4 files: "
-            f"missing={sorted(expected_keys - set(outputs))}, "
-            f"extra={sorted(set(outputs) - expected_keys)}"
-        )
-    product_outputs = outputs
-
-    products_dir = delivered_resolved / "products"
-    if not products_dir.is_dir() or products_dir.is_symlink():
-        raise ValueError(f"pooled Android distribution products directory missing: {products_dir}")
-    actual_entries = sorted(entry.name for entry in products_dir.iterdir())
-    if actual_entries != sorted(ANDROID_DISTRIBUTION_FILES):
-        raise ValueError(
-            f"pooled Android distribution products directory contains unexpected entries: {actual_entries}"
-        )
-    expected_hashes = {}
-    for name in ANDROID_DISTRIBUTION_FILES:
-        rel = f"products/{name}"
-        expected_hash = product_outputs[rel]
-        if not isinstance(expected_hash, str) or _SHA256_HEX.match(expected_hash) is None:
-            raise ValueError(f"pooled Android distribution report has invalid SHA-256 for {rel}")
-        artifact_path = products_dir / name
-        if not artifact_path.is_file() or artifact_path.is_symlink():
-            raise ValueError(f"pooled Android distribution artifact must be an ordinary file: {artifact_path}")
-        actual_hash = digest(artifact_path)
-        if actual_hash != expected_hash:
-            raise ValueError(
-                f"pooled Android distribution SHA-256 mismatch for {rel}: expected {expected_hash}, got {actual_hash}"
+        if accepts_local_command:
+            output_root.mkdir(parents=True, exist_ok=True)
+            local_staging_root = Path(tempfile.mkdtemp(prefix=".local-dist-stage-", dir=output_root))
+            local_command = [
+                "/usr/bin/env",
+                f"ANDROID_NDK_HOME={ndk_root}",
+                f"ANDROID_NDK_ROOT={ndk_root}",
+                "/bin/bash",
+                str(repo_root / "tools/build-nux-capi-android.sh"),
+                "--expect-source-revision",
+                source_revision,
+                "--expect-source-date-epoch",
+                str(source_date_epoch),
+                str(local_staging_root),
+            ]
+            outcome = router.android_distribution(
+                repo_root, source_revision, source_date_epoch, local_command=local_command
             )
-        expected_hashes[name] = expected_hash
+        else:
+            outcome = router.android_distribution(repo_root, source_revision, source_date_epoch)
+        if outcome is None:
+            return ANDROID_DISTRIBUTION_FALLBACK_EXIT
 
-    contract_script = Path(__file__).resolve().parent / "android_runtime_contract.py"
-    verify_result = subprocess.run(
-        [
-            sys.executable,
-            str(contract_script),
-            "verify",
-            "--repo-root",
-            str(repo_root),
-            "--artifact-root",
-            str(products_dir),
-            "--ndk-root",
-            str(ndk_root),
-            "--cross-host-report",
-            str(report_path),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if verify_result.returncode != 0:
-        detail = (verify_result.stderr or verify_result.stdout).strip()
-        raise ValueError(f"caller-side Android contract verification failed:\n{detail}")
+        exit_code, delivered_dir = outcome
+        if delivered_dir is None:
+            if exit_code != 0:
+                raise ValueError(f"local-first Android distribution failed with exit code {exit_code}")
+            if local_staging_root is None:
+                raise ValueError("local-first Android distribution returned no delivered directory without staging")
+            local_hashes = {}
+            for name in ANDROID_DISTRIBUTION_FILES:
+                staged_artifact = local_staging_root / name
+                st = _lstat_if_exists(staged_artifact)
+                if st is None or not stat.S_ISREG(st.st_mode):
+                    raise ValueError(
+                        f"local-first Android distribution artifact must be an ordinary file: {staged_artifact}"
+                    )
+                local_hashes[name] = digest(staged_artifact)
+            _publish_android_distribution_transaction(
+                output_root=output_root,
+                products_dir=local_staging_root,
+                expected_hashes=local_hashes,
+                report_path=None,
+                report_sha256=None,
+            )
+            print(
+                f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
+                f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
+                f"Build inputs: {output_root / 'NuxieRuntimeAndroid-BUILD_INPUTS.json'}\n"
+                f"Sizes: {output_root / 'NuxieRuntimeAndroid-SIZE_REPORT.json'}"
+            )
+            return 0
+        if local_staging_root is not None and local_staging_root.exists():
+            shutil.rmtree(local_staging_root, ignore_errors=True)
+            local_staging_root = None
+        if exit_code != 0:
+            raise ValueError(f"pooled Android distribution failed with exit code {exit_code}")
 
-    with tempfile.TemporaryDirectory(prefix="nuxie-android-release-notes-") as notes_dir:
-        notes_path = Path(notes_dir) / "release-notes.md"
-        notes_result = subprocess.run(
-            [
-                sys.executable,
-                str(contract_script),
-                "release-notes",
-                "--artifact-root",
-                str(products_dir),
-                str(notes_path),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
+        delivered_path = Path(delivered_dir)
+        if not delivered_path.is_dir() or delivered_path.is_symlink():
+            raise ValueError(f"pooled Android distribution output must be an ordinary directory: {delivered_path}")
+        homelab_root = (repo_root / ".nuxie/homelab").resolve()
+        delivered_resolved = delivered_path.resolve()
+        if not delivered_resolved.is_relative_to(homelab_root) or delivered_resolved == homelab_root:
+            raise ValueError(f"pooled Android distribution output escapes homelab directory: {delivered_path}")
+
+        evidence_dir = delivered_resolved / "evidence"
+        if not evidence_dir.is_dir() or evidence_dir.is_symlink():
+            raise ValueError(f"pooled Android distribution evidence directory missing: {evidence_dir}")
+        report_path = evidence_dir / "report.json"
+        if not report_path.is_file() or report_path.is_symlink():
+            raise ValueError(f"pooled Android distribution missing evidence report: {report_path}")
+        report_bytes = report_path.read_bytes()
+        report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+        try:
+            report = json.loads(report_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"pooled Android distribution evidence report is malformed: {report_path}") from error
+        if not isinstance(report, dict):
+            raise ValueError(f"pooled Android distribution evidence report must be a JSON object: {report_path}")
+        if report.get("schema") != "nuxie-android-distribution-result.v1":
+            raise ValueError(f"unexpected Android distribution report schema: {report.get('schema')!r}")
+        if report.get("exitCode") != 0:
+            raise ValueError(f"pooled Android distribution report recorded non-zero exitCode: {report.get('exitCode')!r}")
+
+        invocation = report.get("invocation")
+        if not isinstance(invocation, dict):
+            raise ValueError("pooled Android distribution report missing invocation metadata")
+        if invocation.get("platform") != "linux":
+            raise ValueError(f"pooled Android distribution must execute on 'linux', found {invocation.get('platform')!r}")
+        if invocation.get("sourceRevision") != source_revision:
+            raise ValueError(
+                f"pooled Android distribution sourceRevision mismatch: {invocation.get('sourceRevision')!r}"
+            )
+        if invocation.get("sourceDateEpoch") != source_date_epoch:
+            raise ValueError(
+                f"pooled Android distribution sourceDateEpoch mismatch: {invocation.get('sourceDateEpoch')!r}"
+            )
+        if invocation.get("ndkVersion") != ANDROID_NDK_VERSION:
+            raise ValueError(f"pooled Android distribution ndkVersion mismatch: {invocation.get('ndkVersion')!r}")
+
+        outputs = report.get("outputs")
+        if not isinstance(outputs, dict):
+            raise ValueError("pooled Android distribution report missing outputs map")
+        expected_keys = {f"products/{name}" for name in ANDROID_DISTRIBUTION_FILES}
+        if set(outputs) != expected_keys:
+            raise ValueError(
+                "pooled Android distribution report outputs differ from expected 4 files: "
+                f"missing={sorted(expected_keys - set(outputs))}, "
+                f"extra={sorted(set(outputs) - expected_keys)}"
+            )
+        product_outputs = outputs
+
+        products_dir = delivered_resolved / "products"
+        if not products_dir.is_dir() or products_dir.is_symlink():
+            raise ValueError(f"pooled Android distribution products directory missing: {products_dir}")
+        actual_entries = sorted(entry.name for entry in products_dir.iterdir())
+        if actual_entries != sorted(ANDROID_DISTRIBUTION_FILES):
+            raise ValueError(
+                f"pooled Android distribution products directory contains unexpected entries: {actual_entries}"
+            )
+        expected_hashes = {}
+        for name in ANDROID_DISTRIBUTION_FILES:
+            rel = f"products/{name}"
+            expected_hash = product_outputs[rel]
+            if not isinstance(expected_hash, str) or _SHA256_HEX.match(expected_hash) is None:
+                raise ValueError(f"pooled Android distribution report has invalid SHA-256 for {rel}")
+            artifact_path = products_dir / name
+            if not artifact_path.is_file() or artifact_path.is_symlink():
+                raise ValueError(f"pooled Android distribution artifact must be an ordinary file: {artifact_path}")
+            actual_hash = digest(artifact_path)
+            if actual_hash != expected_hash:
+                raise ValueError(
+                    f"pooled Android distribution SHA-256 mismatch for {rel}: expected {expected_hash}, got {actual_hash}"
+                )
+            expected_hashes[name] = expected_hash
+
+        contract_script = Path(__file__).resolve().parent / "android_runtime_contract.py"
+        with tempfile.TemporaryDirectory(prefix="nuxie-android-verify-") as verify_tmp:
+            verify_root = Path(verify_tmp)
+            verify_products = verify_root / "products"
+            verify_products.mkdir()
+            for name in ANDROID_DISTRIBUTION_FILES:
+                staged = _stage_file_copy(
+                    products_dir / name,
+                    verify_products,
+                    "." + name + "-",
+                    expected_sha256=expected_hashes[name],
+                )
+                os.replace(staged, verify_products / name)
+
+            verify_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(contract_script),
+                    "verify",
+                    "--repo-root",
+                    str(repo_root),
+                    "--artifact-root",
+                    str(verify_products),
+                    "--ndk-root",
+                    str(ndk_root),
+                    "--cross-host-report",
+                    str(report_path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if verify_result.returncode != 0:
+                detail = (verify_result.stderr or verify_result.stdout).strip()
+                raise ValueError(f"caller-side Android contract verification failed:\n{detail}")
+
+            notes_path = verify_root / "release-notes.md"
+            notes_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(contract_script),
+                    "release-notes",
+                    "--artifact-root",
+                    str(verify_products),
+                    str(notes_path),
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if notes_result.returncode != 0:
+                detail = (notes_result.stderr or notes_result.stdout).strip()
+                raise ValueError(f"caller-side Android release-notes rendering failed:\n{detail}")
+
+            _publish_android_distribution_transaction(
+                output_root=output_root,
+                products_dir=verify_products,
+                expected_hashes=expected_hashes,
+                report_path=report_path,
+                report_sha256=report_sha256,
+            )
+
+        print(
+            f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
+            f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
+            f"Build inputs: {output_root / 'NuxieRuntimeAndroid-BUILD_INPUTS.json'}\n"
+            f"Sizes: {output_root / 'NuxieRuntimeAndroid-SIZE_REPORT.json'}"
         )
-        if notes_result.returncode != 0:
-            detail = (notes_result.stderr or notes_result.stdout).strip()
-            raise ValueError(f"caller-side Android release-notes rendering failed:\n{detail}")
-
-    _publish_android_distribution_transaction(
-        output_root=output_root,
-        products_dir=products_dir,
-        expected_hashes=expected_hashes,
-        report_path=report_path,
-        report_sha256=report_sha256,
-    )
-
-    print(
-        f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
-        f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
-        f"Build inputs: {output_root / 'NuxieRuntimeAndroid-BUILD_INPUTS.json'}\n"
-        f"Sizes: {output_root / 'NuxieRuntimeAndroid-SIZE_REPORT.json'}"
-    )
-    return 0
+        return 0
+    finally:
+        if local_staging_root is not None and local_staging_root.exists():
+            shutil.rmtree(local_staging_root, ignore_errors=True)
 
 
 def main():

@@ -51,10 +51,24 @@ pub unsafe extern "C" fn nux_player_layout_size_set(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = player.artboard.instance.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
+        let changed = if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let prev = dod.player.layout_size();
+            if dod.player.set_layout_size(width, height).is_err() {
+                return NuxStatus::InvalidArgument;
+            }
+            prev != (width, height)
+        } else {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            artboard.set_artboard_dimensions(width, height)
         };
-        let changed = artboard.set_artboard_dimensions(width, height);
         player
             .artboard
             .commit_runtime_change(changed)
@@ -81,10 +95,20 @@ pub unsafe extern "C" fn nux_player_layout_size(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(artboard) = player.artboard.instance.try_borrow() else {
-            return NuxStatus::ReentrantCall;
+        let (width, height) = if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            dod.player.layout_size()
+        } else {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(artboard) = artboard_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            artboard.artboard_dimensions()
         };
-        let (width, height) = artboard.artboard_dimensions();
         let value = NuxPlayerLayoutSize {
             width,
             height,
@@ -117,7 +141,24 @@ pub unsafe extern "C" fn nux_player_content_height(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(artboard) = player.artboard.instance.try_borrow() else {
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            return match dod.player.scene.awake_content_height() {
+                Some(height) => {
+                    unsafe {
+                        *out_height = height;
+                    }
+                    NuxStatus::Ok
+                }
+                None => NuxStatus::NotFound,
+            };
+        }
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(artboard) = artboard_cell.try_borrow() else {
             return NuxStatus::ReentrantCall;
         };
         match player.page_player.content_height(&artboard) {

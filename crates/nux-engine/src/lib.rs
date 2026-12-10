@@ -41,6 +41,7 @@ pub use motion::{
     InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
     PropertyTransitionSpec, PropertyWrite, SpringTransition, StateChangeReport, TransitionValue,
 };
+pub use nux_kernels::text::font_hb::HbFont;
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
     NxcbBuilder, ObjectRefSlice, SCHEMA_DIGEST, SurfaceFlightRef, SurfaceFlightSlice, TargetSlice,

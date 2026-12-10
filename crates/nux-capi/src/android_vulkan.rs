@@ -617,8 +617,38 @@ fn with_rendered_player<T>(
     session.record_ore_replay_marker();
     let mut recording = session.make_screen_renderer(0);
     recording.save();
-    {
-        let artboard = player.artboard.instance.try_borrow_mut().map_err(|_| {
+    if let Some(dod_cell) = player.artboard.dod.as_ref() {
+        let mut dod = dod_cell.try_borrow_mut().map_err(|_| {
+            ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
+        })?;
+        let (w, h) = dod.player.layout_size();
+        let bounds = (0.0, 0.0, w, h);
+        let transform = if fit == NUX_ANDROID_VULKAN_RENDERER_FIT_CONTAIN_CENTER {
+            Some(centered_contain_transform(
+                bounds,
+                (state.pixel_width, state.pixel_height),
+            )?)
+        } else if fit == NUX_ANDROID_VULKAN_RENDERER_FIT_LAYOUT {
+            Some(
+                super::renderer_layout::layout_transform(
+                    bounds,
+                    (state.pixel_width, state.pixel_height),
+                    layout_scale_factor,
+                )
+                .map_err(|message| ApiFailure::new(NuxStatus::InvalidArgument, message))?,
+            )
+        } else {
+            None
+        };
+        if let Some(transform) = transform {
+            recording.transform(transform);
+        }
+        dod.draw_with_renderer(recording.as_mut());
+    } else {
+        let artboard_cell = player.artboard.legacy_instance().map_err(|status| {
+            ApiFailure::new(status, "player occurrence has no legacy artboard")
+        })?;
+        let artboard = artboard_cell.try_borrow_mut().map_err(|_| {
             ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
         })?;
         let transform = if fit == NUX_ANDROID_VULKAN_RENDERER_FIT_CONTAIN_CENTER {

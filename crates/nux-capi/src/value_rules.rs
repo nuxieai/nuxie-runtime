@@ -266,7 +266,10 @@ pub unsafe extern "C" fn nux_file_set_value_rules_with_result(
                 .set_rules(&owned)
                 .map_or_else(install_error, |()| NuxStatus::Ok);
         }
-        let mut policy = nuxie::RuntimeValuePolicy::new(file.file.clone());
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::InvalidArgument;
+        };
+        let mut policy = nuxie::RuntimeValuePolicy::new(legacy_file.clone());
         match policy.set_rules(&owned) {
             Ok(()) => {
                 *slot = Some(policy);

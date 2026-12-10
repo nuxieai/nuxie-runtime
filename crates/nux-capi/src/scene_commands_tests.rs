@@ -5116,3 +5116,46 @@ fn surface_flight_commands_round_trip_and_apply_through_c_api() {
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+#[test]
+fn empty_file_capi_uses_dod_engine_with_zero_mechanical_port_objects() {
+    use crate::*;
+
+    let callbacks = NuxRenderCallbacks::default();
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(320.0, 200.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        let file_ref = &*file;
+        assert!(file_ref.dod.is_some(), "empty file must use DOD backend");
+        assert!(
+            file_ref.legacy_file().is_err(),
+            "empty file must allocate zero mechanical_port File handles"
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        let inst_ref = &*instance;
+        assert!(
+            inst_ref.occurrence.dod.is_some(),
+            "empty artboard occurrence must use DOD backend"
+        );
+        assert!(
+            inst_ref.occurrence.legacy_instance().is_err(),
+            "empty artboard occurrence must allocate zero mechanical_port ArtboardInstance objects"
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+        let mut info = NuxPlayerInfo::default();
+        assert_eq!(nux_player_info(player, &mut info), NuxStatus::Ok);
+        assert_eq!(info.kind, NuxPlayerKind::StateMachine);
+
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

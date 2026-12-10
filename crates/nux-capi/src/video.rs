@@ -366,7 +366,7 @@ impl LiveVideoOccurrences {
 fn current_videos(player: &NuxPlayer) -> Result<Vec<LiveVideo>, NuxStatus> {
     let artboard = player
         .artboard
-        .instance
+        .legacy_instance()?
         .try_borrow()
         .map_err(|_| NuxStatus::ReentrantCall)?;
     let mut moves = nuxie::live_move::LiveMoves::default();
@@ -502,7 +502,7 @@ pub(crate) fn with_video<R>(
     let _occurrence = enter_occurrence(&player.artboard)?;
     let artboard = player
         .artboard
-        .instance
+        .legacy_instance()?
         .try_borrow()
         .map_err(|_| NuxStatus::ReentrantCall)?;
     let mut moves = nuxie::live_move::LiveMoves::default();
@@ -607,6 +607,12 @@ pub unsafe extern "C" fn nux_player_visit_videos(
             let _handle = enter_handle(player, HandleKind::Player)?;
             let player = unsafe { &*player };
             let _occurrence = enter_occurrence(&player.artboard)?;
+            if let Some(dod_cell) = player.artboard.dod.as_ref() {
+                let dod = dod_cell
+                    .try_borrow()
+                    .map_err(|_| NuxStatus::ReentrantCall)?;
+                return dod.visit_videos(Some(callback), user_data);
+            }
             let videos = current_videos(player)?;
             for video in videos {
                 let id = video.id;

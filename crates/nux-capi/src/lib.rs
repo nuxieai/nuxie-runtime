@@ -48,6 +48,7 @@ mod android_vulkan;
     feature = "android-authored-wgsl"
 ))]
 mod android_product_import;
+mod dod_backend;
 
 #[cfg(all(
     feature = "android-vulkan",
@@ -252,8 +253,20 @@ pub enum NuxStatus {
     LimitExceeded = 11,
 }
 
+pub(crate) struct LegacyFileSlot(Option<RuntimeFileHandle>);
+
+#[cfg(test)]
+impl std::ops::Deref for LegacyFileSlot {
+    type Target = RuntimeFileHandle;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("legacy file handle")
+    }
+}
+
 pub struct NuxFile {
-    file: RuntimeFileHandle,
+    file: LegacyFileSlot,
+    dod: Option<dod_backend::DodFile>,
     metadata: FileMetadataCatalog,
     view_model_catalog: Arc<NuxViewModelCatalog>,
     #[cfg(feature = "scripting")]
@@ -268,6 +281,12 @@ pub struct NuxFile {
         feature = "android-vulkan"
     ))]
     asset_hooks: Option<Arc<asset_hooks::AssetCatalog>>,
+}
+
+impl NuxFile {
+    pub(crate) fn legacy_file(&self) -> Result<&RuntimeFileHandle, NuxStatus> {
+        self.file.0.as_ref().ok_or(NuxStatus::InvalidArgument)
+    }
 }
 
 #[derive(Default)]
@@ -400,12 +419,34 @@ impl FileMetadataCatalog {
     }
 }
 
+pub(crate) struct LegacyInstanceSlot(Option<RefCell<ArtboardInstance>>);
+
+impl LegacyInstanceSlot {
+    pub(crate) fn as_ref(&self) -> Option<&RefCell<ArtboardInstance>> {
+        self.0.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, ArtboardInstance> {
+        self.0.as_ref().expect("legacy artboard instance").borrow()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, ArtboardInstance> {
+        self.0
+            .as_ref()
+            .expect("legacy artboard instance")
+            .borrow_mut()
+    }
+}
+
 struct ArtboardOccurrence {
     // Slots, retained video identities and live-move history belong to this
     // shared scene. Every player uses the same occurrence mutation guard.
     video_occurrences: RefCell<video::VideoOccurrences>,
     scene_step: Cell<u64>,
-    instance: RefCell<ArtboardInstance>,
+    instance: LegacyInstanceSlot,
+    dod: Option<RefCell<dod_backend::DodOccurrence>>,
     #[cfg(feature = "scripting")]
     scripted: Option<Rc<nuxie::ScriptedFile>>,
     bound_view_model: RefCell<Option<RuntimeOwnedViewModelHandle>>,
@@ -441,6 +482,10 @@ struct ArtboardOccurrence {
 }
 
 impl ArtboardOccurrence {
+    pub(crate) fn legacy_instance(&self) -> Result<&RefCell<ArtboardInstance>, NuxStatus> {
+        self.instance.as_ref().ok_or(NuxStatus::InvalidArgument)
+    }
+
     /// Report the artboard-to-surface scale that the renderer applies, so this
     /// occurrence's scripts can size offscreen canvases through
     /// `context:pixelRatio()`. Without a fit transform one artboard unit is one
@@ -560,7 +605,7 @@ fn begin_bound_view_model_change_capture(
         return Ok(None);
     };
     let artboard = occurrence
-        .instance
+        .legacy_instance()?
         .try_borrow()
         .map_err(|_| NuxStatus::ReentrantCall)?;
     let mut owners = Vec::new();
@@ -597,9 +642,14 @@ fn commit_legacy_runtime_change_or_poison(
         capture,
     }) = view_model_capture
     {
-        let current_roots = occurrence.instance.try_borrow().ok().and_then(|artboard| {
-            player_view_models::scene_roots(&artboard, &root, MAX_PLAYER_STEP_STATE_CHANGES).ok()
-        });
+        let current_roots = occurrence
+            .instance
+            .as_ref()
+            .and_then(|cell| cell.try_borrow().ok())
+            .and_then(|artboard| {
+                player_view_models::scene_roots(&artboard, &root, MAX_PLAYER_STEP_STATE_CHANGES)
+                    .ok()
+            });
         let Some(current_roots) = current_roots else {
             invalidate_unresolved_legacy_view_model_changes(&owners);
             occurrence.poisoned.set(true);
@@ -793,6 +843,7 @@ pub struct NuxPlayer {
     view_model_catalog: Arc<NuxViewModelCatalog>,
     selection_index: usize,
     selection_name: Box<[u8]>,
+    dod_kind: Option<NuxPlayerKind>,
 }
 
 /// Owned view-model context for driving an artboard's data binds.
@@ -2188,7 +2239,8 @@ fn import_callback_file(
             .map_err(|status| format!("view-model metadata import failed: {status:?}"))?,
     );
     Ok(NuxFile {
-        file,
+        file: LegacyFileSlot(Some(file)),
+        dod: None,
         metadata,
         view_model_catalog,
         #[cfg(feature = "scripting")]
@@ -2268,7 +2320,8 @@ pub(crate) fn create_empty_file_with_factory(
     let file = nuxie::new_empty_native(factory, width, height, None)
         .map_err(|_| NuxStatus::RuntimeError)?;
     Ok(NuxFile {
-        file,
+        file: LegacyFileSlot(Some(file)),
+        dod: None,
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
@@ -2295,11 +2348,12 @@ fn create_empty_callback_file(
         return Err(NuxStatus::InvalidArgument);
     }
     let table = Arc::new(callbacks);
-    let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
-    let file = nuxie::new_empty_native(&mut factory, width, height, None)
-        .map_err(|_| NuxStatus::RuntimeError)?;
+    let factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+    let dod_factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+    let dod = dod_backend::DodFile::new_empty(width, height, Box::new(dod_factory))?;
     Ok(NuxFile {
-        file,
+        file: LegacyFileSlot(None),
+        dod: Some(dod),
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
@@ -2373,8 +2427,25 @@ pub unsafe extern "C" fn nux_file_register_font(
             Err(status) => return status,
         };
         match with_utf8_view(name, |name| {
+            if let Some(dod) = file.dod.as_ref() {
+                let (index, is_new) = dod.register_font(name, bytes)?;
+                if is_new {
+                    let ordinal = file.metadata.assets.len();
+                    file.metadata.assets.push(FileAssetMetadata {
+                        ordinal,
+                        kind: NUX_FILE_ASSET_KIND_FONT,
+                        authored_id: Some(index),
+                        name: name.as_bytes().to_vec().into_boxed_slice(),
+                        file_extension: b"ttf".to_vec().into_boxed_slice(),
+                        is_embedded: true,
+                        has_contents_record: true,
+                        required_provider_flags: 0,
+                    });
+                }
+                return Ok(());
+            }
             let (index, is_new) = file
-                .file
+                .legacy_file()?
                 .with_file_mut(|inner| inner.register_font(name, bytes))
                 .map_err(map_asset_register_error)?;
             if is_new {
@@ -2422,8 +2493,40 @@ pub unsafe extern "C" fn nux_file_register_image(
             Err(status) => return status,
         };
         match with_utf8_view(name, |name| {
+            if let Some(dod) = file.dod.as_ref() {
+                let (index, is_new) = dod.register_image(name, bytes, width, height)?;
+                let has_bytes = !bytes.is_empty();
+                let provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE
+                    | if has_bytes {
+                        0
+                    } else {
+                        NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
+                    };
+                if is_new {
+                    let ordinal = file.metadata.assets.len();
+                    file.metadata.assets.push(FileAssetMetadata {
+                        ordinal,
+                        kind: NUX_FILE_ASSET_KIND_IMAGE,
+                        authored_id: Some(index),
+                        name: name.as_bytes().to_vec().into_boxed_slice(),
+                        file_extension: b"png".to_vec().into_boxed_slice(),
+                        is_embedded: has_bytes,
+                        has_contents_record: has_bytes,
+                        required_provider_flags: provider_flags,
+                    });
+                } else if has_bytes
+                    && let Some(entry) = file.metadata.assets.iter_mut().find(|e| {
+                        e.kind == NUX_FILE_ASSET_KIND_IMAGE && e.name.as_ref() == name.as_bytes()
+                    })
+                {
+                    entry.is_embedded = true;
+                    entry.has_contents_record = true;
+                    entry.required_provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE;
+                }
+                return Ok(());
+            }
             let (index, is_new) = file
-                .file
+                .legacy_file()?
                 .with_file_mut(|inner| inner.register_image(name, bytes, width, height))
                 .map_err(map_asset_register_error)?;
             let has_bytes = !bytes.is_empty();
@@ -2485,8 +2588,41 @@ pub unsafe extern "C" fn nux_file_register_video(
         match with_utf8_view(name, |name| {
             with_utf8_view(source_key, |source_key| {
                 with_utf8_view(content_type, |content_type| {
+                    if let Some(dod) = file.dod.as_ref() {
+                        let (index, is_new) = dod.register_video(
+                            name,
+                            bytes,
+                            source_key,
+                            content_type,
+                            width,
+                            height,
+                        )?;
+                        let has_bytes = bytes.is_some();
+                        if is_new {
+                            let ordinal = file.metadata.assets.len();
+                            file.metadata.assets.push(FileAssetMetadata {
+                                ordinal,
+                                kind: NUX_FILE_ASSET_KIND_VIDEO,
+                                authored_id: Some(index),
+                                name: name.as_bytes().to_vec().into_boxed_slice(),
+                                file_extension: b"mp4".to_vec().into_boxed_slice(),
+                                is_embedded: has_bytes,
+                                has_contents_record: has_bytes,
+                                required_provider_flags: NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK,
+                            });
+                        } else if has_bytes
+                            && let Some(entry) = file.metadata.assets.iter_mut().find(|e| {
+                                e.kind == NUX_FILE_ASSET_KIND_VIDEO
+                                    && e.name.as_ref() == name.as_bytes()
+                            })
+                        {
+                            entry.is_embedded = true;
+                            entry.has_contents_record = true;
+                        }
+                        return Ok(());
+                    }
                     let (index, is_new) = file
-                        .file
+                        .legacy_file()?
                         .with_file_mut(|inner| {
                             inner.register_video(
                                 name,
@@ -2564,6 +2700,24 @@ pub unsafe extern "C" fn nux_file_register_script(
             }
             #[cfg(feature = "scripting")]
             {
+                if let Some(dod) = file.dod.as_ref() {
+                    let (index, is_new) = dod.register_script(name, bytes)?;
+                    if is_new {
+                        let ordinal = file.metadata.assets.len();
+                        file.metadata.assets.push(FileAssetMetadata {
+                            ordinal,
+                            kind: NUX_FILE_ASSET_KIND_SCRIPT,
+                            authored_id: Some(index),
+                            name: name.as_bytes().to_vec().into_boxed_slice(),
+                            file_extension: b"lua".to_vec().into_boxed_slice(),
+                            is_embedded: true,
+                            has_contents_record: true,
+                            required_provider_flags: 0,
+                        });
+                    }
+                    return Ok(());
+                }
+                let legacy_file = file.legacy_file()?.clone();
                 let (index, is_new) = if let Some(scripted) = file.scripted.as_ref() {
                     // SAFETY: choosing this explicit script registration entrypoint
                     // is the caller's trust assertion for these exact enveloped
@@ -2577,8 +2731,7 @@ pub unsafe extern "C" fn nux_file_register_script(
                                 .unwrap_or(NuxStatus::ImportError)
                         })?
                 } else {
-                    let (index, is_new, rollback) = file
-                        .file
+                    let (index, is_new, rollback) = legacy_file
                         .with_file_mut(|inner| {
                             // SAFETY: choosing this explicit script registration entrypoint
                             // is the caller's trust assertion for these exact enveloped
@@ -2598,7 +2751,7 @@ pub unsafe extern "C" fn nux_file_register_script(
                         {
                             if file.pending_native_shader_payloads.is_empty() {
                                 nuxie::ScriptedFile::attach_to_file(
-                                    file.file.clone(),
+                                    legacy_file.clone(),
                                     Arc::new(nuxie::NoopScriptHostExtension),
                                     ScriptExecutionLimits::new(),
                                     None,
@@ -2610,7 +2763,7 @@ pub unsafe extern "C" fn nux_file_register_script(
                                 // registration entrypoint on this file.
                                 unsafe {
                                     nuxie::ScriptedFile::attach_to_file_with_trusted_native_shaders(
-                                        file.file.clone(),
+                                        legacy_file.clone(),
                                         Arc::new(nuxie::NoopScriptHostExtension),
                                         ScriptExecutionLimits::new(),
                                         None,
@@ -2628,7 +2781,7 @@ pub unsafe extern "C" fn nux_file_register_script(
                         )))]
                         {
                             nuxie::ScriptedFile::attach_to_file(
-                                file.file.clone(),
+                                legacy_file.clone(),
                                 Arc::new(nuxie::NoopScriptHostExtension),
                                 ScriptExecutionLimits::new(),
                                 None,
@@ -2647,7 +2800,7 @@ pub unsafe extern "C" fn nux_file_register_script(
                             (index, is_new)
                         }
                         Err(_) => {
-                            file.file.with_file_mut(|inner| {
+                            legacy_file.with_file_mut(|inner| {
                                 inner.rollback_script_registration(rollback);
                             });
                             return Err(NuxStatus::ImportError);
@@ -2702,8 +2855,25 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
             let _ = (file, name, bytes);
             return Err(NuxStatus::ImportError);
         }
+        if let Some(dod) = file.dod.as_ref() {
+            let (index, is_new) = dod.register_shader(name, bytes)?;
+            if is_new {
+                let ordinal = file.metadata.assets.len();
+                file.metadata.assets.push(FileAssetMetadata {
+                    ordinal,
+                    kind: NUX_FILE_ASSET_KIND_SHADER,
+                    authored_id: Some(index),
+                    name: name.as_bytes().to_vec().into_boxed_slice(),
+                    file_extension: b"rstb".to_vec().into_boxed_slice(),
+                    is_embedded: true,
+                    has_contents_record: true,
+                    required_provider_flags: 0,
+                });
+            }
+            return Ok(());
+        }
         let (index, is_new) = file
-            .file
+            .legacy_file()?
             .with_file_mut(|inner| {
                 // SAFETY: choosing this explicit shader registration entrypoint
                 // is the caller's trust assertion for these exact enveloped RSTB
@@ -2795,10 +2965,15 @@ pub unsafe extern "C" fn nux_file_register_empty_artboard(
             return status;
         }
         match with_utf8_view(name, |name| {
-            let (index, is_new) = file
-                .file
-                .with_file_mut(|inner| inner.register_empty_artboard(name, width, height))
-                .map_err(map_asset_register_error)?;
+            let (index, is_new) = if let Some(dod) = file.dod.as_ref() {
+                dod.register_empty_artboard(name, width, height)?
+            } else {
+                let (idx, is_new) = file
+                    .legacy_file()?
+                    .with_file_mut(|inner| inner.register_empty_artboard(name, width, height))
+                    .map_err(map_asset_register_error)?;
+                (idx as usize, is_new)
+            };
             if is_new {
                 file.metadata.artboards.push(ArtboardMetadata {
                     name: name.as_bytes().to_vec().into_boxed_slice(),
@@ -2808,7 +2983,7 @@ pub unsafe extern "C" fn nux_file_register_empty_artboard(
             }
             if !out_index.is_null() {
                 unsafe {
-                    *out_index = index as usize;
+                    *out_index = index;
                 }
             }
             Ok(())
@@ -2840,9 +3015,27 @@ pub unsafe extern "C" fn nux_file_commit_artboard_instance(
         let Some(instance) = (unsafe { instance.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let native = instance.occurrence.instance.borrow().native_handle();
-        let committed = file
-            .file
+        if let Some(dod_file) = file.dod.as_ref() {
+            let Some(dod_occ_cell) = instance.occurrence.dod.as_ref() else {
+                return NuxStatus::InvalidArgument;
+            };
+            let Ok(dod_occ) = dod_occ_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            return if dod_file.commit_artboard_instance(artboard_index, &dod_occ) {
+                NuxStatus::Ok
+            } else {
+                NuxStatus::InvalidArgument
+            };
+        }
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::InvalidArgument;
+        };
+        let Ok(legacy_inst) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::InvalidArgument;
+        };
+        let native = legacy_inst.borrow().native_handle();
+        let committed = legacy_file
             .with_file_mut(|inner| inner.commit_artboard_instance(artboard_index, &native));
         if committed {
             NuxStatus::Ok
@@ -3335,7 +3528,8 @@ pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
                     }
                 };
                 let handle = Box::into_raw(Box::new(NuxFile {
-                    file: imported.file,
+                    file: LegacyFileSlot(Some(imported.file)),
+                    dod: None,
                     metadata,
                     view_model_catalog,
                     #[cfg(feature = "scripting")]
@@ -3635,21 +3829,77 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
         let Some(file) = (unsafe { file.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        match ArtboardInstance::from_native(file.file.clone(), artboard_index) {
+        if let Some(dod_file) = file.dod.as_ref() {
+            if artboard_index >= file.metadata.artboards.len() {
+                return NuxStatus::NotFound;
+            }
+            let dod_occ = match dod_file.instantiate(artboard_index) {
+                Ok(occ) => occ,
+                Err(status) => return status,
+            };
+            let handle = NuxArtboardInstance {
+                occurrence: Rc::new(ArtboardOccurrence {
+                    video_occurrences: RefCell::new(video::VideoOccurrences::default()),
+                    scene_step: Cell::new(0),
+                    instance: LegacyInstanceSlot(None),
+                    dod: Some(RefCell::new(dod_occ)),
+                    #[cfg(feature = "scripting")]
+                    scripted: None,
+                    bound_view_model: RefCell::new(None),
+                    view_model_binding_revision: Cell::new(0),
+                    observed_bound_view_model_generation: Cell::new(0),
+                    host_global_view_models: RefCell::new(Vec::new()),
+                    has_script_assets: false,
+                    #[cfg(any(
+                        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+                        feature = "android-vulkan"
+                    ))]
+                    asset_hooks: None,
+                    renderer_domain: file.renderer_domain.clone(),
+                    render_revision: Cell::new(1),
+                    presented_render_revision: Cell::new(0),
+                    #[cfg(any(
+                        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+                        feature = "android-vulkan"
+                    ))]
+                    observed_renderer_generation: Cell::new(0),
+                    #[cfg(all(feature = "android-vulkan", target_os = "android"))]
+                    video_frame_textures: RefCell::default(),
+                    active: Cell::new(false),
+                    poisoned: Cell::new(false),
+                }),
+                owner_thread: file.owner_thread,
+                file_provenance: Arc::clone(&file.data_binding_provenance),
+                view_model_catalog: Arc::clone(&file.view_model_catalog),
+                view_model_index: None,
+                provenance: Arc::new(()),
+            };
+            unsafe {
+                let handle = Box::into_raw(Box::new(handle));
+                register_handle(handle, HandleKind::Artboard, file.owner_thread);
+                *out_instance = handle;
+            }
+            return NuxStatus::Ok;
+        }
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::RuntimeError;
+        };
+        match ArtboardInstance::from_native(legacy_file.clone(), artboard_index) {
             Ok(instance) => {
                 let view_model_index = instance.view_model_index();
                 let handle = NuxArtboardInstance {
                     occurrence: Rc::new(ArtboardOccurrence {
                         video_occurrences: RefCell::new(video::VideoOccurrences::default()),
                         scene_step: Cell::new(0),
-                        instance: RefCell::new(instance),
+                        instance: LegacyInstanceSlot(Some(RefCell::new(instance))),
+                        dod: None,
                         #[cfg(feature = "scripting")]
                         scripted: file.scripted.clone(),
                         bound_view_model: RefCell::new(None),
                         view_model_binding_revision: Cell::new(0),
                         observed_bound_view_model_generation: Cell::new(0),
                         host_global_view_models: RefCell::new(Vec::new()),
-                        has_script_assets: file_has_script_assets(&file.file),
+                        has_script_assets: file_has_script_assets(legacy_file),
                         #[cfg(any(
                             all(
                                 feature = "apple-metal",
@@ -3761,11 +4011,37 @@ pub unsafe extern "C" fn nux_artboard_instance_advance(
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+            if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 {
+                return NuxStatus::InvalidArgument;
+            }
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let rev_before = dod.player.scene.revision();
+            let stats = dod.player.scene.advance(elapsed_seconds);
+            let changed = dod.player.scene.revision() != rev_before
+                || stats.transforms_updated > 0
+                || stats.layout.rects_changed > 0
+                || stats.motion.writes_emitted > 0;
+            drop(dod);
+            let status = instance.occurrence.commit_runtime_change_or_poison(changed);
+            if status != NuxStatus::Ok {
+                return status;
+            }
+            if let Some(out_changed) = unsafe { out_changed.as_mut() } {
+                *out_changed = changed;
+            }
+            return NuxStatus::Ok;
+        }
         let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
             Ok(capture) => capture,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         let changed = match artboard.advance(elapsed_seconds) {
@@ -3813,7 +4089,18 @@ pub unsafe extern "C" fn nux_artboard_instance_draw(
                 return NuxStatus::HandleMismatch;
             }
         };
-        let Ok(artboard) = instance.occurrence.instance.try_borrow() else {
+        if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let mut renderer = CallbackRenderer::new(retained_callbacks);
+            dod.draw_with_renderer(&mut renderer);
+            return NuxStatus::Ok;
+        }
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(artboard) = artboard_cell.try_borrow() else {
             return NuxStatus::ReentrantCall;
         };
         let mut renderer = CallbackRenderer::new(retained_callbacks);
@@ -3845,7 +4132,10 @@ pub unsafe extern "C" fn nux_state_machine_instance_new(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         let Some(state_machine) = artboard.state_machine_instance(state_machine_index) else {
@@ -3883,7 +4173,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_named(
             let _occurrence_call = enter_occurrence(&artboard_handle.occurrence)?;
             let artboard = artboard_handle
                 .occurrence
-                .instance
+                .legacy_instance()?
                 .try_borrow()
                 .map_err(|_| NuxStatus::ReentrantCall)?;
             (0..artboard.state_machine_count())
@@ -3921,7 +4211,10 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_default(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         let Some(default_index) = artboard.default_state_machine_index() else {
@@ -3950,6 +4243,24 @@ fn publish_player(
     selection_name: &str,
     out_player: *mut *mut NuxPlayer,
 ) -> NuxStatus {
+    publish_player_with_dod_kind(
+        artboard,
+        player,
+        None,
+        selection_index,
+        selection_name,
+        out_player,
+    )
+}
+
+fn publish_player_with_dod_kind(
+    artboard: &NuxArtboardInstance,
+    player: Playback,
+    dod_kind: Option<NuxPlayerKind>,
+    selection_index: usize,
+    selection_name: &str,
+    out_player: *mut *mut NuxPlayer,
+) -> NuxStatus {
     unsafe {
         let handle = Box::into_raw(Box::new(NuxPlayer {
             global_view_models: {
@@ -3972,6 +4283,7 @@ fn publish_player(
             view_model_catalog: Arc::clone(&artboard.view_model_catalog),
             selection_index,
             selection_name: selection_name.as_bytes().to_vec().into_boxed_slice(),
+            dod_kind,
         }));
         register_handle(handle, HandleKind::Player, artboard.owner_thread);
         *out_player = handle;
@@ -4000,7 +4312,20 @@ pub unsafe extern "C" fn nux_player_new_default(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        if instance.occurrence.dod.is_some() {
+            return publish_player_with_dod_kind(
+                instance,
+                Playback::StaticArtboard,
+                Some(NuxPlayerKind::StateMachine),
+                0,
+                "main",
+                out_player,
+            );
+        }
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         let selected_machine = artboard
@@ -4050,9 +4375,15 @@ pub unsafe extern "C" fn nux_player_new_static(
         let Some(instance) = (unsafe { instance.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        publish_player(
+        let dod_kind = instance
+            .occurrence
+            .dod
+            .is_some()
+            .then_some(NuxPlayerKind::StaticArtboard);
+        publish_player_with_dod_kind(
             instance,
             Playback::StaticArtboard,
+            dod_kind,
             usize::MAX,
             "",
             out_player,
@@ -4082,7 +4413,24 @@ pub unsafe extern "C" fn nux_player_new_state_machine_named(
                 Ok(guard) => guard,
                 Err(status) => return status,
             };
-            let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+            if instance.occurrence.dod.is_some() {
+                return if name == "main" {
+                    publish_player_with_dod_kind(
+                        instance,
+                        Playback::StaticArtboard,
+                        Some(NuxPlayerKind::StateMachine),
+                        0,
+                        name,
+                        out_player,
+                    )
+                } else {
+                    NuxStatus::NotFound
+                };
+            }
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
                 return NuxStatus::ReentrantCall;
             };
             let Some(index) = (0..artboard.state_machine_count())
@@ -4130,7 +4478,13 @@ pub unsafe extern "C" fn nux_player_new_linear_animation_named(
                 Ok(guard) => guard,
                 Err(status) => return status,
             };
-            let Ok(artboard) = instance.occurrence.instance.try_borrow() else {
+            if instance.occurrence.dod.is_some() {
+                return NuxStatus::NotFound;
+            }
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(artboard) = artboard_cell.try_borrow() else {
                 return NuxStatus::ReentrantCall;
             };
             let Some(index) = (0..artboard.animation_count())
@@ -4175,10 +4529,14 @@ pub unsafe extern "C" fn nux_player_info(
         let Ok(player_instance) = player.instance.try_borrow() else {
             return NuxStatus::ReentrantCall;
         };
-        let kind = match &*player_instance {
-            Playback::StaticArtboard => NuxPlayerKind::StaticArtboard,
-            Playback::StateMachine(_machine) => NuxPlayerKind::StateMachine,
-            Playback::LinearAnimation(_animation) => NuxPlayerKind::LinearAnimation,
+        let kind = if let Some(dod_kind) = player.dod_kind {
+            dod_kind
+        } else {
+            match &*player_instance {
+                Playback::StaticArtboard => NuxPlayerKind::StaticArtboard,
+                Playback::StateMachine(_machine) => NuxPlayerKind::StateMachine,
+                Playback::LinearAnimation(_animation) => NuxPlayerKind::LinearAnimation,
+            }
         };
         // These are deliberately retained by the player for future playback
         // operations and occurrence-lineage validation.
@@ -4882,7 +5240,97 @@ fn player_operation_body(
             );
         }
     };
-    let Ok(mut artboard) = player.artboard.instance.try_borrow_mut() else {
+    if let Some(dod_cell) = player.artboard.dod.as_ref() {
+        let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+            return publish_player_step_failure(
+                out_result,
+                NuxStatus::ReentrantCall,
+                "artboard occurrence is already active",
+            );
+        };
+        let converted = match dod_backend::run_dod_step(&mut dod, &step) {
+            Ok(converted) => converted,
+            Err(status) => {
+                if status == NuxStatus::RuntimeError {
+                    player.artboard.poisoned.set(true);
+                }
+                return publish_player_step_failure(out_result, status, status_code(status));
+            }
+        };
+        drop(dod);
+        if advances {
+            player
+                .artboard
+                .scene_step
+                .set(player.artboard.scene_step.get().wrapping_add(1));
+        }
+        let runtime_dirty = converted.runtime_dirty;
+        let render_revision = if runtime_dirty {
+            match player.artboard.next_render_revision() {
+                Ok(revision) => revision,
+                Err(status) => {
+                    player.artboard.poisoned.set(true);
+                    return publish_player_step_failure(
+                        out_result,
+                        status,
+                        "player render revision overflowed",
+                    );
+                }
+            }
+        } else {
+            player.artboard.render_revision.get()
+        };
+        let keep_going = converted.out.owes_time;
+        let settled = !keep_going;
+        let pending = PendingHandlePublication::new(
+            NuxPlayerStepResult {
+                occurrence: Rc::downgrade(&player.artboard),
+                status: NuxStatus::Ok,
+                code: bounded_diagnostic_bytes(status_code(NuxStatus::Ok)),
+                message: Box::default(),
+                keep_going,
+                scheduling: NuxPlayerSchedulingInfo {
+                    dirty: runtime_dirty,
+                    settled,
+                    render_required: render_revision
+                        != player.artboard.presented_render_revision.get(),
+                    render_revision,
+                    ..NuxPlayerSchedulingInfo::default()
+                },
+                pointer_results: converted.pointer_results,
+                taken_pointers: converted.taken_pointers,
+                swipes: converted.swipes,
+                presses: converted.presses,
+                focus_input_results: converted.focus_input_results,
+                state_changes: Vec::new(),
+                events: Vec::new(),
+                host_commands: Vec::new(),
+                host_values: Vec::new(),
+                view_model_changes: Vec::new(),
+                rule_reports: Vec::new(),
+            },
+            HandleKind::PlayerStepResult,
+        );
+        register_handle(
+            pending.handle,
+            HandleKind::PlayerStepResult,
+            thread::current().id(),
+        );
+        unsafe { *out_result = pending.handle };
+        if runtime_dirty {
+            player.artboard.render_revision.set(render_revision);
+        }
+        let _ = pending.finish();
+        return NuxStatus::Ok;
+    }
+    let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+        return publish_player_step_failure(
+            out_result,
+            NuxStatus::RuntimeError,
+            "artboard occurrence has no legacy instance",
+        );
+    };
+    let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
         return publish_player_step_failure(
             out_result,
             NuxStatus::ReentrantCall,
@@ -5439,7 +5887,13 @@ pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) 
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(artboard) = player.artboard.instance.try_borrow() else {
+        if player.artboard.dod.is_some() {
+            return NuxStatus::Ok;
+        }
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(artboard) = artboard_cell.try_borrow() else {
             return NuxStatus::ReentrantCall;
         };
         let Ok(mut instance) = player.instance.try_borrow_mut() else {
@@ -5475,6 +5929,13 @@ pub unsafe extern "C" fn nux_player_set_reduce_motion(player: *mut NuxPlayer, on
             1 => true,
             _ => return NuxStatus::InvalidArgument,
         };
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            dod.player.set_reduce_motion(on);
+            return NuxStatus::Ok;
+        }
         match player.page_player.set_reduce_motion(on) {
             Ok(()) => NuxStatus::Ok,
             Err(error) => page_status(error.kind),
@@ -5497,6 +5958,16 @@ pub unsafe extern "C" fn nux_player_set_drag_start_distance(
     ffi_guard(NuxStatus::RuntimeError, || {
         let _call = enter_status_handle!(player, HandleKind::Player);
         let player = unsafe { &*player };
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            if !distance_points.is_finite() || distance_points < 0.0 {
+                return NuxStatus::InvalidArgument;
+            }
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            dod.player.set_drag_start_distance(distance_points);
+            return NuxStatus::Ok;
+        }
         match player.page_player.set_drag_start_distance(distance_points) {
             Ok(()) => NuxStatus::Ok,
             Err(error) => page_status(error.kind),
@@ -6246,7 +6717,10 @@ pub unsafe extern "C" fn nux_state_machine_instance_advance(
             Ok(capture) => capture,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         let Ok(mut machine) = state_machine.instance.try_borrow_mut() else {
@@ -6439,7 +6913,10 @@ fn view_model_instance_new(
         Ok(guard) => guard,
         Err(status) => return status,
     };
-    let Ok(artboard_instance) = artboard.occurrence.instance.try_borrow() else {
+    let Ok(artboard_cell) = artboard.occurrence.legacy_instance() else {
+        return NuxStatus::NotFound;
+    };
+    let Ok(artboard_instance) = artboard_cell.try_borrow() else {
         return NuxStatus::ReentrantCall;
     };
     let Some(schema_index) = artboard_instance.view_model_index() else {
@@ -6648,7 +7125,10 @@ pub unsafe extern "C" fn nux_artboard_instance_bind_view_model(
         let Ok(mut bound_view_model) = instance.occurrence.bound_view_model.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         if view_model.instance.try_borrow().is_err() {

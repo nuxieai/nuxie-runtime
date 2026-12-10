@@ -852,12 +852,14 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             verify_cross_host_report_outputs(artifact_root, report)
             verify_cross_host_inputs(repo, document, ndk, local_prebuilt, report)
 
-            # Trusted homelab receipts must be completely separate from imported artifact_root trees.
+            # Trusted homelab receipts must be completely separate from imported artifact_root trees,
+            # including case-insensitive APFS aliases and matching filesystem (st_dev, st_ino) identities.
             run_id = report_data["runId"]
             other_homelab = repo / ".nuxie/homelab/other-run/products"
             other_homelab.mkdir(parents=True)
             for overlapping_root in (
                 repo,
+                repo.parent,
                 repo / ".nuxie",
                 repo / ".nuxie/homelab",
                 repo / ".nuxie/homelab" / run_id,
@@ -867,6 +869,27 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                 with self.subTest(overlapping_root=str(overlapping_root)):
                     with self.assertRaisesRegex(ContractError, "must be separate from trusted homelab receipts"):
                         validate_cross_host_report(report_path, repo_root=repo, artifact_root=overlapping_root)
+
+            # Case-insensitive filesystem alias (e.g. APFS .NUXIE/HOMELAB) when supported by host FS.
+            upper_homelab = repo / ".NUXIE/HOMELAB"
+            if upper_homelab.exists():
+                with self.assertRaisesRegex(ContractError, "must be separate from trusted homelab receipts"):
+                    validate_cross_host_report(report_path, repo_root=repo, artifact_root=upper_homelab)
+
+            # Portable (st_dev, st_ino) identity overlap check (works on both case-sensitive Linux & APFS).
+            alias_dir = root / "aliased-homelab"
+            alias_dir.mkdir()
+            homelab_stat = os.stat(repo / ".nuxie/homelab")
+            real_stat = os.stat
+
+            def fake_stat(path, *args, **kwargs):
+                if pathlib.Path(path).resolve() == alias_dir.resolve():
+                    return homelab_stat
+                return real_stat(path, *args, **kwargs)
+
+            with patch("tools.bazel_runtime_build.os.stat", side_effect=fake_stat):
+                with self.assertRaisesRegex(ContractError, "must be separate from trusted homelab receipts"):
+                    validate_cross_host_report(report_path, repo_root=repo, artifact_root=alias_dir)
 
             # Symlink report is rejected.
             link = root / "report-link.json"

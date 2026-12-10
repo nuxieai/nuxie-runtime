@@ -26,6 +26,7 @@ try:
         BAZEL_VERSION,
         BazelRuntime,
         _expected_platform_for_host,
+        overlaps_homelab_receipts,
     )
 except ImportError:
     from bazel_runtime_build import (
@@ -33,6 +34,7 @@ except ImportError:
         BAZEL_VERSION,
         BazelRuntime,
         _expected_platform_for_host,
+        overlaps_homelab_receipts,
     )
 from collections.abc import Sequence
 
@@ -1178,16 +1180,7 @@ def validate_cross_host_report(
             f"cross-host distribution report is not authenticated by local homelab run directory: {run_dir}"
         )
     if artifact_root is not None:
-        artifact_root_resolved = artifact_root.resolve()
-        nuxie_dir_resolved = nuxie_dir.resolve()
-        homelab_dir_resolved = homelab_dir.resolve()
-        receipt_dir_resolved = run_dir.resolve()
-        if (
-            receipt_dir_resolved.is_relative_to(artifact_root_resolved)
-            or artifact_root_resolved.is_relative_to(receipt_dir_resolved)
-            or artifact_root_resolved == nuxie_dir_resolved
-            or artifact_root_resolved.is_relative_to(homelab_dir_resolved)
-        ):
+        if overlaps_homelab_receipts(artifact_root, repo_root=repo_root, receipt_dir=run_dir):
             raise ContractError(
                 f"artifact root {artifact_root} must be separate from trusted homelab receipts under {homelab_dir}"
             )

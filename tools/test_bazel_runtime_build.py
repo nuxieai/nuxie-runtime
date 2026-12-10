@@ -1486,7 +1486,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                     patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc), \
                     patch("tools.bazel_runtime_build.os.rename", side_effect=failing_build_rename), \
                     patch("tools.bazel_runtime_build.os.replace", side_effect=failing_one_restore):
-                with self.assertRaisesRegex(OSError, "simulated build swap failure"):
+                with self.assertRaises(OSError) as exc_ctx:
                     run_android_distribution(
                         repo_root=root, output_root=out, source_revision=rev,
                         source_date_epoch=epoch, ndk_root=ndk,
@@ -1501,11 +1501,15 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                 (out / "NuxieRuntimeAndroid-SIZE_REPORT.json").read_bytes(),
                 b"original-NuxieRuntimeAndroid-SIZE_REPORT.json",
             )
-            # Failed rollback backup is retained on disk with original content and 0o600 mode!
+            # Failed rollback backup is retained on disk with original content and 0o600 mode,
+            # and reported in the raised exception message!
             retained = list(out.glob(".NuxieRuntimeAndroid-BUILD_INPUTS.json.backup-*"))
             self.assertEqual(len(retained), 1)
             self.assertEqual(retained[0].read_bytes(), b"original-NuxieRuntimeAndroid-BUILD_INPUTS.json")
             self.assertEqual(stat.S_IMODE(retained[0].stat().st_mode), 0o600)
+            self.assertIn("simulated build swap failure", str(exc_ctx.exception))
+            self.assertIn("incomplete rollback", str(exc_ctx.exception))
+            self.assertIn(str(retained[0]), str(exc_ctx.exception))
 
             # Case 2: Rollback of build/ itself fails -> all 4 assets still restore and .build.backup-* is retained.
             out_build = root / "out-build-rollback-retained"
@@ -1523,7 +1527,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
                     patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc), \
                     patch("tools.bazel_runtime_build.os.rename", side_effect=failing_build_swap_and_restore):
-                with self.assertRaisesRegex(OSError, "simulated build swap/restore failure"):
+                with self.assertRaises(OSError) as build_exc_ctx:
                     run_android_distribution(
                         repo_root=root, output_root=out_build, source_revision=rev,
                         source_date_epoch=epoch, ndk_root=ndk,
@@ -1533,6 +1537,9 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             retained_builds = list(out_build.glob(".build.backup-*"))
             self.assertEqual(len(retained_builds), 1)
             self.assertEqual((retained_builds[0] / "prior.txt").read_bytes(), b"prior-build-2")
+            self.assertIn("simulated build swap/restore failure", str(build_exc_ctx.exception))
+            self.assertIn("incomplete rollback", str(build_exc_ctx.exception))
+            self.assertIn(str(retained_builds[0]), str(build_exc_ctx.exception))
 
     def test_android_distribution_rejects_special_files_and_replays_deferred_sigterm_after_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1566,7 +1573,25 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                                 source_date_epoch=epoch, ndk_root=ndk,
                             )
 
-            # Deferred SIGTERM arriving mid-promotion is replayed ONLY AFTER backup/temp cleanup finishes.
+            # Upfront receipt isolation rejects output_root overlapping .nuxie / .nuxie/homelab before router dispatch.
+            for bad_out in (
+                root / ".nuxie",
+                root / ".nuxie/homelab",
+                root / ".nuxie/homelab/nested-out",
+                run_dir / "products",
+                root.parent,
+            ):
+                with self.subTest(bad_out=str(bad_out)):
+                    with patch("tools.bazel_runtime_build.pool_router") as mock_router:
+                        with self.assertRaisesRegex(ValueError, "must be separate from trusted homelab receipts"):
+                            run_android_distribution(
+                                repo_root=root, output_root=bad_out, source_revision=rev,
+                                source_date_epoch=epoch, ndk_root=ndk,
+                            )
+                        mock_router.assert_not_called()
+
+            # Deferred SIGTERM arriving mid-promotion is replayed ONLY AFTER both inner backup cleanup
+            # and outer staging cleanup (verify_tmp on pooled path, .local-dist-stage-* on local-first path).
             out_sig = root / "out-sigterm"
             (out_sig / "build").mkdir(parents=True)
             (out_sig / "build/old.txt").write_bytes(b"old")
@@ -1574,10 +1599,20 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                 (out_sig / name).write_bytes(f"old-{name}".encode("utf-8"))
 
             sigterm_snapshots = []
+            verify_dirs_created = []
+            verify_exists_at_sigterm = []
             previous_sigterm = signal.getsignal(signal.SIGTERM)
+            real_mkdtemp = tempfile.mkdtemp
+
+            def tracked_mkdtemp(*args, **kwargs):
+                created = real_mkdtemp(*args, **kwargs)
+                if kwargs.get("prefix") == "nuxie-android-verify-":
+                    verify_dirs_created.append(Path(created))
+                return created
 
             def capture_sigterm(signum, _frame):
                 sigterm_snapshots.append(sorted(p.name for p in out_sig.iterdir()))
+                verify_exists_at_sigterm.append(any(p.exists() for p in verify_dirs_created))
 
             real_replace = os.replace
             sent_signal = False
@@ -1594,6 +1629,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             try:
                 with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
                         patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc), \
+                        patch("tools.bazel_runtime_build.tempfile.mkdtemp", side_effect=tracked_mkdtemp), \
                         patch("tools.bazel_runtime_build.os.replace", side_effect=trigger_sigterm_mid_promotion):
                     status = run_android_distribution(
                         repo_root=root, output_root=out_sig, source_revision=rev,
@@ -1603,9 +1639,61 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                 signal.signal(signal.SIGTERM, previous_sigterm)
 
             self.assertEqual(status, 0)
+            self.assertEqual(len(verify_dirs_created), 1)
             self.assertEqual(len(sigterm_snapshots), 1)
+            self.assertEqual(verify_exists_at_sigterm, [False])
             self.assertEqual(
                 sigterm_snapshots[0],
+                sorted([*ANDROID_DISTRIBUTION_FILES, "build", ".nux-capi-android.publish.lock"]),
+            )
+
+            # Same guarantee on local-first path: .local-dist-stage-* is deleted BEFORE SIGTERM replay!
+            out_local_sig = root / "out-local-sigterm"
+            out_local_sig.mkdir()
+            local_sig_snapshots = []
+            local_sent = False
+
+            def local_stage_router(repo_root_arg, rev_arg, epoch_arg, *, local_command=None):
+                stage_dir = Path(local_command[-1])
+                archive_path = stage_dir / "NuxieRuntimeAndroid.zip"
+                with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    for rel in ANDROID_PREBUILT_FILES:
+                        archive.writestr(rel, f"local-{rel}".encode("utf-8"))
+                for name in ANDROID_DISTRIBUTION_FILES:
+                    if name != "NuxieRuntimeAndroid.zip":
+                        (stage_dir / name).write_bytes(f"local-{name}".encode("utf-8"))
+                return (0, None)
+
+            def capture_local_sigterm(signum, _frame):
+                local_sig_snapshots.append(sorted(p.name for p in out_local_sig.iterdir()))
+
+            def trigger_local_sigterm(src, dst):
+                nonlocal local_sent
+                result = real_replace(src, dst)
+                if Path(dst) == out_local_sig / "NuxieRuntimeAndroid.json" and not local_sent:
+                    local_sent = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return result
+
+            signal.signal(signal.SIGTERM, capture_local_sigterm)
+            try:
+                local_router = SimpleNamespace(
+                    runtime_android_distribution_supported=1,
+                    android_distribution=local_stage_router,
+                )
+                with patch("tools.bazel_runtime_build.pool_router", return_value=local_router), \
+                        patch("tools.bazel_runtime_build.os.replace", side_effect=trigger_local_sigterm):
+                    status = run_android_distribution(
+                        repo_root=root, output_root=out_local_sig, source_revision=rev,
+                        source_date_epoch=epoch, ndk_root=ndk,
+                    )
+            finally:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+
+            self.assertEqual(status, 0)
+            self.assertEqual(len(local_sig_snapshots), 1)
+            self.assertEqual(
+                local_sig_snapshots[0],
                 sorted([*ANDROID_DISTRIBUTION_FILES, "build", ".nux-capi-android.publish.lock"]),
             )
 

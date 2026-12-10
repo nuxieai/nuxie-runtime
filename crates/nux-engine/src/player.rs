@@ -22,6 +22,7 @@ use crate::id::{NodeIdx, ObjectRef};
 use crate::motion::StateChangeReport;
 use crate::nxcb::BorrowedValue;
 use crate::scene::{AdvanceStats, ApplyError, BatchReceipt, FrameDrawStats, PressReport, Scene};
+use crate::script::ScriptArtboardTemplate;
 use crate::scroll::SwipeReport;
 use crate::semantics::SemanticNodeSnapshot;
 use crate::video::VideoAssetEntry;
@@ -83,7 +84,11 @@ impl EngineArtboardDef {
             height,
             init_nxcb: Vec::new(),
             animations: Vec::new(),
-            state_machines: Vec::new(),
+            state_machines: vec![EngineMotionMeta {
+                name: "main".to_owned(),
+                definition_id: 0,
+                is_state_machine: true,
+            }],
         }
     }
 }
@@ -99,7 +104,9 @@ struct StoredFont {
 struct StoredImage {
     asset_id: u32,
     name: String,
-    image: Rc<dyn RenderImage>,
+    image: Option<Rc<dyn RenderImage>>,
+    width: f32,
+    height: f32,
 }
 
 #[derive(Clone)]
@@ -113,6 +120,13 @@ struct StoredScript {
     asset_id: u32,
     name: String,
     bytecode: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct StoredShader {
+    asset_id: u32,
+    name: String,
+    bytes: Vec<u8>,
 }
 
 /// Shared mutable asset store owned by [`EngineFile`] and observed by live
@@ -131,6 +145,10 @@ struct EngineAssetStore {
     video_by_name: HashMap<String, usize>,
     scripts: Vec<StoredScript>,
     script_by_name: HashMap<String, usize>,
+    shaders: Vec<StoredShader>,
+    shader_by_name: HashMap<String, usize>,
+    artboard_templates: Vec<ScriptArtboardTemplate>,
+    artboard_template_by_name: HashMap<String, usize>,
 }
 
 impl EngineAssetStore {
@@ -180,11 +198,15 @@ impl EngineAssetStore {
         &mut self,
         explicit_id: Option<u32>,
         name: &str,
-        image: Rc<dyn RenderImage>,
+        image: Option<Rc<dyn RenderImage>>,
+        width: f32,
+        height: f32,
     ) -> (u32, bool) {
         if let Some(&slot) = self.image_by_name.get(name) {
             let entry = &mut self.images[slot];
             entry.image = image;
+            entry.width = width;
+            entry.height = height;
             self.revision = self.revision.saturating_add(1);
             return (entry.asset_id, false);
         }
@@ -200,6 +222,8 @@ impl EngineAssetStore {
             asset_id,
             name: name.to_owned(),
             image,
+            width,
+            height,
         });
         self.image_by_name.insert(name.to_owned(), slot);
         self.revision = self.revision.saturating_add(1);
@@ -260,6 +284,37 @@ impl EngineAssetStore {
         (asset_id, true)
     }
 
+    fn register_shader(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
+        if let Some(&slot) = self.shader_by_name.get(name) {
+            let entry = &mut self.shaders[slot];
+            entry.bytes = bytes;
+            self.revision = self.revision.saturating_add(1);
+            return (entry.asset_id, false);
+        }
+        let asset_id = self.alloc_id();
+        let slot = self.shaders.len();
+        self.shaders.push(StoredShader {
+            asset_id,
+            name: name.to_owned(),
+            bytes,
+        });
+        self.shader_by_name.insert(name.to_owned(), slot);
+        self.revision = self.revision.saturating_add(1);
+        (asset_id, true)
+    }
+
+    fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
+        if let Some(&slot) = self.artboard_template_by_name.get(&template.name) {
+            self.artboard_templates[slot] = template;
+        } else {
+            let slot = self.artboard_templates.len();
+            self.artboard_template_by_name
+                .insert(template.name.clone(), slot);
+            self.artboard_templates.push(template);
+        }
+        self.revision = self.revision.saturating_add(1);
+    }
+
     fn sync_into_scene(&self, scene: &mut Scene) {
         if let Some(default_font) = self.default_font.as_ref() {
             scene.set_default_font(Arc::clone(default_font));
@@ -268,10 +323,17 @@ impl EngineAssetStore {
             scene.register_named_font(f.asset_id, f.name.clone(), Arc::clone(&f.font));
         }
         for img in &self.images {
-            scene.register_named_image(img.asset_id, img.name.clone(), Rc::clone(&img.image));
+            if let Some(image) = img.image.as_ref() {
+                scene.register_named_image(img.asset_id, img.name.clone(), Rc::clone(image));
+            } else {
+                scene.register_image_placeholder(img.asset_id, img.name.clone());
+            }
         }
         for vid in &self.videos {
             scene.register_named_video_asset(vid.name.clone(), vid.entry.clone());
+        }
+        for tpl in &self.artboard_templates {
+            scene.register_artboard_template(tpl.clone());
         }
         for sc in &self.scripts {
             scene.register_script_bytecode(sc.asset_id, sc.name.clone(), sc.bytecode.clone());
@@ -363,7 +425,23 @@ impl EngineFile {
 
     /// Register or update a decoded GPU image asset by name. Returns `(asset_id, is_new)`.
     pub fn register_image(&mut self, name: &str, image: Rc<dyn RenderImage>) -> (u32, bool) {
-        self.assets.borrow_mut().register_image(None, name, image)
+        let w = image.width() as f32;
+        let h = image.height() as f32;
+        self.assets
+            .borrow_mut()
+            .register_image(None, name, Some(image), w, h)
+    }
+
+    /// Reserve a named image placeholder slot before decoded bytes arrive.
+    pub fn register_image_placeholder(
+        &mut self,
+        name: &str,
+        width: f32,
+        height: f32,
+    ) -> (u32, bool) {
+        self.assets
+            .borrow_mut()
+            .register_image(None, name, None, width, height)
     }
 
     /// Register or update a decoded GPU image asset with an explicit numeric `asset_id` and `name`.
@@ -373,9 +451,39 @@ impl EngineFile {
         name: &str,
         image: Rc<dyn RenderImage>,
     ) -> (u32, bool) {
+        let w = image.width() as f32;
+        let h = image.height() as f32;
         self.assets
             .borrow_mut()
-            .register_image(Some(asset_id), name, image)
+            .register_image(Some(asset_id), name, Some(image), w, h)
+    }
+
+    /// Register or update shader payload bytes by name. Returns `(asset_id, is_new)`.
+    pub fn register_shader(&mut self, name: &str, bytes: Vec<u8>) -> (u32, bool) {
+        self.assets.borrow_mut().register_shader(name, bytes)
+    }
+
+    /// Commit an artboard template's command buffers at `artboard_index` so future
+    /// instances and `ScriptInputArtboard` bindings (`self.scene:instance()`) build it.
+    pub fn commit_artboard_batches(
+        &mut self,
+        artboard_index: usize,
+        batches: Vec<Vec<u8>>,
+    ) -> bool {
+        let Some(def) = self.artboards.get_mut(artboard_index) else {
+            return false;
+        };
+        let template = ScriptArtboardTemplate {
+            name: def.name.clone(),
+            width: def.width,
+            height: def.height,
+            init_batches: batches.clone(),
+        };
+        def.init_nxcb = batches.into_iter().next().unwrap_or_default();
+        self.assets
+            .borrow_mut()
+            .register_artboard_template(template);
+        true
     }
 
     /// Register or update a `VideoAsset` entry by name. Returns `(asset_id, is_new)`.
@@ -639,6 +747,11 @@ impl EnginePlayer {
     #[inline]
     pub fn content_height(&self) -> f32 {
         self.scene.content_height()
+    }
+
+    #[inline]
+    pub fn awake_content_height(&self) -> Option<f32> {
+        self.scene.awake_content_height()
     }
 
     /// Pull any late-arriving asset registrations from the owning [`EngineFile`].
@@ -993,5 +1106,177 @@ mod tests {
         let out = player.step(&EngineStepInput::default()).expect("step");
         assert!(!out.settled);
         assert_eq!(out.rounds_run, MAX_DRIVER_ROUNDS);
+    }
+
+    fn compile_luau_envelope_for_test(source: &str) -> Vec<u8> {
+        use luaur_ast::records::parse_options::ParseOptions;
+        use luaur_bytecode::records::bytecode_encoder::BytecodeEncoder;
+        use luaur_compiler::functions::compile::compile_bytes;
+        use luaur_compiler::records::compile_options::CompileOptions;
+
+        struct NoopEncoder;
+        impl BytecodeEncoder for NoopEncoder {
+            fn encode(&mut self, _data: &mut [u32]) {}
+        }
+
+        luaur_common::set_all_flags(true);
+        let mut encoder = NoopEncoder;
+        let bc = compile_bytes(
+            source.as_bytes(),
+            &CompileOptions::default(),
+            &ParseOptions::default(),
+            &mut encoder as *mut dyn BytecodeEncoder,
+        )
+        .into_bytes();
+        let mut envelope = Vec::with_capacity(bc.len() + 1);
+        envelope.push(0);
+        envelope.extend_from_slice(&bc);
+        envelope
+    }
+
+    #[test]
+    fn engine_file_luau_stdlib_path_paint_artboard_input_and_awake_content_height() {
+        use crate::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
+        use crate::script::{
+            PROP_COMPONENT_NAME, PROP_SCRIPT_INPUT_ARTBOARD_ID, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+            TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPTED_DRAWABLE,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut file = EngineFile::new_empty(200.0, 120.0).expect("empty");
+        assert_eq!(file.artboard(0).expect("ab0").state_machines.len(), 1);
+        assert_eq!(
+            file.artboard(0).expect("ab0").state_machines[0].name,
+            "main"
+        );
+
+        // Register a secondary artboard "Card" and commit a green rectangle into it.
+        let card_idx = file.add_empty_artboard("Card", 80.0, 60.0).expect("card");
+        let mut card_b = NxcbBuilder::new();
+        card_b
+            .create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, TYPE_SHAPE, Some(ObjectRef::Id(1)), None)
+            .create(3, TYPE_RECTANGLE, Some(ObjectRef::Id(2)), None)
+            .set_number(ObjectRef::Id(3), PROP_PATH_WIDTH, 80.0)
+            .set_number(ObjectRef::Id(3), PROP_PATH_HEIGHT, 60.0)
+            .create(4, TYPE_FILL, Some(ObjectRef::Id(2)), None)
+            .create(5, TYPE_SOLID_COLOR, Some(ObjectRef::Id(4)), None)
+            .set_color(ObjectRef::Id(5), PROP_SOLID_COLOR_VALUE, 0xff00aa44);
+        assert!(file.commit_artboard_batches(card_idx, vec![card_b.finish()]));
+
+        // Register Luau script using Path.new/Vector.xy/Paint.with/Color.rgb/late/Input<Artboard>.
+        let script_bc = compile_luau_envelope_for_test(
+            r#"
+            return function()
+                return {
+                    scene = late(),
+                    inst = nil,
+                    init = function(self)
+                        self.path = Path.new()
+                        self.path:moveTo(Vector.xy(0, 0))
+                        self.path:lineTo(Vector.xy(32, 0))
+                        self.path:lineTo(Vector.xy(32, 24))
+                        self.path:close()
+                        self.paint = Paint.with({ style = "fill", color = Color.rgb(0, 200, 120) })
+                        if self.scene ~= nil then
+                            self.inst = self.scene:instance()
+                            if self.inst ~= nil then
+                                self.inst:advance(0)
+                            end
+                        end
+                        return true
+                    end,
+                    draw = function(self, renderer)
+                        renderer:drawPath(self.path, self.paint)
+                        if self.inst ~= nil then
+                            self.inst:draw(renderer)
+                        end
+                    end,
+                }
+            end
+            "#,
+        );
+        file.register_script("assets/host.luau", script_bc);
+        file.register_image_placeholder("hero", 64.0, 32.0);
+
+        let mut player = file.instantiate(0).expect("main player");
+        assert_eq!(player.awake_content_height(), None);
+
+        let mut main_b = NxcbBuilder::new();
+        main_b
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 140.0)
+            .create(12, TYPE_SCRIPTED_DRAWABLE, Some(ObjectRef::Id(10)), None)
+            .set_asset(
+                ObjectRef::Id(12),
+                PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+                "assets/host.luau",
+            )
+            .create(
+                13,
+                TYPE_SCRIPT_INPUT_ARTBOARD,
+                Some(ObjectRef::Id(12)),
+                None,
+            )
+            .set_text(ObjectRef::Id(13), PROP_COMPONENT_NAME, "scene")
+            .set_asset(ObjectRef::Id(13), PROP_SCRIPT_INPUT_ARTBOARD_ID, "Card")
+            .create(14, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+            .set_asset(ObjectRef::Id(14), PROP_IMAGE_ASSET_ID, "hero");
+        player
+            .scene
+            .apply_command_buffer(&main_b.finish())
+            .expect("apply main");
+        player.step(&EngineStepInput::default()).expect("step");
+
+        assert_eq!(player.awake_content_height(), Some(140.0));
+
+        // Draw emits BOTH the Luau Path (Color.rgb(0,200,120) = 0xff00c878) AND the Card rect (0xff00aa44)!
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        let _ = player.draw(&mut renderer, &mut factory);
+        let stream = factory.canonical_recording().stream().to_owned();
+        assert!(
+            stream.contains("color=0xff00c878"),
+            "expected Luau Path.new/Paint.with draw:\n{stream}"
+        );
+        assert!(
+            stream.contains("color=0xff00aa44"),
+            "expected committed Card artboard draw via self.scene:instance():\n{stream}"
+        );
+
+        // Late-arriving image pixels then clear via Asset("").
+        file.register_image("hero", StubImg::new(64, 32));
+        let mut f2 = RecordingFactory::new();
+        let mut r2 = f2.make_renderer();
+        let draw2 = player.draw(&mut r2, &mut f2);
+        assert_eq!(draw2.draw.images_drawn, 1);
+
+        let mut clear_b = NxcbBuilder::new();
+        clear_b.set_asset(ObjectRef::Id(14), PROP_IMAGE_ASSET_ID, "");
+        player
+            .scene
+            .apply_command_buffer(&clear_b.finish())
+            .expect("clear image");
+        let mut f3 = RecordingFactory::new();
+        let mut r3 = f3.make_renderer();
+        let draw3 = player.draw(&mut r3, &mut f3);
+        assert_eq!(draw3.draw.images_drawn, 0);
+
+        // Sleeping root child makes awake_content_height() return None.
+        let mut sleep_b = NxcbBuilder::new();
+        sleep_b.sleep(true, &[ObjectRef::Id(10)]);
+        player
+            .scene
+            .apply_command_buffer(&sleep_b.finish())
+            .expect("sleep");
+        player.step(&EngineStepInput::default()).expect("step");
+        assert_eq!(player.awake_content_height(), None);
     }
 }

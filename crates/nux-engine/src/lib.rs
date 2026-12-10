@@ -59,8 +59,8 @@ pub use scene::{
     Scene, StepReport,
 };
 pub use script::{
-    DEFAULT_SCRIPT_STEP_BUDGET, ScriptAdvanceStats, ScriptDrawCmd, ScriptEntry, ScriptError,
-    ScriptInputValue, ScriptProtocol, ScriptTable,
+    DEFAULT_SCRIPT_STEP_BUDGET, ScriptAdvanceStats, ScriptArtboardTemplate, ScriptDrawCmd,
+    ScriptEntry, ScriptError, ScriptInputValue, ScriptProtocol, ScriptTable,
 };
 pub use scroll::{
     DragEntry, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection,

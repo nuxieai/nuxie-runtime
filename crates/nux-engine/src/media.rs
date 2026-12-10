@@ -108,6 +108,13 @@ impl MediaTable {
         self.asset_names.insert(name.into(), asset_id);
     }
 
+    /// Reserve a named image asset slot before decoded pixels arrive (or clear
+    /// its decoded pixels while keeping the name registered).
+    pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) {
+        self.assets.remove(&asset_id);
+        self.asset_names.insert(name.into(), asset_id);
+    }
+
     #[inline]
     pub fn image(&self, id: ImageId) -> Option<&ImageEntry> {
         self.images.get(id.as_usize()).filter(|img| img.alive)
@@ -182,6 +189,7 @@ impl MediaTable {
     ) -> bool {
         let resolved_asset = match (property, value) {
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(v)) => Some(v),
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("")) => Some(u32::MAX),
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => {
                 self.asset_names.get(name).copied()
             }

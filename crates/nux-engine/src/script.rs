@@ -28,6 +28,7 @@ use crate::tree::{NodeFlags, TreeTable};
 
 pub const TYPE_SCRIPTED_DRAWABLE: u16 = 603;
 pub const TYPE_SCRIPT_INPUT_NUMBER: u16 = 611;
+pub const TYPE_SCRIPT_INPUT_ARTBOARD: u16 = 621;
 pub const TYPE_SCRIPT_INPUT_COLOR: u16 = 626;
 pub const TYPE_SCRIPT_INPUT_STRING: u16 = 627;
 pub const TYPE_SCRIPT_INPUT_BOOLEAN: u16 = 631;
@@ -42,6 +43,7 @@ pub const PROP_CUSTOM_BOOL_VALUE: u16 = 245;
 pub const PROP_CUSTOM_STRING_VALUE: u16 = 246;
 pub const PROP_CUSTOM_COLOR_VALUE: u16 = 836;
 pub const PROP_SCRIPTED_DRAWABLE_ASSET_ID: u16 = 848;
+pub const PROP_SCRIPT_INPUT_ARTBOARD_ID: u16 = 876;
 pub const PROP_SCRIPTED_PATH_EFFECT_ASSET_ID: u16 = 912;
 pub const PROP_SCRIPTED_TRANSITION_ASSET_ID: u16 = 931;
 pub const PROP_SCRIPTED_INTERPOLATOR_ASSET_ID: u16 = 1015;
@@ -65,6 +67,7 @@ pub enum ScriptInputValue {
     Bool(bool),
     String(String),
     Color(ColorInt),
+    Artboard(Option<String>),
 }
 
 /// Immediate draw command emitted by a `ScriptedDrawable::draw(self, renderer)` callback.
@@ -83,6 +86,24 @@ pub enum ScriptDrawCmd {
         r: f32,
         color: ColorInt,
     },
+    Path {
+        path_id: usize,
+        color: ColorInt,
+        is_stroke: bool,
+        thickness: f32,
+    },
+    ArtboardInstance {
+        instance_id: usize,
+    },
+}
+
+/// Frozen artboard template exposed to Luau `Input<Artboard>` (`ScriptInputArtboard`).
+#[derive(Clone, Debug)]
+pub struct ScriptArtboardTemplate {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    pub init_batches: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +181,9 @@ pub struct ScriptTable {
     step_counter: Rc<Cell<u64>>,
     step_budget: Rc<Cell<u64>>,
     draw_cmds: Rc<RefCell<Vec<ScriptDrawCmd>>>,
+    path_pool: Rc<RefCell<Vec<RawPath>>>,
+    artboard_templates: Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
+    artboard_instances: Rc<RefCell<Vec<crate::scene::Scene>>>,
     renderer_table: Option<Table>,
 
     assets: HashMap<u32, ScriptAsset>,
@@ -177,6 +201,9 @@ impl ScriptTable {
             step_counter: Rc::new(Cell::new(0)),
             step_budget: Rc::new(Cell::new(DEFAULT_SCRIPT_STEP_BUDGET)),
             draw_cmds: Rc::new(RefCell::new(Vec::new())),
+            path_pool: Rc::new(RefCell::new(Vec::new())),
+            artboard_templates: Rc::new(RefCell::new(HashMap::new())),
+            artboard_instances: Rc::new(RefCell::new(Vec::new())),
             renderer_table: None,
             assets: HashMap::new(),
             scripts: Vec::new(),
@@ -197,24 +224,41 @@ impl ScriptTable {
         self.step_budget.set(max_steps.max(1));
     }
 
-    /// Register compiled Luau bytecode for `asset_id`.
+    /// Register or update a committed artboard template by name for `ScriptInputArtboard`.
+    pub fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
+        self.artboard_templates
+            .borrow_mut()
+            .insert(template.name.clone(), template);
+    }
+
+    /// Register or update compiled Luau bytecode for `asset_id`.
+    /// Strips a leading 1-byte `0u8` envelope header when present (matching `nux_file_register_script`).
     pub fn register_bytecode(&mut self, asset_id: u32, name: impl Into<String>, bytecode: Vec<u8>) {
+        let stripped = if bytecode.len() > 1 && bytecode[0] == 0 {
+            bytecode[1..].to_vec()
+        } else {
+            bytecode
+        };
+        let changed = self
+            .assets
+            .get(&asset_id)
+            .is_none_or(|prev| prev.bytecode != stripped);
         self.assets.insert(
             asset_id,
             ScriptAsset {
                 name: name.into(),
-                bytecode,
+                bytecode: stripped,
             },
         );
-        // Bind any waiting script instances that already point to `asset_id`.
-        let waiting: Vec<ScriptId> = self
+        // Re-instantiate waiting scripts (and live scripts when bytecode changed in-place).
+        let targets: Vec<ScriptId> = self
             .scripts
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.alive && s.asset_id == asset_id && s.methods.is_none())
+            .filter(|(_, s)| s.alive && s.asset_id == asset_id && (changed || s.methods.is_none()))
             .map(|(i, _)| ScriptId(i as u32))
             .collect();
-        for sid in waiting {
+        for sid in targets {
             let _ = self.instantiate_script(sid);
         }
     }
@@ -316,8 +360,28 @@ impl ScriptTable {
         s.methods = None;
         s.initialized = false;
         s.last_error = None;
-        let _ = self.instantiate_script(id);
         true
+    }
+
+    /// Instantiate any live scripts that have a bound `asset_id` and are not yet
+    /// initialized (invoked at the end of an `NXCB` batch so all sibling
+    /// `ScriptInput*` values are populated before `init(self)` runs).
+    pub fn instantiate_pending(&mut self) {
+        let pending: Vec<ScriptId> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.alive
+                    && s.asset_id != u32::MAX
+                    && s.methods.is_none()
+                    && self.assets.contains_key(&s.asset_id)
+            })
+            .map(|(i, _)| ScriptId(i as u32))
+            .collect();
+        for sid in pending {
+            let _ = self.instantiate_script(sid);
+        }
     }
 
     pub fn set_input_property(
@@ -366,6 +430,16 @@ impl ScriptTable {
                 slot.value = next;
                 ch
             }
+            (PROP_SCRIPT_INPUT_ARTBOARD_ID, BorrowedValue::Asset(name)) => {
+                let next = if name.is_empty() {
+                    ScriptInputValue::Artboard(None)
+                } else {
+                    ScriptInputValue::Artboard(Some(name.to_owned()))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
             _ => false,
         };
         if changed && !slot.name.is_empty() {
@@ -379,12 +453,16 @@ impl ScriptTable {
 
     /// Write a named input value into a script's `self` table directly.
     pub fn write_script_input(&mut self, id: ScriptId, name: &str, value: ScriptInputValue) {
+        let templates = Rc::clone(&self.artboard_templates);
+        let instances = Rc::clone(&self.artboard_instances);
+        let draw_cmds = Rc::clone(&self.draw_cmds);
         if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
             s.inputs.insert(name.to_owned(), value.clone());
             if let Some(methods) = s.methods.as_ref() {
                 let tbl = methods.self_table.clone();
                 if let Some(vm) = self.vm.as_mut() {
-                    let _ = set_table_input(vm, &tbl, name, &value);
+                    let _ =
+                        set_table_input(vm, &tbl, name, &value, &templates, &instances, &draw_cmds);
                 }
             }
         }
@@ -453,6 +531,35 @@ impl ScriptTable {
             })
             .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
 
+        // `renderer:drawPath(path, paint)` (supports both `:` method call and `.` call).
+        let cmds_path = Rc::clone(&self.draw_cmds);
+        let draw_path = vm
+            .create_host_function("drawPath", move |ctx| {
+                let (path_idx_arg, paint_idx_arg) = if ctx.top() >= 3 { (2, 3) } else { (1, 2) };
+                let path_tbl: Table = ctx.get(path_idx_arg)?;
+                let paint_tbl: Table = ctx.get(paint_idx_arg)?;
+                let path_id = path_tbl
+                    .get::<_, f64>(ctx, "_id")
+                    .map_err(HostError::from)? as usize;
+                let color = paint_tbl
+                    .get::<_, f64>(ctx, "color")
+                    .unwrap_or(f64::from(0xff00_0000u32)) as u32;
+                let style_str: Option<String> = paint_tbl
+                    .get::<_, Option<String>>(ctx, "style")
+                    .ok()
+                    .flatten();
+                let is_stroke = style_str.as_deref() == Some("stroke");
+                let thickness = paint_tbl.get::<_, f64>(ctx, "thickness").unwrap_or(1.0) as f32;
+                cmds_path.borrow_mut().push(ScriptDrawCmd::Path {
+                    path_id,
+                    color,
+                    is_stroke,
+                    thickness,
+                });
+                Ok(0)
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
         let renderer_tbl = vm
             .create_table()
             .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
@@ -461,6 +568,214 @@ impl ScriptTable {
             .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
         renderer_tbl
             .set(&mut vm, "drawCircle", draw_circle)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        renderer_tbl
+            .set(&mut vm, "drawPath", draw_path)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        // Install standard Rive/Nuxie Luau globals (`late`, `Vector`, `Color`, `Path`, `Paint`).
+        let globals = vm
+            .globals()
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        let late_fn = vm
+            .create_function("late", |_ctx, ()| Ok(Value::Nil))
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        globals
+            .set(&mut vm, "late", late_fn)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        let vector_tbl = vm
+            .create_table()
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let vector_xy = vm
+            .create_function("Vector.xy", |ctx, (x, y): (f64, f64)| {
+                let t = ctx.create_table().map_err(HostError::from)?;
+                t.set(ctx, "x", x).map_err(HostError::from)?;
+                t.set(ctx, "y", y).map_err(HostError::from)?;
+                Ok(t)
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        vector_tbl
+            .set(&mut vm, "xy", vector_xy)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        globals
+            .set(&mut vm, "Vector", vector_tbl)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        let color_tbl = vm
+            .create_table()
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let color_rgb = vm
+            .create_function("Color.rgb", |_ctx, (r, g, b): (f64, f64, f64)| {
+                let c = 0xff00_0000u32
+                    | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
+                    | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
+                    | ((b.clamp(0.0, 255.0) as u32) & 0xff);
+                Ok(f64::from(c))
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let color_rgba = vm
+            .create_function("Color.rgba", |_ctx, (r, g, b, a): (f64, f64, f64, f64)| {
+                let c = (((a.clamp(0.0, 255.0) as u32) & 0xff) << 24)
+                    | (((r.clamp(0.0, 255.0) as u32) & 0xff) << 16)
+                    | (((g.clamp(0.0, 255.0) as u32) & 0xff) << 8)
+                    | ((b.clamp(0.0, 255.0) as u32) & 0xff);
+                Ok(f64::from(c))
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        color_tbl
+            .set(&mut vm, "rgb", color_rgb)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        color_tbl
+            .set(&mut vm, "rgba", color_rgba)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        globals
+            .set(&mut vm, "Color", color_tbl)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        let pool_move = Rc::clone(&self.path_pool);
+        let path_move_to = vm
+            .create_function("Path.moveTo", move |ctx, (self_t, pt): (Table, Table)| {
+                let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
+                let x = pt.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
+                let y = pt.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
+                if let Some(p) = pool_move.borrow_mut().get_mut(id) {
+                    p.move_to(x, y);
+                }
+                Ok(())
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let pool_line = Rc::clone(&self.path_pool);
+        let path_line_to = vm
+            .create_function("Path.lineTo", move |ctx, (self_t, pt): (Table, Table)| {
+                let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
+                let x = pt.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
+                let y = pt.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
+                if let Some(p) = pool_line.borrow_mut().get_mut(id) {
+                    p.line_to(x, y);
+                }
+                Ok(())
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let pool_cubic = Rc::clone(&self.path_pool);
+        let path_cubic_to = vm
+            .create_function(
+                "Path.cubicTo",
+                move |ctx, (self_t, c1, c2, to): (Table, Table, Table, Table)| {
+                    let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
+                    let c1x = c1.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
+                    let c1y = c1.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
+                    let c2x = c2.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
+                    let c2y = c2.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
+                    let tx = to.get::<_, f64>(ctx, "x").unwrap_or(0.0) as f32;
+                    let ty = to.get::<_, f64>(ctx, "y").unwrap_or(0.0) as f32;
+                    if let Some(p) = pool_cubic.borrow_mut().get_mut(id) {
+                        p.cubic_to(c1x, c1y, c2x, c2y, tx, ty);
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let pool_close = Rc::clone(&self.path_pool);
+        let path_close = vm
+            .create_function("Path.close", move |ctx, self_t: Table| {
+                let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
+                if let Some(p) = pool_close.borrow_mut().get_mut(id) {
+                    p.close();
+                }
+                Ok(())
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let pool_reset = Rc::clone(&self.path_pool);
+        let path_reset = vm
+            .create_function("Path.reset", move |ctx, self_t: Table| {
+                let id = self_t.get::<_, f64>(ctx, "_id").map_err(HostError::from)? as usize;
+                if let Some(p) = pool_reset.borrow_mut().get_mut(id) {
+                    p.rewind();
+                }
+                Ok(())
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        let pool_new = Rc::clone(&self.path_pool);
+        let path_new = vm
+            .create_function("Path.new", move |ctx, ()| {
+                let mut pool = pool_new.borrow_mut();
+                let id = pool.len();
+                pool.push(RawPath::default());
+                drop(pool);
+                let t = ctx.create_table().map_err(HostError::from)?;
+                t.set(ctx, "_id", id as f64).map_err(HostError::from)?;
+                t.set(ctx, "moveTo", path_move_to.clone())
+                    .map_err(HostError::from)?;
+                t.set(ctx, "lineTo", path_line_to.clone())
+                    .map_err(HostError::from)?;
+                t.set(ctx, "cubicTo", path_cubic_to.clone())
+                    .map_err(HostError::from)?;
+                t.set(ctx, "close", path_close.clone())
+                    .map_err(HostError::from)?;
+                t.set(ctx, "reset", path_reset.clone())
+                    .map_err(HostError::from)?;
+                Ok(t)
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let path_tbl = vm
+            .create_table()
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        path_tbl
+            .set(&mut vm, "new", path_new)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        globals
+            .set(&mut vm, "Path", path_tbl)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+
+        let paint_tbl = vm
+            .create_table()
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let paint_new = vm
+            .create_function("Paint.new", |ctx, ()| {
+                let t = ctx.create_table().map_err(HostError::from)?;
+                t.set(ctx, "style", "fill").map_err(HostError::from)?;
+                t.set(ctx, "color", f64::from(0xff00_0000u32))
+                    .map_err(HostError::from)?;
+                t.set(ctx, "thickness", 1.0f64).map_err(HostError::from)?;
+                Ok(t)
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        let paint_with = vm
+            .create_function("Paint.with", |ctx, opts: Option<Table>| {
+                let t = ctx.create_table().map_err(HostError::from)?;
+                let mut style = "fill".to_owned();
+                let mut color = f64::from(0xff00_0000u32);
+                let mut thickness = 1.0f64;
+                if let Some(o) = opts {
+                    if let Ok(Some(s)) = o.get::<_, Option<String>>(ctx, "style") {
+                        style = s;
+                    }
+                    if let Ok(Some(c)) = o.get::<_, Option<f64>>(ctx, "color") {
+                        color = c;
+                    }
+                    if let Ok(Some(th)) = o.get::<_, Option<f64>>(ctx, "thickness") {
+                        thickness = th;
+                    }
+                }
+                t.set(ctx, "style", style.as_str())
+                    .map_err(HostError::from)?;
+                t.set(ctx, "color", color).map_err(HostError::from)?;
+                t.set(ctx, "thickness", thickness)
+                    .map_err(HostError::from)?;
+                Ok(t)
+            })
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        paint_tbl
+            .set(&mut vm, "new", paint_new)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        paint_tbl
+            .set(&mut vm, "with", paint_with)
+            .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
+        globals
+            .set(&mut vm, "Paint", paint_tbl)
             .map_err(|e| ScriptError::VmInit(format!("{e:?}")))?;
 
         self.renderer_table = Some(renderer_tbl);
@@ -505,6 +820,9 @@ impl ScriptTable {
 
         let step_counter = Rc::clone(&self.step_counter);
         let step_budget = Rc::clone(&self.step_budget);
+        let templates = Rc::clone(&self.artboard_templates);
+        let instances = Rc::clone(&self.artboard_instances);
+        let draw_cmds = Rc::clone(&self.draw_cmds);
         let map_err = |err: nuxie_luau_vm::Error| -> ScriptError {
             if step_counter.get() > step_budget.get() {
                 ScriptError::BudgetExceeded
@@ -531,7 +849,7 @@ impl ScriptTable {
                 }
             };
             for (k, v) in &inputs_snapshot {
-                let _ = set_table_input(vm, &self_table, k, v);
+                let _ = set_table_input(vm, &self_table, k, v, &templates, &instances, &draw_cmds);
             }
             let init = get_optional_fn(vm, &self_table, "init");
             let advance = get_optional_fn(vm, &self_table, "advance");
@@ -786,30 +1104,69 @@ impl ScriptTable {
         renderer.transform(RenderMat2D(*world.values()));
         let mut count = 0usize;
         for cmd in cmds {
-            self.raw_path_scratch.rewind();
-            let color = match cmd {
+            match cmd {
                 ScriptDrawCmd::Rect { x, y, w, h, color } => {
+                    self.raw_path_scratch.rewind();
                     self.raw_path_scratch
                         .add_rect(Aabb::new(x, y, x + w, y + h), PathDirection::Clockwise);
-                    color
+                    let mut rp = factory.make_empty_render_path();
+                    rp.fill_rule(FillRule::NonZero);
+                    rp.add_raw_path(self.raw_path_scratch.as_render_path_ref());
+                    let mut paint = factory.make_render_paint();
+                    paint.style(RenderPaintStyle::Fill);
+                    paint.blend_mode(BlendMode::SrcOver);
+                    paint.color(crate::shape::color_modulate_opacity(color, opacity));
+                    renderer.draw_path(rp.as_ref(), paint.as_ref());
+                    count = count.saturating_add(1);
                 }
                 ScriptDrawCmd::Circle { cx, cy, r, color } => {
+                    self.raw_path_scratch.rewind();
                     self.raw_path_scratch.add_oval(
                         Aabb::new(cx - r, cy - r, cx + r, cy + r),
                         PathDirection::Clockwise,
                     );
-                    color
+                    let mut rp = factory.make_empty_render_path();
+                    rp.fill_rule(FillRule::NonZero);
+                    rp.add_raw_path(self.raw_path_scratch.as_render_path_ref());
+                    let mut paint = factory.make_render_paint();
+                    paint.style(RenderPaintStyle::Fill);
+                    paint.blend_mode(BlendMode::SrcOver);
+                    paint.color(crate::shape::color_modulate_opacity(color, opacity));
+                    renderer.draw_path(rp.as_ref(), paint.as_ref());
+                    count = count.saturating_add(1);
                 }
-            };
-            let mut rp = factory.make_empty_render_path();
-            rp.fill_rule(FillRule::NonZero);
-            rp.add_raw_path(self.raw_path_scratch.as_render_path_ref());
-            let mut paint = factory.make_render_paint();
-            paint.style(RenderPaintStyle::Fill);
-            paint.blend_mode(BlendMode::SrcOver);
-            paint.color(crate::shape::color_modulate_opacity(color, opacity));
-            renderer.draw_path(rp.as_ref(), paint.as_ref());
-            count = count.saturating_add(1);
+                ScriptDrawCmd::Path {
+                    path_id,
+                    color,
+                    is_stroke,
+                    thickness,
+                } => {
+                    let pool = self.path_pool.borrow();
+                    if let Some(raw_path) = pool.get(path_id) {
+                        let mut rp = factory.make_empty_render_path();
+                        rp.fill_rule(FillRule::NonZero);
+                        rp.add_raw_path(raw_path.as_render_path_ref());
+                        let mut paint = factory.make_render_paint();
+                        if is_stroke {
+                            paint.style(RenderPaintStyle::Stroke);
+                            paint.thickness(thickness.max(0.0));
+                        } else {
+                            paint.style(RenderPaintStyle::Fill);
+                        }
+                        paint.blend_mode(BlendMode::SrcOver);
+                        paint.color(crate::shape::color_modulate_opacity(color, opacity));
+                        renderer.draw_path(rp.as_ref(), paint.as_ref());
+                        count = count.saturating_add(1);
+                    }
+                }
+                ScriptDrawCmd::ArtboardInstance { instance_id } => {
+                    let mut insts = self.artboard_instances.borrow_mut();
+                    if let Some(sub_scene) = insts.get_mut(instance_id) {
+                        let _ = sub_scene.draw(renderer, factory);
+                        count = count.saturating_add(1);
+                    }
+                }
+            }
         }
         renderer.restore();
         count
@@ -834,12 +1191,77 @@ fn set_table_input(
     table: &Table,
     name: &str,
     value: &ScriptInputValue,
+    templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
+    instances: &Rc<RefCell<Vec<crate::scene::Scene>>>,
+    draw_cmds: &Rc<RefCell<Vec<ScriptDrawCmd>>>,
 ) -> Result<(), nuxie_luau_vm::Error> {
     match value {
         ScriptInputValue::Number(n) => table.set(vm, name, *n),
         ScriptInputValue::Bool(b) => table.set(vm, name, *b),
         ScriptInputValue::String(s) => table.set(vm, name, s.as_str()),
         ScriptInputValue::Color(c) => table.set(vm, name, f64::from(*c)),
+        ScriptInputValue::Artboard(None) => table.set(vm, name, Value::Nil),
+        ScriptInputValue::Artboard(Some(ab_name)) => {
+            let ab_tbl = vm.create_table()?;
+            let tpl_map = Rc::clone(templates);
+            let inst_pool = Rc::clone(instances);
+            let cmds_pool = Rc::clone(draw_cmds);
+            let target_name = ab_name.clone();
+            let instance_fn =
+                vm.create_function("Artboard.instance", move |ctx, _self: Table| {
+                    let tpl = tpl_map.borrow().get(&target_name).cloned();
+                    let Some(tpl) = tpl else {
+                        return Ok(Value::Nil);
+                    };
+                    let mut sub = crate::scene::Scene::with_size(tpl.width, tpl.height);
+                    for batch in &tpl.init_batches {
+                        let _ = sub.apply_command_buffer(batch);
+                    }
+                    let inst_id = {
+                        let mut pool = inst_pool.borrow_mut();
+                        let id = pool.len();
+                        pool.push(sub);
+                        id
+                    };
+                    let inst_tbl = ctx.create_table().map_err(HostError::from)?;
+                    let adv_pool = Rc::clone(&inst_pool);
+                    let advance_fn = ctx
+                        .create_function(
+                            "ArtboardInstance.advance",
+                            move |_ctx, (_s, dt): (Table, f64)| {
+                                if let Some(sc) = adv_pool.borrow_mut().get_mut(inst_id) {
+                                    let st = sc.advance(dt as f32);
+                                    return Ok(st.owes_time);
+                                }
+                                Ok(false)
+                            },
+                        )
+                        .map_err(HostError::from)?;
+                    let draw_cmds_c = Rc::clone(&cmds_pool);
+                    let draw_fn = ctx
+                        .create_function(
+                            "ArtboardInstance.draw",
+                            move |_ctx, (_s, _renderer): (Table, Value)| {
+                                draw_cmds_c
+                                    .borrow_mut()
+                                    .push(ScriptDrawCmd::ArtboardInstance {
+                                        instance_id: inst_id,
+                                    });
+                                Ok(())
+                            },
+                        )
+                        .map_err(HostError::from)?;
+                    inst_tbl
+                        .set(ctx, "advance", advance_fn)
+                        .map_err(HostError::from)?;
+                    inst_tbl
+                        .set(ctx, "draw", draw_fn)
+                        .map_err(HostError::from)?;
+                    Ok(Value::Table(inst_tbl))
+                })?;
+            ab_tbl.set(vm, "instance", instance_fn)?;
+            table.set(vm, name, ab_tbl)
+        }
     }
 }
 

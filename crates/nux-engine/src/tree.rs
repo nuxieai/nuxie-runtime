@@ -72,7 +72,7 @@ impl NodeKind {
             nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
             524 | 525 => return Some(Self::ScrollPhysics),
             603 => return Some(Self::ScriptedDrawable),
-            611 | 626 | 627 | 631 => return Some(Self::ScriptInput),
+            611 | 621 | 626 | 627 | 631 => return Some(Self::ScriptInput),
             637 => return Some(Self::ScriptedLayout),
             640 => return Some(Self::ScriptedPathEffect),
             647 => return Some(Self::ScriptedTransition),

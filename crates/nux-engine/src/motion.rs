@@ -44,7 +44,15 @@ pub const TYPE_CUBIC_VALUE_INTERPOLATOR: u16 = 138;
 pub const TYPE_CUBIC_INTERPOLATOR: u16 = 139;
 pub const TYPE_ELASTIC_INTERPOLATOR: u16 = 174;
 pub const TYPE_SPRING_INTERPOLATOR: u16 = 60004;
+pub const TYPE_PROPERTY_TRANSITION: u16 = 60005;
 pub const TYPE_ANIMATION_FOLLOW: u16 = 60006;
+
+pub const PROP_PROP_TRANSITION_KEY: u16 = 60033;
+pub const PROP_PROP_TRANSITION_DURATION: u16 = 60034;
+pub const PROP_PROP_TRANSITION_DELAY: u16 = 60035;
+pub const PROP_PROP_TRANSITION_INTERP_ID: u16 = 60036;
+pub const PROP_PROP_TRANSITION_REDUCIBLE: u16 = 60037;
+pub const PROP_TRANSITION_IS_HOLD: u16 = 60023;
 
 /// Schema property keys for animations & keyframes.
 pub const PROP_KEYED_OBJECT_ID: u16 = 51;
@@ -426,6 +434,7 @@ struct SmTransitionDef {
     exit_time: u32,
     interp_type: u8,
     interp_id: u32,
+    is_hold: bool,
     conditions: Vec<usize>,
 }
 
@@ -439,6 +448,7 @@ struct SmStateDef {
 #[derive(Clone, Debug)]
 struct SmLayerDef {
     states: Vec<usize>,
+    has_holds: bool,
 }
 
 struct StateMachineDef {
@@ -482,6 +492,7 @@ struct SmLayerRuntime {
     mix_duration: f32,
     mix_interp_type: u8,
     mix_interp_id: u32,
+    owes_pose: bool,
 }
 
 enum PlayingKind {
@@ -509,6 +520,108 @@ struct PlayingMotion {
     motion_id: CommandId,
     targets: Vec<Option<NodeIdx>>,
     kind: PlayingKind,
+}
+
+/// Authored `PropertyTransition` (60005) spec attached under a target node.
+#[derive(Clone, Copy, Debug)]
+pub struct PropertyTransitionSpec {
+    pub alive: bool,
+    pub node: NodeIdx,
+    pub target: NodeIdx,
+    pub property_key: u16,
+    pub duration: f32,
+    pub delay: f32,
+    pub interp_idx: Option<u32>,
+    pub reducible: bool,
+    pub attached_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransitionValue {
+    Number(f32),
+    Color(ColorInt),
+}
+
+impl TransitionValue {
+    fn lerp(self, end: Self, t: f32) -> Self {
+        match (self, end) {
+            (Self::Number(a), Self::Number(b)) => Self::Number(a + (b - a) * t),
+            (Self::Color(a), Self::Color(b)) => Self::Color(color_lerp(a, b, t)),
+            (_, b) => b,
+        }
+    }
+
+    fn into_motion_value(self) -> MotionValue {
+        match self {
+            Self::Number(n) => MotionValue::Number(n),
+            Self::Color(c) => MotionValue::Color(c),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RunningPropertyTransition {
+    target: NodeIdx,
+    property: u16,
+    start: TransitionValue,
+    end: TransitionValue,
+    reversing_start: TransitionValue,
+    shortening: f32,
+    elapsed: f32,
+    delay: f32,
+    duration: f32,
+    interp: Option<InterpolatorDef>,
+    reducible: bool,
+}
+
+impl RunningPropertyTransition {
+    fn progress_at(&self, elapsed: f32) -> Option<f32> {
+        let active = elapsed - self.delay;
+        if active < 0.0 {
+            return None;
+        }
+        if self.duration <= 0.0 {
+            return Some(1.0);
+        }
+        Some((active / self.duration).clamp(0.0, 1.0))
+    }
+
+    fn output(&self, factor: f32) -> f32 {
+        match self.interp {
+            Some(interp) => interp.evaluate(factor, self.duration),
+            None => factor,
+        }
+    }
+
+    fn current_value(&self) -> TransitionValue {
+        match self.progress_at(self.elapsed) {
+            None => self.start,
+            Some(f) => self.start.lerp(self.end, self.output(f)),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        let active = self.elapsed - self.delay;
+        if active < 0.0 {
+            return false;
+        }
+        match self.interp {
+            Some(InterpolatorDef::Spring {
+                stiffness,
+                damping,
+                mass,
+                ..
+            }) if stiffness > 0.0 => {
+                let rest = spring_rest_time(stiffness, damping, mass);
+                if rest.is_finite() {
+                    active as f64 >= rest
+                } else {
+                    active >= self.duration
+                }
+            }
+            _ => active >= self.duration,
+        }
+    }
 }
 
 /// Smooth spring-driven property flight (for Magic Move / layout transitions).
@@ -541,6 +654,11 @@ pub struct MotionTable {
     motion_map: HashMap<CommandId, usize>,
     /// Standalone spring transitions (Magic Move).
     transitions: Vec<SpringTransition>,
+    /// Authored `PropertyTransition` specs (zero cost when empty).
+    prop_specs: Vec<PropertyTransitionSpec>,
+    free_prop_specs: Vec<u32>,
+    /// Running CSS property transitions (ticked before animations).
+    running_prop_transitions: Vec<RunningPropertyTransition>,
 
     /// Reusable scratch buffer for blended writes within a single StateMachine layer.
     blend_scratch: Vec<(NodeIdx, u16, MotionValue)>,
@@ -571,6 +689,9 @@ impl MotionTable {
             playing: Vec::new(),
             motion_map: HashMap::new(),
             transitions: Vec::new(),
+            prop_specs: Vec::new(),
+            free_prop_specs: Vec::new(),
+            running_prop_transitions: Vec::new(),
             blend_scratch: Vec::new(),
             last_animation: None,
             last_keyed_object: None,
@@ -606,6 +727,7 @@ impl MotionTable {
     #[inline]
     pub fn has_active_time_motions(&self) -> bool {
         !self.transitions.is_empty()
+            || !self.running_prop_transitions.is_empty()
             || self.playing.iter().any(|m| {
                 m.alive
                     && match &m.kind {
@@ -614,6 +736,323 @@ impl MotionTable {
                         PlayingKind::StateMachine { .. } => true,
                     }
             })
+    }
+
+    /// Return `(width_keyed, height_keyed)` for a compiled or uncompiled
+    /// `LinearAnimation` definition (used by `LeavingLayoutState` on `Drop { exit }`).
+    pub fn animation_keys_size_axes(&self, def_id: CommandId) -> (bool, bool) {
+        let Some(&DefHandle::Animation(def_idx)) = self.def_map.get(&def_id) else {
+            return (false, false);
+        };
+        let Some(anim) = self.animations.get(def_idx) else {
+            return (false, false);
+        };
+        let mut width_keyed = false;
+        let mut height_keyed = false;
+        let check_key = |k: u16, wk: &mut bool, hk: &mut bool| {
+            if k == nux_kernels::css_layout::keys::WIDTH_KIND + 1
+                || k == nux_kernels::css_layout::keys::WIDTH_KIND + 2
+                || k == 7
+            {
+                *wk = true;
+            }
+            if k == nux_kernels::css_layout::keys::HEIGHT_KIND + 1
+                || k == nux_kernels::css_layout::keys::HEIGHT_KIND + 2
+                || k == 8
+            {
+                *hk = true;
+            }
+        };
+        if anim.compiled {
+            for t in &anim.tracks {
+                check_key(t.property_key, &mut width_keyed, &mut height_keyed);
+            }
+        } else {
+            for &ko_idx in &anim.keyed_objects {
+                if let Some(ko) = self.keyed_objects.get(ko_idx) {
+                    for &kp_idx in &ko.properties {
+                        if let Some(kp) = self.keyed_properties.get(kp_idx) {
+                            check_key(kp.property_key, &mut width_keyed, &mut height_keyed);
+                        }
+                    }
+                }
+            }
+        }
+        (width_keyed, height_keyed)
+    }
+
+    /// Allocate a `PropertyTransition` (60005) spec under `target`.
+    pub fn alloc_property_transition(
+        &mut self,
+        node: NodeIdx,
+        target: NodeIdx,
+        presentation_tick: u64,
+    ) -> u32 {
+        let spec = PropertyTransitionSpec {
+            alive: true,
+            node,
+            target,
+            property_key: 0,
+            duration: 0.0,
+            delay: 0.0,
+            interp_idx: None,
+            reducible: false,
+            attached_at: presentation_tick,
+        };
+        if let Some(id) = self.free_prop_specs.pop() {
+            if let Some(slot) = self.prop_specs.get_mut(id as usize) {
+                *slot = spec;
+            }
+            id
+        } else {
+            let id = self.prop_specs.len() as u32;
+            self.prop_specs.push(spec);
+            id
+        }
+    }
+
+    pub fn retire_property_transition(&mut self, id: u32) {
+        if let Some(spec) = self.prop_specs.get_mut(id as usize)
+            && spec.alive
+        {
+            let target = spec.target;
+            let key = spec.property_key;
+            spec.alive = false;
+            self.free_prop_specs.push(id);
+            self.running_prop_transitions
+                .retain(|r| !(r.target == target && r.property == key));
+        }
+    }
+
+    /// Remove any running transitions owned by a dropped `node`.
+    pub fn cancel_transitions_for_node(&mut self, node: NodeIdx) {
+        self.running_prop_transitions.retain(|r| r.target != node);
+        self.transitions.retain(|t| t.target != node);
+    }
+
+    pub fn set_property_transition_property(
+        &mut self,
+        id: u32,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let interp_lookup = match (property, value) {
+            (PROP_PROP_TRANSITION_INTERP_ID, BorrowedValue::Id(crate::id::ObjectRef::Id(cid))) => {
+                match self.def_map.get(&cid) {
+                    Some(&DefHandle::Interpolator(i)) => Some(Some(i)),
+                    _ => Some(None),
+                }
+            }
+            (PROP_PROP_TRANSITION_INTERP_ID, BorrowedValue::Unsigned(idx)) => {
+                if idx == u32::MAX {
+                    Some(None)
+                } else {
+                    Some(Some(idx))
+                }
+            }
+            _ => None,
+        };
+        let Some(spec) = self.prop_specs.get_mut(id as usize) else {
+            return false;
+        };
+        if !spec.alive {
+            return false;
+        }
+        match (property, value) {
+            (PROP_PROP_TRANSITION_KEY, BorrowedValue::Unsigned(v)) => {
+                let k = v as u16;
+                let c = spec.property_key != k;
+                spec.property_key = k;
+                c
+            }
+            (PROP_PROP_TRANSITION_DURATION, BorrowedValue::Number(v)) => {
+                let c = spec.duration.to_bits() != v.to_bits();
+                spec.duration = v.max(0.0);
+                c
+            }
+            (PROP_PROP_TRANSITION_DELAY, BorrowedValue::Number(v)) => {
+                let c = spec.delay.to_bits() != v.to_bits();
+                spec.delay = v;
+                c
+            }
+            (PROP_PROP_TRANSITION_INTERP_ID, _) => {
+                if let Some(i) = interp_lookup {
+                    let c = spec.interp_idx != i;
+                    spec.interp_idx = i;
+                    c
+                } else {
+                    false
+                }
+            }
+            (PROP_PROP_TRANSITION_REDUCIBLE, BorrowedValue::Bool(v)) => {
+                let c = spec.reducible != v;
+                spec.reducible = v;
+                c
+            }
+            _ => false,
+        }
+    }
+
+    /// Attempt to start or retarget a CSS property transition for a host driver write.
+    ///
+    /// Returns `Some(initial_value)` when a transition owns the write (so the caller
+    /// should write `initial_value` instead of landing `new_value` immediately), or
+    /// `None` when the write should land immediately (no matching spec, no before-change
+    /// style, reduced motion on a reducible spec, or combined length <= 0).
+    pub fn try_start_property_transition(
+        &mut self,
+        target: NodeIdx,
+        property: u16,
+        current_value: TransitionValue,
+        new_value: TransitionValue,
+        presentation_tick: u64,
+        reduce_motion: bool,
+        target_visible: bool,
+    ) -> Option<TransitionValue> {
+        if self.prop_specs.is_empty() {
+            return None;
+        }
+        let spec = self
+            .prop_specs
+            .iter()
+            .rev()
+            .find(|s| s.alive && s.target == target && s.property_key == property)
+            .copied()?;
+
+        // CSS Transitions 1: no before-change style, hidden, or reduced motion lands at once.
+        if !target_visible
+            || spec.attached_at >= presentation_tick
+            || (reduce_motion && spec.reducible)
+        {
+            self.running_prop_transitions
+                .retain(|r| !(r.target == target && r.property == property));
+            return None;
+        }
+
+        let interp = spec
+            .interp_idx
+            .and_then(|i| self.interpolators.get(i as usize).copied());
+        let is_physics_spring = matches!(
+            interp,
+            Some(InterpolatorDef::Spring { stiffness, .. }) if stiffness > 0.0
+        );
+        let duration = match interp {
+            Some(InterpolatorDef::Spring {
+                stiffness,
+                damping,
+                mass,
+                ..
+            }) if stiffness > 0.0 => {
+                let rest = spring_rest_time(stiffness, damping, mass);
+                if rest.is_finite() {
+                    rest as f32
+                } else {
+                    spec.duration.max(0.0)
+                }
+            }
+            _ => spec.duration.max(0.0),
+        };
+        if duration + spec.delay <= 0.0 {
+            self.running_prop_transitions
+                .retain(|r| !(r.target == target && r.property == property));
+            return None;
+        }
+
+        if let Some(pos) = self
+            .running_prop_transitions
+            .iter()
+            .position(|r| r.target == target && r.property == property)
+        {
+            let existing = self.running_prop_transitions[pos];
+            if existing.end == new_value {
+                return Some(existing.current_value());
+            }
+            let shown = existing.current_value();
+            if shown == new_value {
+                self.running_prop_transitions.swap_remove(pos);
+                return None;
+            }
+            let (reversing_start, shortening) = if existing.reversing_start == new_value {
+                let out = existing
+                    .progress_at(existing.elapsed)
+                    .map_or(0.0, |f| existing.output(f));
+                let s = (out * existing.shortening + (1.0 - existing.shortening))
+                    .abs()
+                    .clamp(0.0, 1.0);
+                (existing.end, s)
+            } else {
+                (shown, 1.0)
+            };
+            let next = RunningPropertyTransition {
+                target,
+                property,
+                start: shown,
+                end: new_value,
+                reversing_start,
+                shortening,
+                elapsed: 0.0,
+                delay: if spec.delay < 0.0 {
+                    spec.delay * shortening
+                } else {
+                    spec.delay
+                },
+                duration: if is_physics_spring {
+                    duration
+                } else {
+                    duration * shortening
+                },
+                interp,
+                reducible: spec.reducible,
+            };
+            let initial = next.current_value();
+            self.running_prop_transitions[pos] = next;
+            return Some(initial);
+        }
+
+        if current_value == new_value {
+            return None;
+        }
+        let next = RunningPropertyTransition {
+            target,
+            property,
+            start: current_value,
+            end: new_value,
+            reversing_start: current_value,
+            shortening: 1.0,
+            elapsed: 0.0,
+            delay: spec.delay,
+            duration,
+            interp,
+            reducible: spec.reducible,
+        };
+        let initial = next.current_value();
+        self.running_prop_transitions.push(next);
+        Some(initial)
+    }
+
+    /// Immediately land all currently running `reducible` property transitions
+    /// (called when host enables reduced motion mid-flight).
+    pub fn drain_reducible_transitions(&mut self) -> Vec<PropertyWrite> {
+        let mut landed = Vec::new();
+        let mut i = 0;
+        while i < self.running_prop_transitions.len() {
+            if self.running_prop_transitions[i].reducible {
+                let tr = self.running_prop_transitions.swap_remove(i);
+                landed.push(PropertyWrite {
+                    target: tr.target,
+                    property: tr.property,
+                    value: tr.end.into_motion_value(),
+                });
+            } else {
+                i += 1;
+            }
+        }
+        landed
+    }
+
+    #[inline]
+    pub fn active_property_transition_count(&self) -> usize {
+        self.running_prop_transitions.len()
     }
 
     /// Create a motion definition part (`LinearAnimation`, `KeyedObject`, `KeyFrame*`,
@@ -816,7 +1255,10 @@ impl MotionTable {
                     _ => return false,
                 };
                 let layer_idx = self.sm_layers.len();
-                self.sm_layers.push(SmLayerDef { states: Vec::new() });
+                self.sm_layers.push(SmLayerDef {
+                    states: Vec::new(),
+                    has_holds: false,
+                });
                 if let Some(sm) = self.state_machines.get_mut(sm_idx) {
                     sm.layers.push(layer_idx);
                     sm.compiled = false;
@@ -875,6 +1317,7 @@ impl MotionTable {
                     exit_time: 0,
                     interp_type: 1,
                     interp_id: u32::MAX,
+                    is_hold: false,
                     conditions: Vec::new(),
                 });
                 if let Some(st) = self.sm_states.get_mut(state_idx) {
@@ -1166,6 +1609,9 @@ impl MotionTable {
                             tr.interp_id = i;
                         }
                     }
+                    (PROP_TRANSITION_IS_HOLD, BorrowedValue::Bool(h)) => {
+                        tr.is_hold = h;
+                    }
                     _ => return false,
                 }
                 true
@@ -1268,6 +1714,7 @@ impl MotionTable {
             let Some(layer_states) = self.sm_layers.get(layer_idx).map(|l| l.states.clone()) else {
                 continue;
             };
+            let mut layer_has_holds = false;
             for &state_idx in &layer_states {
                 if let Some(st) = self.sm_states.get(state_idx) {
                     if let SmStateKind::Animation(aidx) = st.kind
@@ -1278,6 +1725,9 @@ impl MotionTable {
                     let trans = st.transitions.clone();
                     for tr_idx in trans {
                         if let Some(tr) = self.sm_transitions.get_mut(tr_idx) {
+                            if tr.is_hold {
+                                layer_has_holds = true;
+                            }
                             if tr.state_to_idx.is_none() && tr.state_to_cmd_id != 0 {
                                 tr.state_to_idx = layer_states.iter().copied().find(|&sid| {
                                     self.sm_states
@@ -1303,6 +1753,9 @@ impl MotionTable {
                         }
                     }
                 }
+            }
+            if let Some(layer_def) = self.sm_layers.get_mut(layer_idx) {
+                layer_def.has_holds = layer_has_holds;
             }
         }
         for aidx in anims_to_compile {
@@ -1374,6 +1827,7 @@ impl MotionTable {
                             mix_duration: 0.0,
                             mix_interp_type: 1,
                             mix_interp_id: u32::MAX,
+                            owes_pose: false,
                         }
                     })
                     .collect();
@@ -1561,8 +2015,31 @@ impl MotionTable {
         out_writes.clear();
         out_completed_exits.clear();
 
-        if self.playing.is_empty() && self.transitions.is_empty() {
+        if self.playing.is_empty()
+            && self.transitions.is_empty()
+            && self.running_prop_transitions.is_empty()
+        {
             return MotionAdvanceStats::default();
+        }
+
+        // 0. Tick running CSS PropertyTransitions BEFORE animations so keyed
+        // animations override the transition while active (CSS Transitions 1).
+        let mut pti = 0usize;
+        while pti < self.running_prop_transitions.len() {
+            let tr = &mut self.running_prop_transitions[pti];
+            tr.elapsed += dt.max(0.0);
+            let done = tr.is_done();
+            let val = if done { tr.end } else { tr.current_value() };
+            out_writes.push(PropertyWrite {
+                target: tr.target,
+                property: tr.property,
+                value: val.into_motion_value(),
+            });
+            if done {
+                self.running_prop_transitions.swap_remove(pti);
+            } else {
+                pti += 1;
+            }
         }
 
         let mut active_motions = 0usize;
@@ -1762,6 +2239,38 @@ impl MotionTable {
         *started = true;
 
         for layer in layers.iter_mut() {
+            // 0. Check StateTransitionHold (`isHold`, 60023): fast 1-bool check when no holds exist.
+            let layer_has_holds = self
+                .sm_layers
+                .get(layer.layer_idx)
+                .is_some_and(|l| l.has_holds);
+            let is_held = if layer_has_holds {
+                let check_state_held = |sid: usize| -> bool {
+                    let Some(st) = self.sm_states.get(sid) else {
+                        return false;
+                    };
+                    st.transitions.iter().any(|&tr_idx| {
+                        self.sm_transitions.get(tr_idx).is_some_and(|tr| {
+                            tr.is_hold
+                                && (tr.flags & TRANSITION_FLAG_DISABLED) == 0
+                                && tr.state_to_idx == Some(sid)
+                                && !tr.conditions.is_empty()
+                                && tr.conditions.iter().all(|&cidx| {
+                                    self.sm_conditions
+                                        .get(cidx)
+                                        .is_some_and(|c| eval_condition(c, inputs))
+                                })
+                        })
+                    })
+                };
+                layer.current_state.is_some_and(check_state_held)
+                    || layer
+                        .from_state
+                        .is_some_and(|(from_sid, _)| check_state_held(from_sid))
+            } else {
+                false
+            };
+
             // 1. Evaluate transitions from Entry, AnyState, or current_state.
             let any_state = self.sm_layers.get(layer.layer_idx).and_then(|l| {
                 l.states.iter().copied().find(|&sid| {
@@ -1784,7 +2293,8 @@ impl MotionTable {
                     let Some(tr) = self.sm_transitions.get(tr_idx) else {
                         continue;
                     };
-                    if (tr.flags & TRANSITION_FLAG_DISABLED) != 0 {
+                    // Hold transitions are never taken.
+                    if tr.is_hold || (tr.flags & TRANSITION_FLAG_DISABLED) != 0 {
                         continue;
                     }
                     let Some(dest) = tr.state_to_idx else {
@@ -1793,20 +2303,24 @@ impl MotionTable {
                     if Some(dest) == layer.current_state && st.kind == SmStateKind::Any {
                         continue;
                     }
-                    // Check exit time if enabled on an AnimationState.
-                    if (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) != 0
-                        && let SmStateKind::Animation(aidx) = st.kind
-                        && let Some(anim) = self.animations.get(aidx as usize)
-                    {
-                        let dur = anim.duration_seconds();
-                        let exit_sec = if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0
-                        {
-                            dur * (tr.exit_time as f32 / 100.0)
-                        } else {
-                            tr.exit_time as f32 / anim.fps.max(1) as f32
-                        };
-                        if layer.state_time < exit_sec {
+                    // Check exit time if enabled on an AnimationState (cannot become due while held).
+                    if (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) != 0 {
+                        if is_held {
                             continue;
+                        }
+                        if let SmStateKind::Animation(aidx) = st.kind
+                            && let Some(anim) = self.animations.get(aidx as usize)
+                        {
+                            let dur = anim.duration_seconds();
+                            let exit_sec =
+                                if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
+                                    dur * (tr.exit_time as f32 / 100.0)
+                                } else {
+                                    tr.exit_time as f32 / anim.fps.max(1) as f32
+                                };
+                            if layer.state_time < exit_sec {
+                                continue;
+                            }
                         }
                     }
                     let all_met = tr.conditions.iter().all(|&cidx| {
@@ -1846,6 +2360,13 @@ impl MotionTable {
                 layer.current_state = Some(dest);
                 layer.state_time = 0.0;
             }
+
+            // While held: freeze clocks and emit zero writes; layer owes its pose until release.
+            if is_held {
+                layer.owes_pose = true;
+                continue;
+            }
+            layer.owes_pose = false;
 
             // 2. Advance active state time (and cross-fade mix if blending).
             if let Some(cur_sid) = layer.current_state

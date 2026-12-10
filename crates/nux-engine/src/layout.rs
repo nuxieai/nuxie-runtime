@@ -32,6 +32,25 @@ pub struct LayoutRect {
     pub height: f32,
 }
 
+/// Frozen layout state captured when a box enters `NodeFlags::LEAVING` via
+/// `Drop { element, exit }` so its parent can reflow remaining siblings cleanly
+/// while the leaving box stays anchored in place and animates out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeavingLayoutState {
+    pub node: NodeIdx,
+    pub box_id: BoxId,
+    /// Frozen `(left, top)` origin in the box's parent.
+    pub origin: (f32, f32),
+    /// Last solved border-box `(width, height)`.
+    pub frozen_size: (f32, f32),
+    /// Parent content-box available `(width, height)` when it left layout.
+    pub parent_content: (f32, f32),
+    /// Whether the exit animation keys the leaving root's width axis.
+    pub width_keyed: bool,
+    /// Whether the exit animation keys the leaving root's height axis.
+    pub height_keyed: bool,
+}
+
 /// Statistics returned by [`LayoutTable::solve`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutSolveStats {
@@ -81,6 +100,12 @@ pub struct LayoutTable {
     free_list: Vec<BoxId>,
     children_scratch: Vec<taffy::NodeId>,
     walk_scratch: Vec<NodeIdx>,
+    /// Outermost leaving boxes solved standalone while animating out (zero cost when empty).
+    leaving_boxes: Vec<LeavingLayoutState>,
+    /// Sparse layout-mode size overrides for active `LiveFlight`s (zero cost when empty).
+    flight_size_overrides: Vec<(BoxId, f32, f32)>,
+    /// Sparse corner-radius overrides for active `LiveFlight`s (zero cost when empty).
+    flight_corner_overrides: Vec<(BoxId, [f32; 4])>,
 
     last_root_size: (f32, f32),
     layout_dirty: bool,
@@ -132,6 +157,9 @@ impl LayoutTable {
             free_list: Vec::new(),
             children_scratch: Vec::new(),
             walk_scratch: Vec::new(),
+            leaving_boxes: Vec::new(),
+            flight_size_overrides: Vec::new(),
+            flight_corner_overrides: Vec::new(),
             last_root_size: (f32::NAN, f32::NAN),
             layout_dirty: true,
         }
@@ -411,9 +439,139 @@ impl LayoutTable {
             .unwrap_or_else(|| keys::default_value(key))
     }
 
+    /// Read a CSS numeric property for `id` (used by `PropertyTransition` start sampling).
+    pub fn read_css_number(&self, id: BoxId, key: u16) -> Option<f32> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        let offset = key.checked_sub(self.css_first_key)?;
+        if usize::from(offset) >= self.css_stride {
+            return None;
+        }
+        Some(self.css_slot_value(id, key))
+    }
+
+    /// Snapshot and freeze a box into `LeavingLayoutState` before detaching it
+    /// from its parent's Taffy flow so remaining siblings reflow while this box
+    /// animates out in place.
+    pub fn enter_leaving(
+        &mut self,
+        node: NodeIdx,
+        box_id: BoxId,
+        parent_box: Option<BoxId>,
+        width_keyed: bool,
+        height_keyed: bool,
+    ) {
+        if !self.is_alive(box_id) || self.leaving_boxes.iter().any(|l| l.box_id == box_id) {
+            return;
+        }
+        let rect = self.solved_rect(box_id);
+        let parent_content = parent_box
+            .map(|pb| {
+                let c = self.solved_content_rect(pb);
+                (c.width, c.height)
+            })
+            .unwrap_or((f32::NAN, f32::NAN));
+        self.leaving_boxes.push(LeavingLayoutState {
+            node,
+            box_id,
+            origin: (rect.x, rect.y),
+            frozen_size: (rect.width, rect.height),
+            parent_content,
+            width_keyed,
+            height_keyed,
+        });
+        if let Some(pb) = parent_box {
+            self.mark_children_dirty(pb);
+        }
+        self.mark_style_dirty(box_id);
+    }
+
+    /// Read the frozen `LeavingLayoutState` for `box_id`, if leaving.
+    pub fn leaving_state(&self, box_id: BoxId) -> Option<LeavingLayoutState> {
+        self.leaving_boxes
+            .iter()
+            .find(|l| l.box_id == box_id)
+            .copied()
+    }
+
+    /// Hold a Layout-mode `LiveFlight` box at `(width, height)` during flight.
+    pub fn set_flight_size_override(&mut self, id: BoxId, width: f32, height: f32) {
+        if !self.is_alive(id) {
+            return;
+        }
+        if let Some(existing) = self
+            .flight_size_overrides
+            .iter_mut()
+            .find(|(bid, _, _)| *bid == id)
+        {
+            if existing.1.to_bits() != width.to_bits() || existing.2.to_bits() != height.to_bits() {
+                existing.1 = width;
+                existing.2 = height;
+                self.mark_style_dirty(id);
+            }
+        } else {
+            self.flight_size_overrides.push((id, width, height));
+            self.mark_style_dirty(id);
+        }
+    }
+
+    pub fn clear_flight_size_override(&mut self, id: BoxId) {
+        let prev = self.flight_size_overrides.len();
+        self.flight_size_overrides.retain(|(bid, _, _)| *bid != id);
+        if self.flight_size_overrides.len() != prev {
+            self.mark_style_dirty(id);
+        }
+    }
+
+    /// Override physical corner radii `[tl, tr, br, bl]` for a flying box.
+    pub fn set_flight_corner_override(&mut self, id: BoxId, corners: [f32; 4]) {
+        if !self.is_alive(id) {
+            return;
+        }
+        let changed = if let Some(existing) = self
+            .flight_corner_overrides
+            .iter_mut()
+            .find(|(bid, _)| *bid == id)
+        {
+            let diff = existing.1 != corners;
+            existing.1 = corners;
+            diff
+        } else {
+            self.flight_corner_overrides.push((id, corners));
+            true
+        };
+        if changed && let Some(dirty) = self.box_path_dirty.get_mut(id.as_usize()) {
+            *dirty = true;
+        }
+    }
+
+    pub fn clear_flight_corner_override(&mut self, id: BoxId) {
+        let prev = self.flight_corner_overrides.len();
+        self.flight_corner_overrides.retain(|(bid, _)| *bid != id);
+        if self.flight_corner_overrides.len() != prev
+            && let Some(dirty) = self.box_path_dirty.get_mut(id.as_usize())
+        {
+            *dirty = true;
+        }
+    }
+
+    pub fn clear_flight_overrides(&mut self, id: BoxId) {
+        self.clear_flight_size_override(id);
+        self.clear_flight_corner_override(id);
+    }
+
     /// Compute the CSS elliptical border radii for `id` at its solved border box size.
     pub fn box_radii(&self, id: BoxId) -> Radii {
         let rect = self.solved_rect(id);
+        if !self.flight_corner_overrides.is_empty()
+            && let Some(&(_, corners)) = self
+                .flight_corner_overrides
+                .iter()
+                .find(|(bid, _)| *bid == id)
+        {
+            return border_radii(rect.width, rect.height, corners, [0.0; 4]);
+        }
         let points = self
             .box_corner_radii_px
             .get(id.as_usize())
@@ -634,6 +792,9 @@ impl LayoutTable {
         if let Some(v) = self.box_path_dirty.get_mut(i) {
             *v = true;
         }
+        self.leaving_boxes.retain(|l| l.box_id != id);
+        self.flight_size_overrides.retain(|(bid, _, _)| *bid != id);
+        self.flight_corner_overrides.retain(|(bid, _)| *bid != id);
         self.free_list.push(id);
         self.layout_dirty = true;
     }
@@ -719,22 +880,25 @@ impl LayoutTable {
             self.children_scratch.clear();
             let mut child = tree.first_child(owner_node);
             while child.is_some() {
-                match tree.kind(child) {
-                    NodeKind::Box => {
-                        let child_box = BoxId(tree.payload(child));
-                        if self.is_alive(child_box)
-                            && let Some(&child_tid) = self.taffy_node.get(child_box.as_usize())
-                        {
-                            self.children_scratch.push(child_tid);
+                if !tree.flags(child).intersects(NodeFlags::LEAVING) {
+                    match tree.kind(child) {
+                        NodeKind::Box => {
+                            let child_box = BoxId(tree.payload(child));
+                            if self.is_alive(child_box)
+                                && let Some(&child_tid) = self.taffy_node.get(child_box.as_usize())
+                            {
+                                self.children_scratch.push(child_tid);
+                            }
                         }
-                    }
-                    NodeKind::Text | NodeKind::Image => {
-                        if let Some(Some(leaf_tid)) = self.leaf_taffy.get(child.as_usize()).copied()
-                        {
-                            self.children_scratch.push(leaf_tid);
+                        NodeKind::Text | NodeKind::Image => {
+                            if let Some(Some(leaf_tid)) =
+                                self.leaf_taffy.get(child.as_usize()).copied()
+                            {
+                                self.children_scratch.push(leaf_tid);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 child = tree.next_sibling(child);
             }
@@ -794,12 +958,77 @@ impl LayoutTable {
         self.last_root_size = (root_w, root_h);
         self.layout_dirty = false;
 
+        // 3b. Solve any outermost leaving boxes standalone (zero cost when empty).
+        if !self.leaving_boxes.is_empty() {
+            for li in 0..self.leaving_boxes.len() {
+                let leaving = self.leaving_boxes[li];
+                if !self.is_alive(leaving.box_id) || !tree.is_idx_alive(leaving.node) {
+                    continue;
+                }
+                let Some(&tid) = self.taffy_node.get(leaving.box_id.as_usize()) else {
+                    continue;
+                };
+                let avail = Size {
+                    width: if leaving.parent_content.0.is_finite() && leaving.parent_content.0 > 0.0
+                    {
+                        AvailableSpace::Definite(leaving.parent_content.0)
+                    } else {
+                        AvailableSpace::MaxContent
+                    },
+                    height: if leaving.parent_content.1.is_finite()
+                        && leaving.parent_content.1 > 0.0
+                    {
+                        AvailableSpace::Definite(leaving.parent_content.1)
+                    } else {
+                        AvailableSpace::MaxContent
+                    },
+                };
+                let _ = self.taffy.compute_layout_with_measure(
+                    tid,
+                    avail,
+                    |inputs, _tid, node_ctx, style| {
+                        let Some(&mut node) = node_ctx else {
+                            return taffy::compute_leaf_layout(
+                                inputs,
+                                style,
+                                |_, _| 0.0,
+                                |_, _| Size::ZERO,
+                            );
+                        };
+                        match tree.kind(node) {
+                            NodeKind::Image => LayoutOutput::from_outer_size(
+                                media.measure_for_taffy(ImageId(tree.payload(node)), style, inputs),
+                            ),
+                            NodeKind::Text => {
+                                let text_id = TextId(tree.payload(node));
+                                taffy::compute_leaf_layout(
+                                    inputs,
+                                    style,
+                                    |_, _| 0.0,
+                                    |known, avail| texts.measure_for_taffy(text_id, known, avail),
+                                )
+                            }
+                            _ => taffy::compute_leaf_layout(
+                                inputs,
+                                style,
+                                |_, _| 0.0,
+                                |_, _| Size::ZERO,
+                            ),
+                        }
+                    },
+                );
+            }
+        }
+
         // 4. Write back solved rects; only mark TransformTable dirty where (x, y) moved.
         self.walk_scratch.clear();
         self.walk_scratch.push(NodeIdx::ROOT);
         while let Some(node) = self.walk_scratch.pop() {
             let flags = tree.flags(node);
-            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+            if flags.intersects(NodeFlags::ASLEEP)
+                || flags.intersects(NodeFlags::COLLAPSED)
+                || flags.intersects(NodeFlags::LEAVING)
+            {
                 continue;
             }
             let kind = tree.kind(node);
@@ -933,6 +1162,117 @@ impl LayoutTable {
             }
         }
 
+        // 4b. Write back solved rects for outermost leaving boxes (keeping frozen parent origin).
+        if !self.leaving_boxes.is_empty() {
+            for li in 0..self.leaving_boxes.len() {
+                let leaving = self.leaving_boxes[li];
+                if !self.is_alive(leaving.box_id) || !tree.is_idx_alive(leaving.node) {
+                    continue;
+                }
+                self.walk_scratch.clear();
+                self.walk_scratch.push(leaving.node);
+                while let Some(node) = self.walk_scratch.pop() {
+                    let flags = tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED)
+                    {
+                        continue;
+                    }
+                    let is_leaving_root = node == leaving.node;
+                    let kind = tree.kind(node);
+                    if kind.is_layout_box() {
+                        let box_id = BoxId(tree.payload(node));
+                        let bi = box_id.as_usize();
+                        if self.is_alive(box_id)
+                            && let Some(&tid) = self.taffy_node.get(bi)
+                            && let Ok(layout) = self.taffy.layout(tid)
+                        {
+                            let (x, y) = if is_leaving_root {
+                                leaving.origin
+                            } else {
+                                (layout.location.x, layout.location.y)
+                            };
+                            let new_rect = LayoutRect {
+                                x,
+                                y,
+                                width: layout.size.width,
+                                height: layout.size.height,
+                            };
+                            let prev = self.solved_rect.get(bi).copied().unwrap_or_default();
+                            if prev.x.to_bits() != new_rect.x.to_bits()
+                                || prev.y.to_bits() != new_rect.y.to_bits()
+                                || prev.width.to_bits() != new_rect.width.to_bits()
+                                || prev.height.to_bits() != new_rect.height.to_bits()
+                            {
+                                if (prev.width.to_bits() != new_rect.width.to_bits()
+                                    || prev.height.to_bits() != new_rect.height.to_bits())
+                                    && let Some(dirty) = self.box_path_dirty.get_mut(bi)
+                                {
+                                    *dirty = true;
+                                }
+                                if let Some(slot) = self.solved_rect.get_mut(bi) {
+                                    *slot = new_rect;
+                                }
+                                let ni = node.as_usize();
+                                if let Some(lx) = transforms.layout_x.get_mut(ni) {
+                                    *lx = new_rect.x;
+                                }
+                                if let Some(ly) = transforms.layout_y.get_mut(ni) {
+                                    *ly = new_rect.y;
+                                }
+                                tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
+                                stats.rects_changed = stats.rects_changed.saturating_add(1);
+                            }
+                        }
+                        let mut child = tree.last_child(node);
+                        while child.is_some() {
+                            if matches!(
+                                tree.kind(child),
+                                NodeKind::Box | NodeKind::Text | NodeKind::Image
+                            ) {
+                                self.walk_scratch.push(child);
+                            }
+                            child = tree.prev_sibling(child);
+                        }
+                    } else if matches!(kind, NodeKind::Text | NodeKind::Image) {
+                        let ni = node.as_usize();
+                        if let Some(Some(tid)) = self.leaf_taffy.get(ni).copied()
+                            && let Ok(layout) = self.taffy.layout(tid)
+                        {
+                            let new_rect = LayoutRect {
+                                x: layout.location.x,
+                                y: layout.location.y,
+                                width: layout.size.width,
+                                height: layout.size.height,
+                            };
+                            if let Some(slot) = self.leaf_solved_rect.get_mut(ni) {
+                                *slot = new_rect;
+                            }
+                            if let Some(lx) = transforms.layout_x.get_mut(ni) {
+                                *lx = new_rect.x;
+                            }
+                            if let Some(ly) = transforms.layout_y.get_mut(ni) {
+                                *ly = new_rect.y;
+                            }
+                            tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
+                            if kind == NodeKind::Text {
+                                texts.set_solved_size(
+                                    TextId(tree.payload(node)),
+                                    new_rect.width,
+                                    new_rect.height,
+                                );
+                            } else {
+                                media.set_solved_size(
+                                    ImageId(tree.payload(node)),
+                                    new_rect.width,
+                                    new_rect.height,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         stats
     }
 
@@ -961,6 +1301,27 @@ impl LayoutTable {
                 };
                 css_style::apply(values, &mut style, role, true);
             }
+        }
+        // Hold frozen size on non-keyed axes for standalone leaving roots.
+        if !self.leaving_boxes.is_empty()
+            && let Some(leaving) = self.leaving_boxes.iter().find(|l| l.box_id == id)
+        {
+            if !leaving.width_keyed && leaving.frozen_size.0.is_finite() {
+                style.size.width = Dimension::length(leaving.frozen_size.0);
+            }
+            if !leaving.height_keyed && leaving.frozen_size.1.is_finite() {
+                style.size.height = Dimension::length(leaving.frozen_size.1);
+            }
+        }
+        // Hold Layout-mode flight size override when flying in place.
+        if !self.flight_size_overrides.is_empty()
+            && let Some(&(_, fw, fh)) = self
+                .flight_size_overrides
+                .iter()
+                .find(|(bid, _, _)| *bid == id)
+        {
+            style.size.width = Dimension::length(fw);
+            style.size.height = Dimension::length(fh);
         }
         style
     }

@@ -23,6 +23,10 @@ const BIND_SOURCE_LEN: usize = RECORD_HEADER_LEN + 8 + REFERENCE_LEN;
 const BIND_LEN: usize = RECORD_HEADER_LEN + 8 + 4 + REFERENCE_LEN;
 const INPUT_PREFIX_LEN: usize = RECORD_HEADER_LEN + 8 + 8 + 4;
 const FIRE_LEN: usize = RECORD_HEADER_LEN + 8 + 8;
+const SLEEP_PREFIX_LEN: usize = RECORD_HEADER_LEN + 4 + 4;
+const BEGIN_FLIGHTS_PREFIX_LEN: usize = RECORD_HEADER_LEN + 4;
+const SURFACE_FLIGHT_LEN: usize = 7 * REFERENCE_LEN;
+const END_FLIGHTS_LEN: usize = RECORD_HEADER_LEN;
 
 pub const TAG_CREATE: u16 = 1;
 pub const TAG_SET: u16 = 2;
@@ -35,6 +39,9 @@ pub const TAG_BIND_SOURCE: u16 = 8;
 pub const TAG_BIND: u16 = 9;
 pub const TAG_INPUT: u16 = 10;
 pub const TAG_FIRE: u16 = 11;
+pub const TAG_SLEEP: u16 = 12;
+pub const TAG_BEGIN_FLIGHTS: u16 = 13;
+pub const TAG_END_FLIGHTS: u16 = 14;
 
 pub const REFERENCE_NONE: u32 = 0;
 pub const REFERENCE_LOADED: u32 = 1;
@@ -171,6 +178,164 @@ impl Iterator for TargetIter<'_> {
     }
 }
 
+/// Borrowed slice of pre-validated 12-byte non-optional `ObjectRef` entries (`Sleep`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectRefSlice<'a> {
+    bytes: &'a [u8],
+    count: u32,
+}
+
+impl<'a> ObjectRefSlice<'a> {
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn iter(&self) -> ObjectRefIter<'a> {
+        ObjectRefIter {
+            bytes: self.bytes,
+            index: 0,
+            count: self.count as usize,
+        }
+    }
+}
+
+pub struct ObjectRefIter<'a> {
+    bytes: &'a [u8],
+    index: usize,
+    count: usize,
+}
+
+impl Iterator for ObjectRefIter<'_> {
+    type Item = ObjectRef;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.count {
+            return None;
+        }
+        let offset = self.index.checked_mul(REFERENCE_LEN)?;
+        let kind_bytes: [u8; 4] = self
+            .bytes
+            .get(offset..offset.checked_add(4)?)?
+            .try_into()
+            .ok()?;
+        let val_bytes: [u8; 8] = self
+            .bytes
+            .get(offset.checked_add(4)?..offset.checked_add(REFERENCE_LEN)?)?
+            .try_into()
+            .ok()?;
+        self.index = self.index.saturating_add(1);
+        let kind = u32::from_le_bytes(kind_bytes);
+        let val = u64::from_le_bytes(val_bytes);
+        match kind {
+            REFERENCE_LOADED => Some(ObjectRef::Loaded(val as u32)),
+            REFERENCE_ID => Some(ObjectRef::Id(val)),
+            _ => None,
+        }
+    }
+}
+
+/// One decoded `SurfaceFlight` entry inside a `BeginFlights` record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceFlightRef {
+    pub record: ObjectRef,
+    pub element: ObjectRef,
+    pub from: ObjectRef,
+    pub to: ObjectRef,
+    pub anchor: ObjectRef,
+    pub from_row_root: Option<ObjectRef>,
+    pub to_row_root: Option<ObjectRef>,
+}
+
+/// Borrowed slice of pre-validated 84-byte `SurfaceFlightRef` entries (`BeginFlights`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceFlightSlice<'a> {
+    bytes: &'a [u8],
+    count: u32,
+}
+
+impl<'a> SurfaceFlightSlice<'a> {
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn iter(&self) -> SurfaceFlightIter<'a> {
+        SurfaceFlightIter {
+            bytes: self.bytes,
+            index: 0,
+            count: self.count as usize,
+        }
+    }
+}
+
+pub struct SurfaceFlightIter<'a> {
+    bytes: &'a [u8],
+    index: usize,
+    count: usize,
+}
+
+impl SurfaceFlightIter<'_> {
+    fn read_ref(&self, offset: usize) -> Option<Option<ObjectRef>> {
+        let kind_bytes: [u8; 4] = self
+            .bytes
+            .get(offset..offset.checked_add(4)?)?
+            .try_into()
+            .ok()?;
+        let val_bytes: [u8; 8] = self
+            .bytes
+            .get(offset.checked_add(4)?..offset.checked_add(REFERENCE_LEN)?)?
+            .try_into()
+            .ok()?;
+        let kind = u32::from_le_bytes(kind_bytes);
+        let val = u64::from_le_bytes(val_bytes);
+        match kind {
+            REFERENCE_NONE => Some(None),
+            REFERENCE_LOADED => Some(Some(ObjectRef::Loaded(val as u32))),
+            REFERENCE_ID => Some(Some(ObjectRef::Id(val))),
+            _ => None,
+        }
+    }
+}
+
+impl Iterator for SurfaceFlightIter<'_> {
+    type Item = SurfaceFlightRef;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.count {
+            return None;
+        }
+        let base = self.index.checked_mul(SURFACE_FLIGHT_LEN)?;
+        let record = self.read_ref(base)??;
+        let element = self.read_ref(base.checked_add(REFERENCE_LEN)?)??;
+        let from = self.read_ref(base.checked_add(2 * REFERENCE_LEN)?)??;
+        let to = self.read_ref(base.checked_add(3 * REFERENCE_LEN)?)??;
+        let anchor = self.read_ref(base.checked_add(4 * REFERENCE_LEN)?)??;
+        let from_row_root = self.read_ref(base.checked_add(5 * REFERENCE_LEN)?)?;
+        let to_row_root = self.read_ref(base.checked_add(6 * REFERENCE_LEN)?)?;
+        self.index = self.index.saturating_add(1);
+        Some(SurfaceFlightRef {
+            record,
+            element,
+            from,
+            to,
+            anchor,
+            from_row_root,
+            to_row_root,
+        })
+    }
+}
+
 /// A single decoded `NXCB` command borrowing directly from the input buffer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CommandRecord<'a> {
@@ -226,6 +391,14 @@ pub enum CommandRecord<'a> {
         motion: CommandId,
         input: CommandId,
     },
+    Sleep {
+        asleep: bool,
+        ids: ObjectRefSlice<'a>,
+    },
+    BeginFlights {
+        flights: SurfaceFlightSlice<'a>,
+    },
+    EndFlights,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -714,6 +887,87 @@ fn read_record<'a>(
             let input = record.u64()?;
             CommandRecord::Fire { motion, input }
         }
+        TAG_SLEEP => {
+            if size < SLEEP_PREFIX_LEN {
+                return Err(wrong_length(&reader, SLEEP_PREFIX_LEN));
+            }
+            let asleep_at = record.at;
+            let asleep = match record.u32()? {
+                0 => false,
+                1 => true,
+                bits => return Err(record.fail(asleep_at, DecodeProblem::BoolNotCanonical(bits))),
+            };
+            let count = record.u32()?;
+            let expected = (SLEEP_PREFIX_LEN as u64)
+                .checked_add(u64::from(count).saturating_mul(REFERENCE_LEN as u64))
+                .unwrap_or(u64::MAX);
+            if size as u64 != expected {
+                return Err(record.fail(
+                    length_at,
+                    DecodeProblem::RecordLength {
+                        declared: length,
+                        expected,
+                    },
+                ));
+            }
+            let ids_start = record.at;
+            for _ in 0..count {
+                let _ = record.object()?;
+            }
+            let ids_bytes = record
+                .bytes
+                .get(ids_start..record.at)
+                .ok_or_else(|| record.fail(ids_start, DecodeProblem::Truncated))?;
+            CommandRecord::Sleep {
+                asleep,
+                ids: ObjectRefSlice {
+                    bytes: ids_bytes,
+                    count,
+                },
+            }
+        }
+        TAG_BEGIN_FLIGHTS => {
+            if size < BEGIN_FLIGHTS_PREFIX_LEN {
+                return Err(wrong_length(&reader, BEGIN_FLIGHTS_PREFIX_LEN));
+            }
+            let count = record.u32()?;
+            let expected = (BEGIN_FLIGHTS_PREFIX_LEN as u64)
+                .checked_add(u64::from(count).saturating_mul(SURFACE_FLIGHT_LEN as u64))
+                .unwrap_or(u64::MAX);
+            if size as u64 != expected {
+                return Err(record.fail(
+                    length_at,
+                    DecodeProblem::RecordLength {
+                        declared: length,
+                        expected,
+                    },
+                ));
+            }
+            let flights_start = record.at;
+            for _ in 0..count {
+                let _ = record.object()?;
+                let _ = record.object()?;
+                let _ = record.object()?;
+                let _ = record.object()?;
+                let _ = record.object()?;
+                let _ = record.reference(true)?;
+                let _ = record.reference(true)?;
+            }
+            let flights_bytes = record
+                .bytes
+                .get(flights_start..record.at)
+                .ok_or_else(|| record.fail(flights_start, DecodeProblem::Truncated))?;
+            CommandRecord::BeginFlights {
+                flights: SurfaceFlightSlice {
+                    bytes: flights_bytes,
+                    count,
+                },
+            }
+        }
+        TAG_END_FLIGHTS => {
+            expect(&reader, END_FLIGHTS_LEN)?;
+            CommandRecord::EndFlights
+        }
         other => return Err(reader.fail(start, DecodeProblem::UnknownTag(other))),
     };
     *at = record_end;
@@ -1030,6 +1284,41 @@ impl NxcbBuilder {
         let start = self.begin_record(TAG_FIRE);
         self.out.extend_from_slice(&motion.to_le_bytes());
         self.out.extend_from_slice(&input.to_le_bytes());
+        self.finish_record(start);
+        self
+    }
+
+    pub fn sleep(&mut self, asleep: bool, ids: &[ObjectRef]) -> &mut Self {
+        let start = self.begin_record(TAG_SLEEP);
+        self.out.extend_from_slice(&u32::from(asleep).to_le_bytes());
+        self.out
+            .extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for &id in ids {
+            self.put_ref(Some(id));
+        }
+        self.finish_record(start);
+        self
+    }
+
+    pub fn begin_flights(&mut self, flights: &[SurfaceFlightRef]) -> &mut Self {
+        let start = self.begin_record(TAG_BEGIN_FLIGHTS);
+        self.out
+            .extend_from_slice(&(flights.len() as u32).to_le_bytes());
+        for f in flights {
+            self.put_ref(Some(f.record));
+            self.put_ref(Some(f.element));
+            self.put_ref(Some(f.from));
+            self.put_ref(Some(f.to));
+            self.put_ref(Some(f.anchor));
+            self.put_ref(f.from_row_root);
+            self.put_ref(f.to_row_root);
+        }
+        self.finish_record(start);
+        self
+    }
+
+    pub fn end_flights(&mut self) -> &mut Self {
+        let start = self.begin_record(TAG_END_FLIGHTS);
         self.finish_record(start);
         self
     }

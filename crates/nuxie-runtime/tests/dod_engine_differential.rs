@@ -148,6 +148,21 @@ impl LegacyHarness {
         self.board.native_handle().advance_default(dt);
     }
 
+    fn node_opacity(&self, id: u64) -> f32 {
+        let handle = self
+            .board
+            .native_handle()
+            .command_object(id)
+            .expect("live command object");
+        handle
+            .with(|obj| {
+                obj.as_world_transform_component()
+                    .expect("world transform component")
+                    .opacity()
+            })
+            .expect("handle readable")
+    }
+
     fn world_transform(&self, id: u64) -> ([f32; 6], f32) {
         let handle = self
             .board
@@ -1072,4 +1087,116 @@ fn differential_parity1_gradient_feather_and_z_index() {
         l_draw.contains("shader=") && d_draw.contains("shader="),
         "both engines must emit gradient shader:\ndod={d_draw}\nlegacy={l_draw}"
     );
+}
+
+#[test]
+fn differential_parity2_leaving_layout_and_sleep_parity() {
+    use nux_engine::motion::{
+        PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+        PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_TYPE,
+        TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+    };
+
+    let mut legacy = LegacyHarness::with_size(200.0, 200.0, false);
+    let mut dod = Scene::with_size(200.0, 200.0);
+
+    // Two 40px rows in a column container: Row A (id=10, y=0) and Row B (id=20, y=40).
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(3), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(DodRef::Id(3), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::WIDTH_KIND + 1, 200.0)
+        .set_unsigned(DodRef::Id(3), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::HEIGHT_KIND + 1, 200.0)
+        // Row A
+        .create(10, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(1)), None)
+        .create(11, TYPE_LAYOUT_STYLE, Some(DodRef::Id(10)), None)
+        .set_id(DodRef::Id(10), PROP_LAYOUT_STYLE_ID, DodRef::Id(11))
+        .create(12, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(10)), None)
+        .set_unsigned(DodRef::Id(12), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(12), css_keys::WIDTH_KIND + 1, 200.0)
+        .set_unsigned(DodRef::Id(12), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(12), css_keys::HEIGHT_KIND + 1, 40.0)
+        // Row B after Row A
+        .create(
+            20,
+            TYPE_LAYOUT_COMPONENT,
+            Some(DodRef::Id(1)),
+            Some(DodRef::Id(10)),
+        )
+        .create(21, TYPE_LAYOUT_STYLE, Some(DodRef::Id(20)), None)
+        .set_id(DodRef::Id(20), PROP_LAYOUT_STYLE_ID, DodRef::Id(21))
+        .create(22, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(20)), None)
+        .set_unsigned(DodRef::Id(22), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(22), css_keys::WIDTH_KIND + 1, 200.0)
+        .set_unsigned(DodRef::Id(22), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(22), css_keys::HEIGHT_KIND + 1, 40.0);
+
+    let init_buf = b.finish();
+    legacy.apply_nxcb(&init_buf).expect("legacy init");
+    dod.apply_command_buffer(&init_buf).expect("dod init");
+    legacy.advance(0.0);
+    dod.advance(0.0);
+
+    // Drop Row A with a 0.5s fade-out exit animation in BOTH engines using the same NXCB buffer!
+    let mut exit_b = NxcbBuilder::new();
+    exit_b
+        .create(100, TYPE_LINEAR_ANIMATION, None, None)
+        .set_unsigned(DodRef::Id(100), PROP_ANIM_FPS, 60)
+        .set_unsigned(DodRef::Id(100), PROP_ANIM_DURATION, 30)
+        .create(101, TYPE_KEYED_OBJECT, None, None)
+        .set_unsigned(DodRef::Id(101), PROP_KEYED_OBJECT_ID, 0)
+        .create(102, TYPE_KEYED_PROPERTY, None, None)
+        .set_unsigned(
+            DodRef::Id(102),
+            PROP_KEYED_PROPERTY_KEY,
+            u32::from(PROP_OPACITY),
+        )
+        .create(103, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(DodRef::Id(103), PROP_KEYFRAME_FRAME, 0)
+        .set_unsigned(DodRef::Id(103), PROP_KEYFRAME_INTERP_TYPE, 1)
+        .set_number(DodRef::Id(103), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+        .create(104, TYPE_KEYFRAME_DOUBLE, None, None)
+        .set_unsigned(DodRef::Id(104), PROP_KEYFRAME_FRAME, 30)
+        .set_number(DodRef::Id(104), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+        .drop_with_exit(DodRef::Id(10), DodRef::Id(100), &[Some(DodRef::Id(10))]);
+    let exit_buf = exit_b.finish();
+    legacy.apply_nxcb(&exit_buf).expect("legacy exit");
+    dod.apply_command_buffer(&exit_buf).expect("dod exit");
+
+    legacy.advance(0.25);
+    dod.advance(0.25);
+
+    // Both engines reflow Row B to y=0 while Row A stays anchored at y=0 and fades out!
+    let (l_b_wt, _) = legacy.world_transform(20);
+    let d_b_idx = dod.resolve_ref(DodRef::Id(20)).expect("dod row B");
+    let d_b_wt = dod.transforms.world(d_b_idx);
+    assert!(
+        (l_b_wt[5] - d_b_wt[5]).abs() < 1e-3 && d_b_wt[5].abs() < 1e-3,
+        "Row B reflow y mismatch: legacy={} dod={}",
+        l_b_wt[5],
+        d_b_wt[5]
+    );
+
+    let (l_a_wt, _) = legacy.world_transform(10);
+    let l_a_op = legacy.node_opacity(10);
+    let d_a_idx = dod.resolve_ref(DodRef::Id(10)).expect("dod row A");
+    let d_a_wt = dod.transforms.world(d_a_idx);
+    let d_a_op = dod.transforms.opacity[d_a_idx.as_usize()];
+    assert!((l_a_wt[5] - d_a_wt[5]).abs() < 1e-3);
+    assert!(
+        (l_a_op - d_a_op).abs() < 0.05 && (d_a_op - 0.5).abs() < 0.05,
+        "leaving opacity mismatch: legacy={l_a_op} dod={d_a_op}"
+    );
+
+    // Advance past exit end: both engines drop Row A automatically while Row B stays at y=0!
+    legacy.advance(0.30);
+    dod.advance(0.30);
+    assert!(legacy.board.native_handle().command_object(10).is_none());
+    assert!(dod.resolve_ref(DodRef::Id(10)).is_none());
+    assert!(legacy.board.native_handle().command_object(20).is_some());
+    assert!(dod.resolve_ref(DodRef::Id(20)).is_some());
 }

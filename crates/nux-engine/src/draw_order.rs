@@ -14,6 +14,7 @@ use nuxie_render_api::{
     Renderer,
 };
 
+use crate::flight::FlightTable;
 use crate::id::{BoxId, ImageId, NodeIdx, ShapeId, StackingCtxId, TextId};
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
@@ -95,6 +96,7 @@ pub struct DrawOrder {
     free_clips: Vec<u32>,
     owner_to_clips: HashMap<NodeIdx, Vec<u32>>,
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
+    flight_shadow_paint: Option<Box<dyn RenderPaint>>,
     shadow_spread_raw: RawPath,
     shadow_spread_rp: Option<Box<dyn RenderPath>>,
 }
@@ -117,6 +119,7 @@ impl DrawOrder {
             free_clips: Vec::new(),
             owner_to_clips: HashMap::new(),
             pressed_overlay_paint: None,
+            flight_shadow_paint: None,
             shadow_spread_raw: RawPath::default(),
             shadow_spread_rp: None,
         }
@@ -412,6 +415,7 @@ impl DrawOrder {
         texts: &TextTable,
         media: &MediaTable,
         input: &InputTable,
+        flights: &FlightTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> DrawStats {
@@ -429,6 +433,7 @@ impl DrawOrder {
             texts,
             media,
             input,
+            flights,
             renderer,
             factory,
             &mut stats,
@@ -447,6 +452,7 @@ impl DrawOrder {
         texts: &TextTable,
         media: &MediaTable,
         input: &InputTable,
+        flights: &FlightTable,
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
         stats: &mut DrawStats,
@@ -479,7 +485,10 @@ impl DrawOrder {
                     } else {
                         1.0
                     };
-                    let base_opacity = if layout.fade_outside(box_id) >= 2 {
+                    let flight_override = flights.render_override(node);
+                    let base_opacity = if let Some(fo) = flight_override.and_then(|o| o.opacity) {
+                        fo
+                    } else if layout.fade_outside(box_id) >= 2 {
                         transforms
                             .opacity
                             .get(node.as_usize())
@@ -488,6 +497,7 @@ impl DrawOrder {
                     } else {
                         transforms.render_opacity(node)
                     };
+                    let flight_shadow = flight_override.and_then(|o| o.shadow);
                     let opacity = base_opacity * press_opacity;
                     if opacity <= 0.0 {
                         continue;
@@ -536,6 +546,52 @@ impl DrawOrder {
                         let Some(render_paint) = paint.render_paint.as_deref() else {
                             continue;
                         };
+                        let is_outer_shadow =
+                            paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
+                        if is_outer_shadow && let Some(fs) = flight_shadow {
+                            let modulated = color_modulate_opacity(fs.color, opacity);
+                            if (modulated >> 24) == 0 {
+                                continue;
+                            }
+                            let fp = self
+                                .flight_shadow_paint
+                                .get_or_insert_with(|| factory.make_render_paint());
+                            fp.style(RenderPaintStyle::Fill);
+                            fp.color(modulated);
+                            fp.blend_mode(BlendMode::SrcOver);
+                            fp.feather(fs.blur);
+                            let paint_world = if fs.offset_x != 0.0 || fs.offset_y != 0.0 {
+                                world * Mat2D::from_translate(fs.offset_x, fs.offset_y)
+                            } else {
+                                world
+                            };
+                            let spread = paint.shadow_spread;
+                            if spread.abs() > 1e-4 {
+                                layout.build_box_path_with_spread(
+                                    box_id,
+                                    spread,
+                                    &mut self.shadow_spread_raw,
+                                );
+                                let srp = self
+                                    .shadow_spread_rp
+                                    .get_or_insert_with(|| factory.make_empty_render_path());
+                                srp.rewind();
+                                srp.fill_rule(FillRule::NonZero);
+                                srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
+                                renderer.save();
+                                renderer.transform(RenderMat2D(*paint_world.values()));
+                                renderer.draw_path(srp.as_ref(), fp.as_ref());
+                                renderer.restore();
+                                drew_any = true;
+                            } else if let Some(render_path) = layout.box_render_path(box_id) {
+                                renderer.save();
+                                renderer.transform(RenderMat2D(*paint_world.values()));
+                                renderer.draw_path(render_path, fp.as_ref());
+                                renderer.restore();
+                                drew_any = true;
+                            }
+                            continue;
+                        }
                         let paint_world = apply_feather_offset(world, paint.feather);
                         let spread = paint.shadow_spread;
                         if spread.abs() > 1e-4 {
@@ -765,8 +821,8 @@ impl DrawOrder {
                 }
                 DrawOp::ChildCtx(child_ctx) => {
                     self.draw_ctx(
-                        child_ctx, tree, transforms, layout, shapes, texts, media, input, renderer,
-                        factory, stats,
+                        child_ctx, tree, transforms, layout, shapes, texts, media, input, flights,
+                        renderer, factory, stats,
                     );
                 }
             }

@@ -5,6 +5,7 @@
 //! dependency on `mechanical_port`.
 
 pub mod draw_order;
+pub mod flight;
 pub mod id;
 pub mod input;
 pub mod layout;
@@ -21,21 +22,25 @@ pub mod transform;
 pub mod tree;
 
 pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats};
+pub use flight::{
+    FlightRenderOverride, FlightShadowOverride, FlightTable, LiveFlightRecord, LiveStepRecord,
+    LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,
+};
 pub use id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
     PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
     TextRunId, TextStyleId, VertexId,
 };
 pub use input::{InputTable, PointerOutcome, PressedLook, TextInputEntry};
-pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable};
+pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
 pub use motion::{
     InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
-    PropertyWrite, SpringTransition,
+    PropertyTransitionSpec, PropertyWrite, SpringTransition, TransitionValue,
 };
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
-    NxcbBuilder, SCHEMA_DIGEST, TargetSlice,
+    NxcbBuilder, ObjectRefSlice, SCHEMA_DIGEST, SurfaceFlightRef, SurfaceFlightSlice, TargetSlice,
 };
 pub use rig::{
     BoneEntry, ConstraintEntry, ConstraintKind, RigSolveStats, RigTable, SkinEntry, TendonEntry,

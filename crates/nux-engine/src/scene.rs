@@ -11,6 +11,7 @@ use nux_kernels::text::text_engine::FontRef;
 use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
 
 use crate::draw_order::{DrawOrder, DrawStats};
+use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
     PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
@@ -19,7 +20,10 @@ use crate::id::{
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
-use crate::motion::{MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite};
+use crate::motion::{
+    InterpolatorDef, MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite,
+    TransitionValue,
+};
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
 use crate::scroll::{ScrollAdvanceStats, ScrollTable};
@@ -155,6 +159,9 @@ pub enum BatchProblem {
     MoveNewObject(ObjectRef),
     MoveTwice(ObjectRef),
     MoveUnderItself(ObjectRef),
+    SleepNotLayoutBox(ObjectRef),
+    SleepRoot,
+    InvalidFlight(ObjectRef),
     UnsupportedCommand(&'static str),
 }
 
@@ -230,10 +237,13 @@ pub struct Scene {
     pub input: InputTable,
     pub semantics: SemanticsTable,
     pub rigs: RigTable,
+    pub flights: FlightTable,
     pub draw_order: DrawOrder,
     id_to_node: HashMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
+    presentation_tick: u64,
+    reduce_motion: bool,
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: HashMap<NodeIdx, (f32, f32, f32, f32)>,
@@ -270,10 +280,13 @@ impl Scene {
             input: InputTable::new(),
             semantics: SemanticsTable::new(),
             rigs: RigTable::new(),
+            flights: FlightTable::new(),
             draw_order: DrawOrder::new(),
             id_to_node: HashMap::new(),
             id_mark: 0,
             revision: 0,
+            presentation_tick: 1,
+            reduce_motion: false,
             next_internal_motion_id: 1u64 << 62,
             follow_sources: HashMap::new(),
             walk_scratch: Vec::new(),
@@ -384,6 +397,151 @@ impl Scene {
     #[inline]
     pub fn is_stacking_ctx_dirty(&self, ctx: StackingCtxId) -> bool {
         self.draw_order.is_dirty(ctx)
+    }
+
+    /// Toggle host reduced-motion preference (`nux_player_set_reduce_motion`).
+    pub fn set_reduce_motion(&mut self, reduced: bool) {
+        self.reduce_motion = reduced;
+        if reduced {
+            for w in self.motions.drain_reducible_transitions() {
+                if self.tree.is_idx_alive(w.target) {
+                    let val = match w.value {
+                        MotionValue::Number(n) => BorrowedValue::Number(n),
+                        MotionValue::Color(c) => BorrowedValue::Color(c),
+                        MotionValue::Bool(b) => BorrowedValue::Bool(b),
+                        MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
+                    };
+                    self.apply_property(w.target, w.property, val);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    /// Snapshot current world rects for all live boxes with a nonzero `flightKey` (61108).
+    pub fn snapshot_flight_keys(&self) -> HashMap<u32, WorldRect> {
+        FlightTable::snapshot_flight_keys(&self.tree, &self.layout, &self.transforms)
+    }
+
+    /// Start damped-spring Magic Move flights for every live box whose `flightKey`
+    /// appears in `before` and whose settled world rect moved or resized.
+    pub fn start_keyed_spring_flights(
+        &mut self,
+        before: &HashMap<u32, WorldRect>,
+        spring: InterpolatorDef,
+        duration: f32,
+    ) -> usize {
+        self.flights.start_keyed_spring_flights(
+            before,
+            spring,
+            duration,
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+        )
+    }
+
+    /// Host driver write (`SceneWriter::set_number`): consults any attached
+    /// `PropertyTransition` (60005) on `target` before writing immediately.
+    pub fn set_driver_number(&mut self, target: ObjectRef, property: u16, value: f32) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        let visible = !self.is_effectively_hidden(idx);
+        let current = self.read_property_number(idx, property).unwrap_or(0.0);
+        if let Some(TransitionValue::Number(initial)) = self.motions.try_start_property_transition(
+            idx,
+            property,
+            TransitionValue::Number(current),
+            TransitionValue::Number(value),
+            self.presentation_tick,
+            self.reduce_motion,
+            visible,
+        ) {
+            self.apply_property(idx, property, BorrowedValue::Number(initial));
+            return true;
+        }
+        self.apply_property(idx, property, BorrowedValue::Number(value))
+    }
+
+    /// Host driver write (`SceneWriter::set_color`): consults any attached
+    /// `PropertyTransition` (60005) on `target` before writing immediately.
+    pub fn set_driver_color(&mut self, target: ObjectRef, property: u16, color: u32) -> bool {
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        let visible = !self.is_effectively_hidden(idx);
+        let current = self.read_property_color(idx, property).unwrap_or(color);
+        if let Some(TransitionValue::Color(initial)) = self.motions.try_start_property_transition(
+            idx,
+            property,
+            TransitionValue::Color(current),
+            TransitionValue::Color(color),
+            self.presentation_tick,
+            self.reduce_motion,
+            visible,
+        ) {
+            self.apply_property(idx, property, BorrowedValue::Color(initial));
+            return true;
+        }
+        self.apply_property(idx, property, BorrowedValue::Color(color))
+    }
+
+    fn is_effectively_hidden(&self, mut idx: NodeIdx) -> bool {
+        while idx.is_some() {
+            let flags = self.tree.flags(idx);
+            if flags.intersects(NodeFlags::ASLEEP)
+                || flags.intersects(NodeFlags::COLLAPSED)
+                || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+            {
+                return true;
+            }
+            idx = self.tree.parent(idx);
+        }
+        false
+    }
+
+    fn read_property_number(&self, idx: NodeIdx, property: u16) -> Option<f32> {
+        let i = idx.as_usize();
+        if self.tree.kind(idx) == NodeKind::CssStyle {
+            let owner_box = BoxId(self.tree.payload(idx));
+            if let Some(v) = self.layout.read_css_number(owner_box, property) {
+                return Some(v);
+            }
+        }
+        match property {
+            PROP_NODE_X | PROP_NODE_X_ALT => self.transforms.x.get(i).copied(),
+            PROP_NODE_Y | PROP_NODE_Y_ALT => self.transforms.y.get(i).copied(),
+            PROP_ROTATION => self.transforms.rotation.get(i).copied(),
+            PROP_SCALE_X => self.transforms.scale_x.get(i).copied(),
+            PROP_SCALE_Y => self.transforms.scale_y.get(i).copied(),
+            PROP_ARTBOARD_ORIGIN_X => self.transforms.origin_x.get(i).copied(),
+            PROP_ARTBOARD_ORIGIN_Y => self.transforms.origin_y.get(i).copied(),
+            PROP_LAYOUT_WIDTH => self.transforms.width.get(i).copied(),
+            PROP_LAYOUT_HEIGHT => self.transforms.height.get(i).copied(),
+            PROP_OPACITY => self.transforms.opacity.get(i).copied(),
+            _ => None,
+        }
+    }
+
+    fn read_property_color(&self, idx: NodeIdx, property: u16) -> Option<u32> {
+        match self.tree.kind(idx) {
+            NodeKind::Paint | NodeKind::PaintColor => {
+                let paint_id = PaintId(self.tree.payload(idx));
+                self.shapes.paint(paint_id).map(|p| p.color)
+            }
+            NodeKind::CssStyle if property == css_keys::PRESS_BACKGROUND_COLOR => {
+                self.layout.press_bg_color(BoxId(self.tree.payload(idx)))
+            }
+            _ => None,
+        }
     }
 
     /// Put a subtree to sleep (or wake it) in O(1).
@@ -558,6 +716,7 @@ impl Scene {
             &self.texts,
             &self.media,
             &self.input,
+            &self.flights,
             renderer,
             factory,
         );
@@ -647,6 +806,12 @@ impl Scene {
             }
         }
 
+        // Barrier 1 (Size): capture active `LiveFlight` layout-mode size & corner overrides.
+        if self.flights.has_active() {
+            self.flights
+                .apply_size_barrier(&self.tree, &mut self.layout);
+        }
+
         let layout_after = self.layout.solve(
             &mut self.tree,
             &mut self.transforms,
@@ -683,6 +848,16 @@ impl Scene {
         let transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        // Barriers 3 & 4 (Pose + Settle): sample awake flight endpoints and propagate lifted poses.
+        if self.flights.has_active() {
+            self.flights.apply_pose_and_settle(
+                dt,
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+                &mut self.walk_scratch,
+            );
+        }
         let mut rig = if self.rigs.is_empty() {
             RigSolveStats::default()
         } else {
@@ -697,13 +872,14 @@ impl Scene {
             stats
         };
         rig.bones_synced = bones_synced;
+        self.presentation_tick = self.presentation_tick.saturating_add(1);
         AdvanceStats {
             motion,
             scroll,
             layout,
             rig,
             transforms_updated,
-            owes_time: motion.owes_time || scroll.owes_time,
+            owes_time: motion.owes_time || scroll.owes_time || self.flights.owes_time(),
         }
     }
 
@@ -823,7 +999,15 @@ impl Scene {
                         if !parent_kind.is_layout_box() {
                             return Err(err(BatchProblem::ParentNotLayoutBox(parent_ref)));
                         }
-                    } else if !parent_is_new {
+                    } else if !parent_is_new
+                        && !matches!(
+                            node_kind,
+                            NodeKind::PropertyTransition
+                                | NodeKind::LiveStep
+                                | NodeKind::LiveStepUnit
+                                | NodeKind::LiveFlight
+                        )
+                    {
                         return Err(err(BatchProblem::ParentNotNew(parent_ref)));
                     }
                     if let Some(after_ref) = after {
@@ -889,8 +1073,17 @@ impl Scene {
                         return Err(err(BatchProblem::NotFinite { property }));
                     }
                     if let BorrowedValue::Id(target_ref) = value {
-                        let _ = resolve_existing_or_new(target_ref, &batch_created, &dropped_roots)
-                            .map_err(err)?;
+                        let is_motion_def = match target_ref {
+                            ObjectRef::Id(cid) => {
+                                batch_defs.contains_key(&cid) || self.motions.is_definition_id(cid)
+                            }
+                            ObjectRef::Loaded(_) => false,
+                        };
+                        if !is_motion_def {
+                            let _ =
+                                resolve_existing_or_new(target_ref, &batch_created, &dropped_roots)
+                                    .map_err(err)?;
+                        }
                     }
                 }
                 CommandRecord::Drop { element, exit } => {
@@ -1098,6 +1291,46 @@ impl Scene {
                         return Err(err(BatchProblem::NoSuchObject(ObjectRef::Id(motion))));
                     }
                 }
+                CommandRecord::Sleep { ids, .. } => {
+                    for target in ids.iter() {
+                        let (existing, _, kind, _) =
+                            resolve_existing_or_new(target, &batch_created, &dropped_roots)
+                                .map_err(err)?;
+                        if existing == Some(NodeIdx::ROOT) {
+                            return Err(err(BatchProblem::SleepRoot));
+                        }
+                        if !kind.is_layout_box() {
+                            return Err(err(BatchProblem::SleepNotLayoutBox(target)));
+                        }
+                    }
+                }
+                CommandRecord::BeginFlights { flights } => {
+                    for f in flights.iter() {
+                        let (_, rec_tk, _, _) =
+                            resolve_existing_or_new(f.record, &batch_created, &dropped_roots)
+                                .map_err(err)?;
+                        if rec_tk != TYPE_LIVE_FLIGHT {
+                            return Err(err(BatchProblem::InvalidFlight(f.record)));
+                        }
+                        let _ = resolve_existing_or_new(f.element, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                        let _ = resolve_existing_or_new(f.from, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                        let _ = resolve_existing_or_new(f.to, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                        let _ = resolve_existing_or_new(f.anchor, &batch_created, &dropped_roots)
+                            .map_err(err)?;
+                        if let Some(fr) = f.from_row_root {
+                            let _ = resolve_existing_or_new(fr, &batch_created, &dropped_roots)
+                                .map_err(err)?;
+                        }
+                        if let Some(tr) = f.to_row_root {
+                            let _ = resolve_existing_or_new(tr, &batch_created, &dropped_roots)
+                                .map_err(err)?;
+                        }
+                    }
+                }
+                CommandRecord::EndFlights => {}
             }
         }
 
@@ -1426,6 +1659,26 @@ impl Scene {
                                 self.tree.set_payload(node_id.idx, vid.0);
                             }
                         }
+                        NodeKind::PropertyTransition => {
+                            let pt_id = self.motions.alloc_property_transition(
+                                node_id.idx,
+                                parent_idx,
+                                self.presentation_tick,
+                            );
+                            self.tree.set_payload(node_id.idx, pt_id);
+                        }
+                        NodeKind::LiveFlight => {
+                            let fid = self.flights.alloc_flight_record(node_id.idx);
+                            self.tree.set_payload(node_id.idx, fid);
+                        }
+                        NodeKind::LiveStep => {
+                            let sid = self.flights.alloc_step(node_id.idx);
+                            self.tree.set_payload(node_id.idx, sid);
+                        }
+                        NodeKind::LiveStepUnit => {
+                            let uid = self.flights.alloc_unit(node_id.idx, parent_idx);
+                            self.tree.set_payload(node_id.idx, uid);
+                        }
                         _ => {}
                     }
                     self.id_to_node.insert(id, node_id);
@@ -1461,6 +1714,22 @@ impl Scene {
                         continue;
                     };
                     if let Some((ObjectRef::Id(def_cid), targets)) = exit {
+                        if self.tree.kind(idx).is_layout_box() {
+                            let box_id = BoxId(self.tree.payload(idx));
+                            let parent_idx = self.tree.parent(idx);
+                            let parent_box = (parent_idx.is_some()
+                                && self.tree.kind(parent_idx).is_layout_box())
+                            .then(|| BoxId(self.tree.payload(parent_idx)));
+                            let (width_keyed, height_keyed) =
+                                self.motions.animation_keys_size_axes(def_cid);
+                            self.layout.enter_leaving(
+                                idx,
+                                box_id,
+                                parent_box,
+                                width_keyed,
+                                height_keyed,
+                            );
+                        }
                         if let Some(flags) = self.tree.flags.get_mut(idx.as_usize()) {
                             flags.insert(NodeFlags::LEAVING);
                         }
@@ -1575,6 +1844,52 @@ impl Scene {
                 CommandRecord::Fire { motion, input } => {
                     self.motions.fire_trigger(motion, input);
                 }
+                CommandRecord::Sleep { asleep, ids } => {
+                    for target in ids.iter() {
+                        if let Some(idx) = self.resolve_ref(target) {
+                            let ctx = self.tree.stacking_ctx(idx);
+                            self.tree.set_sleep(idx, asleep);
+                            self.mark_stacking_ctx_dirty(ctx);
+                        }
+                    }
+                }
+                CommandRecord::BeginFlights { flights } => {
+                    let mut resolved = Vec::with_capacity(flights.len());
+                    for f in flights.iter() {
+                        let (Some(rec_idx), Some(elem), Some(from), Some(to), Some(anchor)) = (
+                            self.resolve_ref(f.record),
+                            self.resolve_ref(f.element),
+                            self.resolve_ref(f.from),
+                            self.resolve_ref(f.to),
+                            self.resolve_ref(f.anchor),
+                        ) else {
+                            continue;
+                        };
+                        resolved.push(ResolvedSurfaceFlight {
+                            record_slot: self.tree.payload(rec_idx),
+                            element: elem,
+                            from,
+                            to,
+                            anchor,
+                            from_row_root: f.from_row_root.and_then(|r| self.resolve_ref(r)),
+                            to_row_root: f.to_row_root.and_then(|r| self.resolve_ref(r)),
+                        });
+                    }
+                    self.flights.begin_surface_flights(
+                        &resolved,
+                        &self.tree,
+                        &mut self.layout,
+                        &self.transforms,
+                    );
+                }
+                CommandRecord::EndFlights => {
+                    self.flights
+                        .end_surface_flights(&self.tree, &mut self.layout);
+                    self.tree.mark_dirty(
+                        NodeIdx::ROOT,
+                        DirtyBits(DirtyBits::WORLD_TRANSFORM.0 | DirtyBits::OPACITY.0),
+                    );
+                }
             }
         }
 
@@ -1597,6 +1912,9 @@ impl Scene {
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
             self.input.on_node_retired(r_idx);
+            self.motions.cancel_transitions_for_node(r_idx);
+            self.flights
+                .on_node_dropped(r_idx, &mut self.layout, &self.tree);
             if self.tree.flags(r_idx).contains(NodeFlags::IS_STACKING_CTX) {
                 self.draw_order.retire_ctx(self.tree.stacking_ctx(r_idx));
             }
@@ -1682,6 +2000,19 @@ impl Scene {
                 }
                 NodeKind::Clip => {
                     self.draw_order.retire_clip(self.tree.payload(r_idx));
+                }
+                NodeKind::PropertyTransition => {
+                    self.motions
+                        .retire_property_transition(self.tree.payload(r_idx));
+                }
+                NodeKind::LiveFlight => {
+                    self.flights.retire_flight_record(self.tree.payload(r_idx));
+                }
+                NodeKind::LiveStep => {
+                    self.flights.retire_step(self.tree.payload(r_idx));
+                }
+                NodeKind::LiveStepUnit => {
+                    self.flights.retire_unit(self.tree.payload(r_idx));
                 }
                 _ => {}
             }
@@ -2030,6 +2361,24 @@ impl Scene {
                 if self.shapes.set_vertex_property(vid, property, value) {
                     return true;
                 }
+            }
+            NodeKind::PropertyTransition => {
+                let pt_id = self.tree.payload(idx);
+                return self
+                    .motions
+                    .set_property_transition_property(pt_id, property, value);
+            }
+            NodeKind::LiveFlight => {
+                let fid = self.tree.payload(idx);
+                return self.flights.set_flight_property(fid, property, value);
+            }
+            NodeKind::LiveStep => {
+                let sid = self.tree.payload(idx);
+                return self.flights.set_step_property(sid, property, value);
+            }
+            NodeKind::LiveStepUnit => {
+                let uid = self.tree.payload(idx);
+                return self.flights.set_unit_property(uid, property, value);
             }
             _ => {}
         }
@@ -3834,5 +4183,396 @@ mod tests {
         assert_eq!(down.pressed_node, Some(run_idx));
         let up = scene.pointer_up(mid_x, mid_y);
         assert_eq!(up.clicked_node, Some(run_idx));
+    }
+
+    #[test]
+    fn parity2_leaving_layout_state_reflows_siblings_and_drops_on_exit() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, TYPE_KEYED_OBJECT,
+            TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        // Column container with two 40px rows: Row A (y=0) and Row B (y=40).
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // Column
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // Row A
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+            // Row B after Row A
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 40.0);
+        scene.apply_command_buffer(&b.finish()).expect("init rows");
+        scene.advance(0.0);
+
+        let rect_a = scene.layout_rect(ObjectRef::Id(10)).expect("row A");
+        let rect_b = scene.layout_rect(ObjectRef::Id(20)).expect("row B");
+        assert!((rect_a.y - 0.0).abs() < 1e-3);
+        assert!((rect_b.y - 40.0).abs() < 1e-3);
+
+        // Drop Row A with a 0.5s opacity fade-out exit animation.
+        let mut exit_b = NxcbBuilder::new();
+        exit_b
+            .create(100, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(100), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(100), PROP_ANIM_DURATION, 30)
+            .create(101, TYPE_KEYED_OBJECT, None, None)
+            .set_unsigned(ObjectRef::Id(101), PROP_KEYED_OBJECT_ID, 0)
+            .create(102, TYPE_KEYED_PROPERTY, None, None)
+            .set_unsigned(
+                ObjectRef::Id(102),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_OPACITY),
+            )
+            .create(103, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(103), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(103), PROP_KEYFRAME_DOUBLE_VALUE, 1.0)
+            .create(104, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(104), PROP_KEYFRAME_FRAME, 30)
+            .set_number(ObjectRef::Id(104), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .drop_with_exit(
+                ObjectRef::Id(10),
+                ObjectRef::Id(100),
+                &[Some(ObjectRef::Id(10))],
+            );
+        scene
+            .apply_command_buffer(&exit_b.finish())
+            .expect("drop with exit");
+
+        // Halfway through exit (0.25s): Row A is still alive & anchored at y=0 with opacity ~0.5,
+        // while Row B has ALREADY reflowed up to y=0 because Row A left parent Taffy flow!
+        let mid = scene.advance(0.25);
+        assert!(mid.owes_time);
+        let a_idx = scene.resolve_ref(ObjectRef::Id(10)).expect("row A alive");
+        assert!((scene.transforms.render_opacity(a_idx) - 0.5).abs() < 0.05);
+        let rect_a_leaving = scene.layout_rect(ObjectRef::Id(10)).expect("row A rect");
+        let rect_b_reflowed = scene.layout_rect(ObjectRef::Id(20)).expect("row B rect");
+        assert!((rect_a_leaving.y - 0.0).abs() < 1e-3);
+        assert!((rect_a_leaving.height - 40.0).abs() < 1e-3);
+        assert!(
+            (rect_b_reflowed.y - 0.0).abs() < 1e-3,
+            "expected Row B to reflow to y=0 while Row A leaves, got y={}",
+            rect_b_reflowed.y
+        );
+
+        // Complete the exit: Row A is automatically dropped.
+        scene.advance(0.30);
+        assert!(scene.resolve_ref(ObjectRef::Id(10)).is_none());
+        assert!(scene.resolve_ref(ObjectRef::Id(20)).is_some());
+    }
+
+    #[test]
+    fn parity2_state_transition_hold_pauses_and_releases_without_jump() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_ANIM_STATE_ANIMATION_ID,
+            PROP_CONDITION_INPUT_ID, PROP_CONDITION_OP, PROP_KEYED_OBJECT_ID,
+            PROP_KEYED_PROPERTY_KEY, PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME,
+            PROP_SM_BOOL_VALUE, PROP_TRANSITION_IS_HOLD, PROP_TRANSITION_STATE_TO_ID,
+            TYPE_ANIMATION_STATE, TYPE_ENTRY_STATE, TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY,
+            TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE,
+            TYPE_STATE_MACHINE_BOOL, TYPE_STATE_MACHINE_LAYER, TYPE_STATE_TRANSITION,
+            TYPE_TRANSITION_BOOL_CONDITION,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            // 1s animation driving x: 0 -> 100
+            .create(10, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(10), PROP_ANIM_DURATION, 60)
+            .create(11, TYPE_KEYED_OBJECT, None, None)
+            .set_unsigned(ObjectRef::Id(11), PROP_KEYED_OBJECT_ID, 0)
+            .create(12, TYPE_KEYED_PROPERTY, None, None)
+            .set_unsigned(
+                ObjectRef::Id(12),
+                PROP_KEYED_PROPERTY_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .create(13, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(13), PROP_KEYFRAME_FRAME, 0)
+            .set_number(ObjectRef::Id(13), PROP_KEYFRAME_DOUBLE_VALUE, 0.0)
+            .create(14, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 60)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 100.0)
+            // StateMachine with bool `hold` input and self-transition hold on AnimState
+            .create(20, TYPE_STATE_MACHINE, None, None)
+            .create(21, TYPE_STATE_MACHINE_BOOL, None, None)
+            .set_bool(ObjectRef::Id(21), PROP_SM_BOOL_VALUE, false)
+            .create(22, TYPE_STATE_MACHINE_LAYER, None, None)
+            .create(23, TYPE_ENTRY_STATE, None, None)
+            .create(24, TYPE_STATE_TRANSITION, None, None)
+            .set_id(
+                ObjectRef::Id(24),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(25),
+            )
+            .create(25, TYPE_ANIMATION_STATE, None, None)
+            .set_id(
+                ObjectRef::Id(25),
+                PROP_ANIM_STATE_ANIMATION_ID,
+                ObjectRef::Id(10),
+            )
+            .create(26, TYPE_STATE_TRANSITION, None, None)
+            .set_id(
+                ObjectRef::Id(26),
+                PROP_TRANSITION_STATE_TO_ID,
+                ObjectRef::Id(25),
+            )
+            .set_bool(ObjectRef::Id(26), PROP_TRANSITION_IS_HOLD, true)
+            .create(27, TYPE_TRANSITION_BOOL_CONDITION, None, None)
+            .set_id(
+                ObjectRef::Id(27),
+                PROP_CONDITION_INPUT_ID,
+                ObjectRef::Id(21),
+            )
+            .set_unsigned(ObjectRef::Id(27), PROP_CONDITION_OP, 0) // equal true
+            .play(30, ObjectRef::Id(20), &[Some(ObjectRef::Id(1))]);
+        scene.apply_command_buffer(&b.finish()).expect("sm hold");
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        scene.advance(0.0); // enter AnimState at t=0
+        scene.advance(0.25); // x = 25
+        assert!((scene.transforms.x[box_idx.as_usize()] - 25.0).abs() < 0.5);
+
+        // Turn hold ON: advance 10 seconds — x must stay frozen at 25 with zero writes!
+        let mut hold_on = NxcbBuilder::new();
+        hold_on.input_bool(30, 21, true);
+        scene
+            .apply_command_buffer(&hold_on.finish())
+            .expect("hold on");
+        let stats_held = scene.advance(10.0);
+        assert!(stats_held.owes_time);
+        assert_eq!(stats_held.motion.writes_emitted, 0);
+        assert!((scene.transforms.x[box_idx.as_usize()] - 25.0).abs() < 0.5);
+
+        // Turn hold OFF: advance 0.25s — resumes from exact paused 0.25s -> 0.50s (x = 50), no jump!
+        let mut hold_off = NxcbBuilder::new();
+        hold_off.input_bool(30, 21, false);
+        scene
+            .apply_command_buffer(&hold_off.finish())
+            .expect("hold off");
+        scene.advance(0.25);
+        assert!(
+            (scene.transforms.x[box_idx.as_usize()] - 50.0).abs() < 0.5,
+            "expected x=50 after hold release, got {}",
+            scene.transforms.x[box_idx.as_usize()]
+        );
+    }
+
+    #[test]
+    fn parity2_property_transition_easing_reversing_and_reduce_motion() {
+        use crate::motion::{
+            PROP_PROP_TRANSITION_DELAY, PROP_PROP_TRANSITION_DURATION, PROP_PROP_TRANSITION_KEY,
+            PROP_PROP_TRANSITION_REDUCIBLE, TYPE_PROPERTY_TRANSITION,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .set_number(ObjectRef::Id(1), PROP_NODE_X, 0.0)
+            .create(2, TYPE_PROPERTY_TRANSITION, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(
+                ObjectRef::Id(2),
+                PROP_PROP_TRANSITION_KEY,
+                u32::from(PROP_NODE_X),
+            )
+            .set_number(ObjectRef::Id(2), PROP_PROP_TRANSITION_DURATION, 1.0)
+            .set_number(ObjectRef::Id(2), PROP_PROP_TRANSITION_DELAY, 0.0)
+            .set_bool(ObjectRef::Id(2), PROP_PROP_TRANSITION_REDUCIBLE, true);
+        scene.apply_command_buffer(&b.finish()).expect("pt create");
+
+        // Before first presented step, there is no before-change style -> lands immediately.
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 10.0);
+        assert!((scene.transforms.x[box_idx.as_usize()] - 10.0).abs() < 1e-4);
+
+        // Present first frame -> now box has a before-change style!
+        scene.advance(0.0);
+
+        // Driver write to 110.0 starts a 1.0s linear transition from 10.0 -> 110.0.
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 110.0);
+        assert!((scene.transforms.x[box_idx.as_usize()] - 10.0).abs() < 1e-4);
+
+        let mid = scene.advance(0.5);
+        assert!(mid.owes_time);
+        assert!((scene.transforms.x[box_idx.as_usize()] - 60.0).abs() < 0.5);
+
+        // Reversing back to 10.0 shortens duration to 0.5s (CSS Transitions 1 rule 4.3)!
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 10.0);
+        scene.advance(0.25); // halfway back: 60 -> 35
+        assert!((scene.transforms.x[box_idx.as_usize()] - 35.0).abs() < 0.5);
+        scene.advance(0.25); // lands at 10.0
+        assert!((scene.transforms.x[box_idx.as_usize()] - 10.0).abs() < 1e-4);
+        assert_eq!(scene.motions.active_property_transition_count(), 0);
+
+        // Under reduce_motion=true, reducible transitions land immediately!
+        scene.set_reduce_motion(true);
+        scene.set_driver_number(ObjectRef::Id(1), PROP_NODE_X, 200.0);
+        assert!((scene.transforms.x[box_idx.as_usize()] - 200.0).abs() < 1e-4);
+        assert_eq!(scene.motions.active_property_transition_count(), 0);
+    }
+
+    #[test]
+    fn parity2_live_flight_nxcb_surface_flights_and_keyed_magic_move() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_CORNER_BL, PROP_LIVE_FLIGHT_CORNER_BR, PROP_LIVE_FLIGHT_CORNER_TL,
+            PROP_LIVE_FLIGHT_CORNER_TR, PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY,
+            PROP_LIVE_FLIGHT_PATH_X, PROP_LIVE_FLIGHT_PROGRESS, PROP_LIVE_FLIGHT_SIZE_MODE,
+            TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 200.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // From box at (0,0, 100x40), To box at (200,100, 200x80), plus LiveFlight record.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLIGHT_KEY, 42)
+            .create(
+                10,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(11), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(11), inset_top_kind + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+            // LiveFlight record (Scale mode, progress=0.5, pathX=10, fade=0.8, corners=12)
+            .create(20, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(20), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_PATH_X, 10.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_FADE, 0.8)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_CORNER_TL, 12.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_CORNER_TR, 12.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_CORNER_BR, 12.0)
+            .set_number(ObjectRef::Id(20), PROP_LIVE_FLIGHT_CORNER_BL, 12.0);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        // Begin native surface flight + sleep the `to` endpoint via TAG_SLEEP to verify pose retention!
+        let mut begin = NxcbBuilder::new();
+        begin
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(20),
+                element: ObjectRef::Id(1),
+                from: ObjectRef::Id(1),
+                to: ObjectRef::Id(10),
+                anchor: ObjectRef::Loaded(0),
+                from_row_root: None,
+                to_row_root: Some(ObjectRef::Id(10)),
+            }])
+            .sleep(true, &[ObjectRef::Id(10)]);
+        scene
+            .apply_command_buffer(&begin.finish())
+            .expect("begin flights + sleep");
+        scene.advance(0.016);
+
+        let elem_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("elem");
+        let w = scene.transforms.world(elem_idx);
+        // Midpoint x = lerp(0, 200, 0.5) + pathX(10) = 110; y = lerp(0, 100, 0.5) = 50.
+        // Scale: lerp(100, 200, 0.5) / 100 = 1.5; lerp(40, 80, 0.5) / 40 = 1.5.
+        assert!((w[4] - 110.0).abs() < 0.5, "got tx={}", w[4]);
+        assert!((w[5] - 50.0).abs() < 0.5, "got ty={}", w[5]);
+        assert!((w[0] - 1.5).abs() < 1e-3, "got sx={}", w[0]);
+        assert!((w[3] - 1.5).abs() < 1e-3, "got sy={}", w[3]);
+        assert!((scene.transforms.render_opacity(elem_idx) - 0.8).abs() < 1e-3);
+        let radii = scene.layout.box_radii(BoxId(scene.tree.payload(elem_idx)));
+        assert!((radii[0].x - 12.0).abs() < 1e-3);
+
+        // EndFlights restores resting pose and clears corner overrides.
+        let mut end = NxcbBuilder::new();
+        end.sleep(false, &[ObjectRef::Id(10)]).end_flights();
+        scene
+            .apply_command_buffer(&end.finish())
+            .expect("end flights");
+        scene.advance(0.016);
+        let w_rest = scene.transforms.world(elem_idx);
+        assert!((w_rest[4] - 0.0).abs() < 1e-3);
+        assert!((w_rest[0] - 1.0).abs() < 1e-3);
+
+        // Keyed Magic Move spring flight across a layout edit on flightKey=42!
+        let before = scene.snapshot_flight_keys();
+        let mut move_box = NxcbBuilder::new();
+        move_box.set_number(ObjectRef::Id(2), inset_left_kind + 1, 100.0);
+        scene
+            .apply_command_buffer(&move_box.finish())
+            .expect("move");
+        scene.advance(0.0);
+        let started = scene.start_keyed_spring_flights(
+            &before,
+            InterpolatorDef::Spring {
+                bounce: 0.0,
+                stiffness: 0.0,
+                damping: 10.0,
+                mass: 1.0,
+            },
+            0.5,
+        );
+        assert_eq!(started, 1);
+        let mid_flight = scene.advance(0.25);
+        assert!(mid_flight.owes_time);
+        let tx_mid = scene.transforms.world(elem_idx)[4];
+        assert!(
+            tx_mid > 10.0 && tx_mid < 99.0,
+            "expected spring midpoint between 0 and 100, got {tx_mid}"
+        );
+        scene.advance(0.5);
+        assert_eq!(scene.flights.active_keyed_count(), 0);
     }
 }

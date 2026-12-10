@@ -2452,6 +2452,47 @@ impl ScriptVm {
         Ok(())
     }
 
+    /// Validate a neutral RSTB GPU canvas shader asset payload without mutating
+    /// any VM state.
+    #[doc(hidden)]
+    pub fn validate_gpu_canvas_shader_asset(
+        name: &str,
+        payload: &[u8],
+    ) -> std::result::Result<(), ScriptError> {
+        crate::shader_asset::ShaderAsset::decode(name, payload)
+            .map(|_| ())
+            .map_err(|error| ScriptError::new(error.to_string()))
+    }
+
+    /// Validate and insert or replace a GPU canvas shader asset by exact `name`,
+    /// preserving any prior entry untouched if `payload` fails neutral RSTB decode.
+    #[doc(hidden)]
+    pub fn upsert_gpu_canvas_shader_asset(
+        &self,
+        name: &str,
+        payload: &[u8],
+        provenance: Option<nuxie_render_api::GpuCanvasShaderProvenance>,
+    ) -> std::result::Result<(), ScriptError> {
+        // Validate neutral RSTB decode BEFORE mutating existing entries so a
+        // failed replacement leaves any prior trusted shader intact.
+        Self::validate_gpu_canvas_shader_asset(name, payload)?;
+        let mut shaders = self.gpu_canvas_shaders.borrow_mut();
+        if let Some(entry) = shaders.iter_mut().find(|e| e.name == name) {
+            *entry.owner.borrow_mut() =
+                RegisteredGpuCanvasShaderAsset::new(name, payload, provenance);
+        } else {
+            let owner = Rc::new(RefCell::new(RegisteredGpuCanvasShaderAsset::new(
+                name, payload, provenance,
+            )));
+            shaders.push(ImportedGpuCanvasShaderAssetEntry {
+                name: name.to_owned(),
+                short_name: name.to_owned(),
+                owner,
+            });
+        }
+        Ok(())
+    }
+
     /// Retain one imported BlobAsset for scoped `Context:blob` lookup.
     pub fn register_blob_asset(
         &self,

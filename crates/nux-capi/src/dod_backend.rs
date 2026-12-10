@@ -13,7 +13,7 @@ use nuxie::Factory;
 use nuxie::engine::{
     ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
     EngineFocusInput, EngineInputChange, EnginePlayer, EnginePointerEvent, EngineStepInput,
-    EngineStepOutput, EngineWriter, HbFont, ObjectRef as EngineObjectRef, ScriptTable,
+    EngineStepOutput, EngineWriter, HbFont, ObjectRef as EngineObjectRef,
     SwipeDirection as EngineSwipe, VideoAssetEntry,
 };
 use nuxie::page_player::{
@@ -40,6 +40,8 @@ use super::{
 pub(crate) struct DodFile {
     pub(crate) engine: RefCell<EngineFile>,
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
+    #[cfg(feature = "scripting")]
+    pub(crate) script_host: Rc<RefCell<nuxie::EngineScriptHost>>,
 }
 
 impl DodFile {
@@ -53,6 +55,8 @@ impl DodFile {
         Ok(Self {
             engine: RefCell::new(engine),
             factory: Rc::new(RefCell::new(factory)),
+            #[cfg(feature = "scripting")]
+            script_host: Rc::new(RefCell::new(nuxie::EngineScriptHost::new())),
         })
     }
 
@@ -130,7 +134,16 @@ impl DodFile {
         if name.is_empty() || bytes.is_empty() {
             return Err(NuxStatus::InvalidArgument);
         }
-        if !ScriptTable::validate_bytecode(bytes) {
+        #[cfg(feature = "scripting")]
+        {
+            let mut factory = self.factory.borrow_mut();
+            self.script_host
+                .borrow_mut()
+                .register_script(name, bytes, factory.as_mut())
+                .map_err(|_| NuxStatus::ImportError)?;
+        }
+        #[cfg(not(feature = "scripting"))]
+        if !nuxie::engine::ScriptTable::validate_bytecode(bytes) {
             return Err(NuxStatus::ImportError);
         }
         Ok(self
@@ -139,21 +152,40 @@ impl DodFile {
             .register_script(name, bytes.to_vec()))
     }
 
-    pub(crate) fn register_shader(
+    /// # Safety
+    /// Setting `authorize_native_shader = true` asserts that `bytes` were produced
+    /// by a trusted exporter for this exact target platform.
+    pub(crate) unsafe fn register_shader(
         &self,
         name: &str,
         bytes: &[u8],
+        authorize_native_shader: bool,
     ) -> Result<(u32, bool), NuxStatus> {
         if name.is_empty() || bytes.is_empty() {
             return Err(NuxStatus::InvalidArgument);
         }
-        // Validate enveloped RSTB magic: leading version byte 0 + 0x5253_5442u32 LE ("BTSR").
-        if bytes.len() < 11 || bytes.first().copied() != Some(0) {
-            return Err(NuxStatus::ImportError);
+        #[cfg(feature = "scripting")]
+        {
+            // SAFETY: caller forwarded explicit native-shader authority from
+            // `register_shader_with_authority_unguarded`.
+            unsafe {
+                self.script_host
+                    .borrow_mut()
+                    .register_shader(name, bytes, authorize_native_shader)
+            }
+            .map_err(|_| NuxStatus::ImportError)?;
         }
-        let magic = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        if magic != 0x5253_5442 {
-            return Err(NuxStatus::ImportError);
+        #[cfg(not(feature = "scripting"))]
+        {
+            let _ = authorize_native_shader;
+            // Validate enveloped RSTB magic: leading version byte 0 + 0x5253_5442u32 LE ("BTSR").
+            if bytes.len() < 11 || bytes.first().copied() != Some(0) {
+                return Err(NuxStatus::ImportError);
+            }
+            let magic = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            if magic != 0x5253_5442 {
+                return Err(NuxStatus::ImportError);
+            }
         }
         Ok(self
             .engine
@@ -197,10 +229,16 @@ impl DodFile {
     }
 
     pub(crate) fn instantiate(&self, artboard_index: usize) -> Result<DodOccurrence, NuxStatus> {
+        #[cfg(feature = "scripting")]
+        let script_backend: Option<Box<dyn nuxie::engine::ExternalScriptBackend>> = Some(Box::new(
+            nuxie::EngineScriptBackend::new(Rc::clone(&self.script_host), Rc::clone(&self.factory)),
+        ));
+        #[cfg(not(feature = "scripting"))]
+        let script_backend = None;
         let player = self
             .engine
             .borrow()
-            .instantiate(artboard_index)
+            .instantiate_with_script_backend(artboard_index, script_backend)
             .map_err(|_| NuxStatus::InvalidArgument)?;
         Ok(DodOccurrence {
             player,

@@ -168,13 +168,13 @@ pub unsafe extern "C" fn nux_file_new_empty_metal(
             );
             return NuxStatus::InvalidArgument;
         }
-        let mut factory = state.factory.clone();
+        let factory = state.factory.clone();
         let generation = renderer.domain.generation.load(Ordering::Relaxed);
         drop(state);
         match super::create_empty_file_with_factory(
             width,
             height,
-            &mut factory,
+            Box::new(factory),
             RendererDomainBinding::Metal {
                 domain: Arc::clone(&renderer.domain),
                 generation,

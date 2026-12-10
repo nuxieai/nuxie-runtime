@@ -27,8 +27,9 @@ use crate::motion::{
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
 use crate::script::{
-    ScriptAdvanceStats, ScriptError, ScriptInputValue, ScriptProtocol, ScriptTable,
-    TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_COLOR, TYPE_SCRIPT_INPUT_STRING,
+    ScriptAdvanceStats, ScriptArtboardTemplate, ScriptError, ScriptInputValue, ScriptProtocol,
+    ScriptTable, TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_COLOR,
+    TYPE_SCRIPT_INPUT_STRING,
 };
 use crate::scroll::{
     ScrollAdvanceStats, ScrollPhysicsKind, ScrollTable, SwipeReport, TYPE_DRAG_SOURCE,
@@ -397,6 +398,16 @@ impl Scene {
         self.videos.register_named_poster(asset_id, name, image);
     }
 
+    /// Reserve a named image placeholder slot before decoded pixels arrive.
+    pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) {
+        self.media.register_image_placeholder(asset_id, name);
+    }
+
+    /// Register or update a committed artboard template for `ScriptInputArtboard`.
+    pub fn register_artboard_template(&mut self, template: ScriptArtboardTemplate) {
+        self.scripts.register_artboard_template(template);
+    }
+
     /// Register a `VideoAsset` metadata/bytes entry in [`VideoTable`].
     pub fn register_video_asset(&mut self, asset: VideoAssetEntry) {
         self.videos.register_asset(asset);
@@ -463,6 +474,26 @@ impl Scene {
                 .height
                 .max(self.viewport_size().1)
         }
+    }
+
+    /// Content height across awake layout children directly under the root artboard,
+    /// returning `None` when no awake layout children exist (matching `nux_player_content_height`).
+    pub fn awake_content_height(&self) -> Option<f32> {
+        let mut max_bottom: Option<f32> = None;
+        for child in self.tree.children(NodeIdx::ROOT) {
+            if self.tree.kind(child) != NodeKind::Box {
+                continue;
+            }
+            let flags = self.tree.flags(child);
+            if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+                continue;
+            }
+            let box_id = BoxId(self.tree.payload(child));
+            let rect = self.layout.solved_rect(box_id);
+            let bottom = (rect.y + rect.height).max(0.0);
+            max_bottom = Some(max_bottom.map_or(bottom, |prev| prev.max(bottom)));
+        }
+        max_bottom
     }
 
     /// Submit a decoded video frame texture from a platform decoder (`nuxie-video-host`).
@@ -1018,7 +1049,9 @@ impl Scene {
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
         let stream = CommandStream::validate(bytes)?;
         self.validate_stream(&stream)?;
-        Ok(self.apply_validated_stream(&stream))
+        let receipt = self.apply_validated_stream(&stream);
+        self.scripts.instantiate_pending();
+        Ok(receipt)
     }
 
     /// Advance the scene by `dt` seconds.
@@ -1932,6 +1965,7 @@ impl Scene {
                                         ScriptInputValue::String(String::new())
                                     }
                                     TYPE_SCRIPT_INPUT_COLOR => ScriptInputValue::Color(0xFF1D_1D1D),
+                                    TYPE_SCRIPT_INPUT_ARTBOARD => ScriptInputValue::Artboard(None),
                                     _ => ScriptInputValue::Number(0.0),
                                 };
                                 let slot_id = self.scripts.alloc_input_slot(owner_script, initial);

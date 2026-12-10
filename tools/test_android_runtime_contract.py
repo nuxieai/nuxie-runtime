@@ -50,6 +50,7 @@ from tools.android_runtime_contract import validate_size_report
 from tools.android_runtime_contract import validate_zip
 from tools.android_runtime_contract import verify_artifact
 from tools.android_runtime_contract import verify_cross_host_inputs
+from tools.android_runtime_contract import verify_cross_host_report_outputs
 from tools.android_runtime_contract import verify_current_inputs
 
 
@@ -698,6 +699,12 @@ class PipelineContractTests(unittest.TestCase):
         self.assertIn(notes_command, builder)
         self.assertLess(builder.index('android_runtime_contract.py" verify'), builder.index(notes_command))
 
+    def test_publisher_forwards_retained_cross_host_report_to_both_verify_calls(self) -> None:
+        publisher = (REPO_ROOT / "tools/publish-nux-capi-android-release.sh").read_text()
+        self.assertIn('${artifact_root}/build/cross-host-report.json', publisher)
+        self.assertIn('--cross-host-report "${artifact_root}/build/cross-host-report.json"', publisher)
+        self.assertEqual(publisher.count('${verify_cross_host_args[@]+"${verify_cross_host_args[@]}"}'), 2)
+
     def test_builder_rejects_nested_flags_outside_nested_execution(self) -> None:
         env = {k: v for k, v in os.environ.items() if k != "_NUXIE_POOL_NESTED"}
         for flag, value in (
@@ -765,6 +772,19 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             "x86_64": sha256_bytes(x64_libcxx.read_bytes()),
         }
 
+        artifact_root = root / "artifacts"
+        artifact_root.mkdir()
+        outputs = {}
+        for filename in (
+            android_runtime_contract.ARTIFACT_NAME,
+            android_runtime_contract.METADATA_NAME,
+            android_runtime_contract.BUILD_INPUTS_NAME,
+            android_runtime_contract.SIZE_REPORT_NAME,
+        ):
+            payload = f"artifact-bytes-{filename}".encode("utf-8")
+            (artifact_root / filename).write_bytes(payload)
+            outputs[f"products/{filename}"] = sha256_bytes(payload)
+
         report_data = {
             "schema": "nuxie-android-distribution-result.v1",
             "exitCode": 0,
@@ -775,18 +795,20 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                 "ndkVersion": ANDROID_NDK_VERSION,
             },
             "hostAdmission": {"owner": "modal"},
+            "outputs": outputs,
         }
         report_path = root / "report.json"
         report_path.write_text(json.dumps(report_data), encoding="utf-8")
-        return repo, ndk, local_prebuilt, document, report_path, report_data
+        return repo, ndk, local_prebuilt, artifact_root, document, report_path, report_data
 
     def test_cross_host_verification_passes_on_matching_linux_evidence_and_fails_closed_on_mismatches(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory).resolve()
-            repo, ndk, local_prebuilt, document, report_path, report_data = self._build_fixture(root)
+            repo, ndk, local_prebuilt, artifact_root, document, report_path, report_data = self._build_fixture(root)
 
             # Valid Linux-attested cross-host evidence passes against macOS local NDK.
             report = validate_cross_host_report(report_path)
+            verify_cross_host_report_outputs(artifact_root, report)
             verify_cross_host_inputs(repo, document, ndk, local_prebuilt, report)
 
             # Symlink report is rejected.
@@ -795,12 +817,16 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "ordinary file"):
                 validate_cross_host_report(link)
 
-            # Missing hostAdmission.owner, wrong platform, wrong schema, non-zero exitCode fail closed.
+            # Missing/extra/bad outputs, missing owner, wrong platform, wrong schema, non-zero exitCode fail closed.
             for patch_fn, pattern in (
                 (lambda r: r.update(schema="other.v1"), "unexpected cross-host distribution report schema"),
                 (lambda r: r.update(exitCode=1), "non-zero exitCode"),
                 (lambda r: r["invocation"].update(platform="macos"), "must execute on 'linux'"),
                 (lambda r: r["hostAdmission"].update(owner=""), "missing verified hostAdmission\\.owner"),
+                (lambda r: r.pop("outputs"), "missing outputs map"),
+                (lambda r: r["outputs"].pop("products/NuxieRuntimeAndroid.zip"), "differ from expected 4 assets"),
+                (lambda r: r["outputs"].update({"products/extra.bin": "a" * 64}), "differ from expected 4 assets"),
+                (lambda r: r["outputs"].update({"products/NuxieRuntimeAndroid.zip": "not-a-sha"}), "SHA-256"),
             ):
                 with self.subTest(pattern=pattern):
                     bad = copy.deepcopy(report_data)
@@ -809,6 +835,23 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                     bad_path.write_text(json.dumps(bad), encoding="utf-8")
                     with self.assertRaisesRegex(ContractError, pattern):
                         validate_cross_host_report(bad_path)
+
+            # Tampering with any of the 4 artifact files fails verify_cross_host_report_outputs.
+            for filename in (
+                android_runtime_contract.ARTIFACT_NAME,
+                android_runtime_contract.METADATA_NAME,
+                android_runtime_contract.BUILD_INPUTS_NAME,
+                android_runtime_contract.SIZE_REPORT_NAME,
+            ):
+                with self.subTest(tampered=filename):
+                    target = artifact_root / filename
+                    original = target.read_bytes()
+                    target.write_bytes(original + b"tampered")
+                    try:
+                        with self.assertRaisesRegex(ContractError, f"SHA-256 mismatch for {filename}"):
+                            verify_cross_host_report_outputs(artifact_root, report)
+                    finally:
+                        target.write_bytes(original)
 
             # Mismatched git HEAD.
             bad_rev = copy.deepcopy(document)

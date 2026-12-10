@@ -67,10 +67,16 @@ if [[ "${remote_tag_revision}" != "${source_revision}" ]]; then
     exit 4
 fi
 
+verify_cross_host_args=()
+if [[ -f "${artifact_root}/build/cross-host-report.json" ]]; then
+    verify_cross_host_args=(--cross-host-report "${artifact_root}/build/cross-host-report.json")
+fi
+
 python3 "${script_dir}/android_runtime_contract.py" verify \
     --repo-root "${repo_root}" \
     --artifact-root "${artifact_root}" \
-    --release-revision "${source_revision}"
+    --release-revision "${source_revision}" \
+    ${verify_cross_host_args[@]+"${verify_cross_host_args[@]}"}
 
 if gh release view "${release_tag}" --repo nuxieai/nuxie-runtime >/dev/null 2>&1; then
     echo "release ${release_tag} already exists; immutable assets are never replaced" >&2
@@ -114,7 +120,8 @@ done
 python3 "${script_dir}/android_runtime_contract.py" verify \
     --repo-root "${repo_root}" \
     --artifact-root "${downloads}" \
-    --release-revision "${source_revision}"
+    --release-revision "${source_revision}" \
+    ${verify_cross_host_args[@]+"${verify_cross_host_args[@]}"}
 gh release edit "${release_tag}" \
     --repo nuxieai/nuxie-runtime \
     --draft=false

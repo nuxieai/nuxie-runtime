@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from unittest.mock import patch
 from tools.bazel_runtime_build import (
     ANDROID_DISTRIBUTION_FALLBACK_EXIT,
     ANDROID_DISTRIBUTION_FILES,
+    ANDROID_PREBUILT_FILES,
     BazelRuntime,
     PROVENANCE_KEYS,
     _load_nested_modal_flags,
@@ -1012,9 +1014,16 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
     def _make_delivered_run(root, source_revision, source_date_epoch, *, platform="linux"):
         run_dir = root / ".nuxie/homelab/run-dist-1"
         products = run_dir / "products"
-        products.mkdir(parents=True)
+        products.mkdir(parents=True, exist_ok=True)
         outputs = {}
+        archive_path = products / "NuxieRuntimeAndroid.zip"
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for rel in ANDROID_PREBUILT_FILES:
+                archive.writestr(rel, f"prebuilt-bytes-{rel}".encode("utf-8"))
+        outputs["products/NuxieRuntimeAndroid.zip"] = digest(archive_path)
         for name in ANDROID_DISTRIBUTION_FILES:
+            if name == "NuxieRuntimeAndroid.zip":
+                continue
             payload = f"payload-for-{name}".encode("utf-8")
             path = products / name
             path.write_bytes(payload)
@@ -1096,7 +1105,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                     source_date_epoch=epoch, ndk_root=ndk,
                 )
             self.assertEqual(status, 0)
-            self.assertFalse((out / "build").exists())
+            self.assertFalse((out / "build/stale").exists())
             self.assertEqual(len(subproc_calls), 2)
             self.assertIn("verify", subproc_calls[0])
             self.assertIn("--cross-host-report", subproc_calls[0])
@@ -1106,6 +1115,87 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                 published = out / name
                 self.assertEqual(published.read_bytes(), (run_dir / "products" / name).read_bytes())
                 self.assertEqual(stat.S_IMODE(published.stat().st_mode), 0o644)
+            # Materialized prebuilt tree, retained cross-host report, and BUILD_INPUTS.json.
+            for rel in ANDROID_PREBUILT_FILES:
+                prebuilt_file = out / "build/prebuilt" / rel
+                self.assertTrue(prebuilt_file.is_file() and not prebuilt_file.is_symlink())
+                self.assertEqual(prebuilt_file.read_bytes(), f"prebuilt-bytes-{rel}".encode("utf-8"))
+                self.assertEqual(stat.S_IMODE(prebuilt_file.stat().st_mode), 0o644)
+            retained_report = out / "build/cross-host-report.json"
+            self.assertEqual(retained_report.read_bytes(), report_path.read_bytes())
+            self.assertEqual(stat.S_IMODE(retained_report.stat().st_mode), 0o644)
+            retained_inputs = out / "build/BUILD_INPUTS.json"
+            self.assertEqual(
+                retained_inputs.read_bytes(),
+                (run_dir / "products/NuxieRuntimeAndroid-BUILD_INPUTS.json").read_bytes(),
+            )
+            self.assertEqual(stat.S_IMODE(retained_inputs.stat().st_mode), 0o644)
+            # No leftover temp/backup files in output_root.
+            self.assertEqual(
+                sorted(p.name for p in out.iterdir()),
+                sorted([*ANDROID_DISTRIBUTION_FILES, "build"]),
+            )
+
+    def test_android_distribution_transactional_publication_rejects_bad_dest_and_rolls_back_on_rename_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            ndk = root / "ndk"
+            ndk.mkdir()
+            rev = "a" * 40
+            epoch = 1700000000
+            run_dir, _ = self._make_delivered_run(root, rev, epoch)
+            router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=lambda *args: (0, run_dir),
+            )
+            ok_subproc = SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+            # Case 1: A later destination path is a directory -> rejected before modifying earlier files.
+            out_dir_clash = root / "out-dir-clash"
+            out_dir_clash.mkdir()
+            (out_dir_clash / "NuxieRuntimeAndroid.zip").write_bytes(b"original-zip")
+            (out_dir_clash / "NuxieRuntimeAndroid-SIZE_REPORT.json").mkdir()
+            with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
+                    patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc):
+                with self.assertRaisesRegex(ValueError, "non-regular destination path"):
+                    run_android_distribution(
+                        repo_root=root, output_root=out_dir_clash, source_revision=rev,
+                        source_date_epoch=epoch, ndk_root=ndk,
+                    )
+            self.assertEqual((out_dir_clash / "NuxieRuntimeAndroid.zip").read_bytes(), b"original-zip")
+
+            # Case 2: os.rename fails mid-promotion -> rolls back all 4 files and prior build/ tree.
+            out_rollback = root / "out-rollback"
+            (out_rollback / "build").mkdir(parents=True)
+            (out_rollback / "build/prior.txt").write_bytes(b"prior-build")
+            for name in ANDROID_DISTRIBUTION_FILES:
+                (out_rollback / name).write_bytes(f"original-{name}".encode("utf-8"))
+
+            real_rename = os.rename
+            promotions_seen = 0
+
+            def flaky_rename(src, dst):
+                nonlocal promotions_seen
+                if Path(dst) == out_rollback / "NuxieRuntimeAndroid-BUILD_INPUTS.json" and promotions_seen == 0:
+                    promotions_seen += 1
+                    raise OSError("simulated mid-commit rename failure")
+                return real_rename(src, dst)
+
+            with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
+                    patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc), \
+                    patch("tools.bazel_runtime_build.os.rename", side_effect=flaky_rename):
+                with self.assertRaisesRegex(OSError, "simulated mid-commit rename failure"):
+                    run_android_distribution(
+                        repo_root=root, output_root=out_rollback, source_revision=rev,
+                        source_date_epoch=epoch, ndk_root=ndk,
+                    )
+            for name in ANDROID_DISTRIBUTION_FILES:
+                self.assertEqual((out_rollback / name).read_bytes(), f"original-{name}".encode("utf-8"))
+            self.assertEqual((out_rollback / "build/prior.txt").read_bytes(), b"prior-build")
+            self.assertEqual(
+                sorted(p.name for p in out_rollback.iterdir()),
+                sorted([*ANDROID_DISTRIBUTION_FILES, "build"]),
+            )
 
     def test_android_distribution_fails_closed_on_remote_error_or_tampered_output(self):
         with tempfile.TemporaryDirectory() as directory:

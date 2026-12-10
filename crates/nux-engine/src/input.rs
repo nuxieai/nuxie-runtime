@@ -8,7 +8,7 @@ use nuxie_render_api::ColorInt;
 use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
-use crate::scroll::ScrollTable;
+use crate::scroll::{ScrollTable, SwipeReport, held_displacement};
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
@@ -33,7 +33,7 @@ pub struct PressedLook {
 }
 
 /// Result returned by pointer dispatch (`pointer_down`, `pointer_move`, `pointer_up`, `pointer_cancel`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointerOutcome {
     pub hit: Option<NodeIdx>,
     pub pressed_node: Option<NodeIdx>,
@@ -41,6 +41,7 @@ pub struct PointerOutcome {
     pub focused_node: Option<NodeIdx>,
     pub scroll_active: Option<ScrollId>,
     pub drag_active: Option<DragId>,
+    pub swipe: Option<SwipeReport>,
 }
 
 pub struct TextInputEntry {
@@ -155,6 +156,8 @@ pub struct InputTable {
     press_origin: Option<NodeIdx>,
     /// Active drag-to-scroll container latched on `pointer_down` / `pointer_move`.
     active_scroll: Option<ScrollId>,
+    /// Full ancestor chain of interactive scroll containers (innermost first) for nested arbitration.
+    scroll_chain: Vec<ScrollId>,
     /// Active drag source latched on `pointer_down` / `pointer_move`.
     active_drag: Option<DragId>,
     pointer_down_pos: Vec2D,
@@ -173,6 +176,7 @@ impl InputTable {
             pressed_node: None,
             press_origin: None,
             active_scroll: None,
+            scroll_chain: Vec::new(),
             active_drag: None,
             pointer_down_pos: Vec2D::default(),
             last_pointer_pos: Vec2D::default(),
@@ -404,6 +408,7 @@ impl InputTable {
         self.last_pointer_pos = pos;
         self.scroll_drag_started = false;
         self.active_scroll = None;
+        self.scroll_chain.clear();
         self.active_drag = None;
 
         let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
@@ -411,15 +416,17 @@ impl InputTable {
         self.press_origin = pressable;
         self.pressed_node = pressable;
 
-        // Latch nearest interactive scroll container & drag source.
+        // Latch ancestor chain of interactive scroll containers (innermost -> outermost) & nearest drag source.
         if let Some(hit_node) = hit {
             let mut cursor = hit_node;
             while cursor.is_some() {
-                if self.active_scroll.is_none()
-                    && let Some(sid) = scrolls.scroll_for_node(cursor)
+                if let Some(sid) = scrolls.scroll_for_node(cursor)
                     && scrolls.scroll(sid).is_some_and(|s| s.interactive)
                 {
-                    self.active_scroll = Some(sid);
+                    if self.active_scroll.is_none() {
+                        self.active_scroll = Some(sid);
+                    }
+                    self.scroll_chain.push(sid);
                 }
                 if self.active_drag.is_none()
                     && let Some(did) = scrolls.drag_for_node(cursor)
@@ -427,6 +434,8 @@ impl InputTable {
                     self.active_drag = Some(did);
                     if let Some(d) = scrolls.drag_mut(did) {
                         d.active = true;
+                        d.raw_delta = 0.0;
+                        d.presented = 0.0;
                     }
                 }
                 cursor = tree.parent(cursor);
@@ -457,6 +466,7 @@ impl InputTable {
             focused_node: self.focused_node,
             scroll_active: self.active_scroll,
             drag_active: self.active_drag,
+            swipe: None,
         }
     }
 
@@ -478,47 +488,129 @@ impl InputTable {
         let dy = pos.y - self.last_pointer_pos.y;
         self.last_pointer_pos = pos;
 
-        if let Some(sid) = self.active_scroll
-            && let Some(s) = scrolls.scroll_mut(sid)
-        {
+        if !self.scroll_chain.is_empty() {
             let total_dx = (pos.x - self.pointer_down_pos.x).abs();
             let total_dy = (pos.y - self.pointer_down_pos.y).abs();
-            if !self.scroll_drag_started
-                && ((s.direction.allows_x() && total_dx >= s.threshold)
-                    || (s.direction.allows_y() && total_dy >= s.threshold))
-            {
-                self.scroll_drag_started = true;
-                s.active_drag = true;
-                // Scrolling cancels any pending press.
-                self.pressed_node = None;
-                self.press_origin = None;
+            if !self.scroll_drag_started {
+                // Find the innermost scroll ancestor whose allowed axis exceeded its threshold.
+                let mut picked: Option<ScrollId> = None;
+                for &sid in &self.scroll_chain {
+                    if let Some(s) = scrolls.scroll(sid)
+                        && ((s.direction.allows_x()
+                            && total_dx >= s.threshold
+                            && total_dx >= total_dy)
+                            || (s.direction.allows_y()
+                                && total_dy >= s.threshold
+                                && total_dy >= total_dx)
+                            || (s.direction.allows_x()
+                                && !s.direction.allows_y()
+                                && total_dx >= s.threshold)
+                            || (s.direction.allows_y()
+                                && !s.direction.allows_x()
+                                && total_dy >= s.threshold))
+                    {
+                        picked = Some(sid);
+                        break;
+                    }
+                }
+                if let Some(sid) = picked {
+                    self.scroll_drag_started = true;
+                    self.active_scroll = Some(sid);
+                    if let Some(s) = scrolls.scroll_mut(sid) {
+                        s.active_drag = true;
+                    }
+                    // Scrolling cancels any pending press.
+                    self.pressed_node = None;
+                    self.press_origin = None;
+                }
             }
             if self.scroll_drag_started {
-                let mult = s.drag_multiplier;
-                if s.direction.allows_x() {
-                    s.offset_x -= dx * mult;
-                    if dt > 1e-4 {
-                        s.velocity_x = (-dx * mult) / dt;
+                // Nested scroll arbitration: distribute scroll delta innermost -> outermost,
+                // handing off overflow delta when an inner container hits its boundary!
+                let mut rem_x = -dx;
+                let mut rem_y = -dy;
+                let mut last_consumer = self.active_scroll;
+                for i in 0..self.scroll_chain.len() {
+                    let sid = self.scroll_chain[i];
+                    let has_outer_x = self.scroll_chain[i + 1..].iter().any(|&outer| {
+                        scrolls
+                            .scroll(outer)
+                            .is_some_and(|os| os.has_scroll_room(1, rem_x))
+                    });
+                    let has_outer_y = self.scroll_chain[i + 1..].iter().any(|&outer| {
+                        scrolls
+                            .scroll(outer)
+                            .is_some_and(|os| os.has_scroll_room(0, rem_y))
+                    });
+                    let allow_overscroll = !(has_outer_x || has_outer_y);
+                    if let Some(s) = scrolls.scroll_mut(sid) {
+                        let mult = s.drag_multiplier;
+                        let step_x = if s.direction.allows_x() {
+                            rem_x * mult
+                        } else {
+                            0.0
+                        };
+                        let step_y = if s.direction.allows_y() {
+                            rem_y * mult
+                        } else {
+                            0.0
+                        };
+                        if step_x.abs() > 0.0 || step_y.abs() > 0.0 {
+                            s.active_drag = true;
+                            let (unconsumed_x, unconsumed_y) =
+                                s.apply_scroll_delta(step_x, step_y, dt, allow_overscroll);
+                            let consumed = (step_x - unconsumed_x).abs() > 1e-4
+                                || (step_y - unconsumed_y).abs() > 1e-4;
+                            if consumed {
+                                last_consumer = Some(sid);
+                            }
+                            if s.direction.allows_x() {
+                                rem_x = if mult.abs() > 1e-4 {
+                                    unconsumed_x / mult
+                                } else {
+                                    0.0
+                                };
+                            }
+                            if s.direction.allows_y() {
+                                rem_y = if mult.abs() > 1e-4 {
+                                    unconsumed_y / mult
+                                } else {
+                                    0.0
+                                };
+                            }
+                        }
+                    }
+                    if rem_x.abs() <= 1e-4 && rem_y.abs() <= 1e-4 {
+                        break;
                     }
                 }
-                if s.direction.allows_y() {
-                    s.offset_y -= dy * mult;
-                    if dt > 1e-4 {
-                        s.velocity_y = (-dy * mult) / dt;
-                    }
-                }
-                s.clamp_offsets();
+                self.active_scroll = last_consumer;
             }
         }
 
         if let Some(did) = self.active_drag
             && let Some(d) = scrolls.drag_mut(did)
         {
-            if d.direction.allows_x() {
-                d.offset_x += dx;
-            }
-            if d.direction.allows_y() {
-                d.offset_y += dy;
+            if d.is_drag_source {
+                let axis_delta = if d.axis == 1 { dx } else { dy };
+                d.raw_delta += axis_delta;
+                d.presented = held_displacement(d.raw_delta);
+                if d.axis == 1 {
+                    d.offset_x = d.presented;
+                } else {
+                    d.offset_y = d.presented;
+                }
+                if d.raw_delta.abs() >= 4.0 {
+                    self.pressed_node = None;
+                    self.press_origin = None;
+                }
+            } else {
+                if d.direction.allows_x() {
+                    d.offset_x += dx;
+                }
+                if d.direction.allows_y() {
+                    d.offset_y += dy;
+                }
             }
         }
 
@@ -540,10 +632,12 @@ impl InputTable {
                 .then_some(self.active_scroll)
                 .flatten(),
             drag_active: self.active_drag,
+            swipe: None,
         }
     }
 
-    /// Handle pointer up at `(x, y)`. Emits `clicked_node` if released over the pressed origin.
+    /// Handle pointer up at `(x, y)`. Emits `clicked_node` if released over the pressed origin,
+    /// triggers snap-to-child on snapped scroll containers, and emits `swipe` for armed 64pt `DragSource`s.
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_up(
         &mut self,
@@ -562,15 +656,28 @@ impl InputTable {
                     .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
                     .is_some_and(|p| p == origin)
         });
-        if let Some(sid) = self.active_scroll.take()
-            && let Some(s) = scrolls.scroll_mut(sid)
-        {
-            s.active_drag = false;
+        for &sid in &self.scroll_chain {
+            let was_dragging = scrolls.scroll(sid).is_some_and(|s| s.active_drag);
+            if let Some(s) = scrolls.scroll_mut(sid) {
+                s.active_drag = false;
+            }
+            if was_dragging {
+                scrolls.latch_snap_target(sid, tree, layout);
+            }
         }
+        self.active_scroll = None;
+        self.scroll_chain.clear();
+
+        let mut swipe = None;
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
+            swipe = d.evaluate_swipe_on_release();
             d.active = false;
+            if d.is_drag_source {
+                d.raw_delta = 0.0;
+                d.presented = 0.0;
+            }
         }
         self.pressed_node = None;
         self.press_origin = None;
@@ -583,22 +690,27 @@ impl InputTable {
             focused_node: self.focused_node,
             scroll_active: None,
             drag_active: None,
+            swipe,
         }
     }
 
-    /// Cancel any active pointer gesture without firing click.
+    /// Cancel any active pointer gesture without firing click or swipe.
     pub fn pointer_cancel(&mut self, scrolls: &mut ScrollTable) -> PointerOutcome {
-        if let Some(sid) = self.active_scroll.take()
-            && let Some(s) = scrolls.scroll_mut(sid)
-        {
-            s.active_drag = false;
-            s.velocity_x = 0.0;
-            s.velocity_y = 0.0;
+        for &sid in &self.scroll_chain {
+            if let Some(s) = scrolls.scroll_mut(sid) {
+                s.active_drag = false;
+                s.velocity_x = 0.0;
+                s.velocity_y = 0.0;
+            }
         }
+        self.active_scroll = None;
+        self.scroll_chain.clear();
         if let Some(did) = self.active_drag.take()
             && let Some(d) = scrolls.drag_mut(did)
         {
             d.active = false;
+            d.raw_delta = 0.0;
+            d.presented = 0.0;
         }
         self.pressed_node = None;
         self.press_origin = None;

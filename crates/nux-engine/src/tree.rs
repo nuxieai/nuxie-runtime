@@ -52,6 +52,7 @@ pub enum NodeKind {
     LiveStep = 39,
     LiveStepUnit = 40,
     LiveFlight = 41,
+    ScrollPhysics = 42,
 }
 
 impl NodeKind {
@@ -62,6 +63,7 @@ impl NodeKind {
             nux_kernels::css_layout::keys::BOX_BORDER => return Some(Self::BoxBorder),
             nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
             nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
+            524 | 525 => return Some(Self::ScrollPhysics),
             60002 => return Some(Self::TextDecoration),
             60005 => return Some(Self::PropertyTransition),
             62001 => return Some(Self::LiveStep),

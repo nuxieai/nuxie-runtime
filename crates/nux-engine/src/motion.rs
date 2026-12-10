@@ -211,6 +211,14 @@ pub struct PropertyWrite {
     pub value: MotionValue,
 }
 
+/// State transition emitted when a `StateMachine` layer changes active state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateChangeReport {
+    pub motion_id: CommandId,
+    pub layer_index: usize,
+    pub state_index: usize,
+}
+
 /// Statistics returned by [`MotionTable::advance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MotionAdvanceStats {
@@ -662,6 +670,8 @@ pub struct MotionTable {
 
     /// Reusable scratch buffer for blended writes within a single StateMachine layer.
     blend_scratch: Vec<(NodeIdx, u16, MotionValue)>,
+    /// State transitions observed since the last `drain_state_changes()` call.
+    state_changes: Vec<StateChangeReport>,
 
     /// Sequential parentless-stream cursors matching Rive/NXCB definition order.
     last_animation: Option<usize>,
@@ -693,6 +703,7 @@ impl MotionTable {
             free_prop_specs: Vec::new(),
             running_prop_transitions: Vec::new(),
             blend_scratch: Vec::new(),
+            state_changes: Vec::new(),
             last_animation: None,
             last_keyed_object: None,
             last_keyed_property: None,
@@ -1048,6 +1059,11 @@ impl MotionTable {
             }
         }
         landed
+    }
+
+    /// Drain state-machine transition reports recorded since the last step.
+    pub fn drain_state_changes(&mut self, out: &mut Vec<StateChangeReport>) {
+        out.append(&mut self.state_changes);
     }
 
     #[inline]
@@ -2225,7 +2241,13 @@ impl MotionTable {
         dt: f32,
         out_writes: &mut Vec<PropertyWrite>,
     ) {
-        let PlayingMotion { targets, kind, .. } = &mut self.playing[mi];
+        let PlayingMotion {
+            motion_id,
+            targets,
+            kind,
+            ..
+        } = &mut self.playing[mi];
+        let motion_id = *motion_id;
         let PlayingKind::StateMachine {
             inputs,
             layers,
@@ -2238,7 +2260,7 @@ impl MotionTable {
         let step_dt = if *started { dt } else { 0.0 };
         *started = true;
 
-        for layer in layers.iter_mut() {
+        for (layer_ord, layer) in layers.iter_mut().enumerate() {
             // 0. Check StateTransitionHold (`isHold`, 60023): fast 1-bool check when no holds exist.
             let layer_has_holds = self
                 .sm_layers
@@ -2359,6 +2381,11 @@ impl MotionTable {
                 }
                 layer.current_state = Some(dest);
                 layer.state_time = 0.0;
+                self.state_changes.push(StateChangeReport {
+                    motion_id,
+                    layer_index: layer_ord,
+                    state_index: dest,
+                });
             }
 
             // While held: freeze clocks and emit zero writes; layer owes its pose until release.

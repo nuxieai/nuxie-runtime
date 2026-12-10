@@ -22,11 +22,14 @@ use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
 use crate::media::MediaTable;
 use crate::motion::{
     InterpolatorDef, MotionAdvanceStats, MotionPart, MotionTable, MotionValue, PropertyWrite,
-    TransitionValue,
+    StateChangeReport, TransitionValue,
 };
 use crate::nxcb::{BorrowedValue, CommandRecord, CommandStream, DecodeError};
 use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TYPE_ROOT_BONE};
-use crate::scroll::{ScrollAdvanceStats, ScrollTable};
+use crate::scroll::{
+    ScrollAdvanceStats, ScrollPhysicsKind, ScrollTable, SwipeReport, TYPE_DRAG_SOURCE,
+    TYPE_ELASTIC_SCROLL_PHYSICS,
+};
 use crate::semantics::{SemanticNodeSnapshot, SemanticsTable};
 use crate::shape::{
     PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, TYPE_FILL,
@@ -79,6 +82,25 @@ pub struct AdvanceStats {
     pub layout: LayoutSolveStats,
     pub rig: RigSolveStats,
     pub transforms_updated: usize,
+    pub owes_time: bool,
+}
+
+/// Press click emitted during pointer dispatch in a player step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressReport {
+    pub node: NodeIdx,
+    pub object: Option<ObjectRef>,
+}
+
+/// Structured output packet returned by [`Scene::step`], matching `nux_player_step`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepReport {
+    pub advance: AdvanceStats,
+    pub presses: Vec<PressReport>,
+    pub swipes: Vec<SwipeReport>,
+    pub focus_changed: bool,
+    pub focused_node: Option<NodeIdx>,
+    pub state_changes: Vec<StateChangeReport>,
     pub owes_time: bool,
 }
 
@@ -251,6 +273,9 @@ pub struct Scene {
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
     motion_writes_scratch: Vec<PropertyWrite>,
     completed_exits_scratch: Vec<NodeIdx>,
+    pending_presses: Vec<PressReport>,
+    pending_swipes: Vec<SwipeReport>,
+    pending_focus_changed: bool,
 }
 
 impl Scene {
@@ -293,6 +318,9 @@ impl Scene {
             retire_scratch: Vec::new(),
             motion_writes_scratch: Vec::new(),
             completed_exits_scratch: Vec::new(),
+            pending_presses: Vec::new(),
+            pending_swipes: Vec::new(),
+            pending_focus_changed: false,
         }
     }
 
@@ -569,7 +597,8 @@ impl Scene {
 
     /// Dispatch pointer down at `(x, y)`.
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PointerOutcome {
-        self.input.pointer_down(
+        let prev_focus = self.input.focused_node();
+        let outcome = self.input.pointer_down(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -577,7 +606,11 @@ impl Scene {
             &mut self.scrolls,
             x,
             y,
-        )
+        );
+        if outcome.focused_node != prev_focus {
+            self.pending_focus_changed = true;
+        }
+        outcome
     }
 
     /// Dispatch pointer move at `(x, y)` with frame step `dt`.
@@ -596,7 +629,7 @@ impl Scene {
 
     /// Dispatch pointer up at `(x, y)`.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> PointerOutcome {
-        self.input.pointer_up(
+        let outcome = self.input.pointer_up(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -604,7 +637,17 @@ impl Scene {
             &mut self.scrolls,
             x,
             y,
-        )
+        );
+        if let Some(node) = outcome.clicked_node {
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+            });
+        }
+        if let Some(swipe) = outcome.swipe {
+            self.pending_swipes.push(swipe);
+        }
+        outcome
     }
 
     /// Cancel any active pointer gesture.
@@ -612,31 +655,80 @@ impl Scene {
         self.input.pointer_cancel(&mut self.scrolls)
     }
 
-    /// Dispatch a wheel scroll delta `(dx, dy)` at `(x, y)` to the nearest interactive scroll ancestor.
+    /// Dispatch a wheel scroll delta `(dx, dy)` at `(x, y)` with nested scroll arbitration:
+    /// innermost scroll ancestor consumes delta along its enabled axis while it has room,
+    /// handing off remaining overflow delta to enclosing scroll containers.
     pub fn scroll_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
         let Some(mut cursor) = self.hit_test(x, y) else {
             return false;
         };
+        let mut rem_x = dx;
+        let mut rem_y = dy;
+        let mut any_changed = false;
         while cursor.is_some() {
-            if let Some(sid) = self.scrolls.scroll_for_node(cursor)
-                && self.scrolls.scroll_wheel(sid, dx, dy)
-            {
-                return true;
+            if let Some(sid) = self.scrolls.scroll_for_node(cursor) {
+                let (changed, next_x, next_y) =
+                    self.scrolls.scroll_wheel_overflow(sid, rem_x, rem_y);
+                if changed {
+                    any_changed = true;
+                }
+                rem_x = next_x;
+                rem_y = next_y;
+                if rem_x.abs() <= 1e-4 && rem_y.abs() <= 1e-4 {
+                    break;
+                }
             }
             cursor = self.tree.parent(cursor);
         }
-        false
+        any_changed
     }
 
     /// Focus a target node (or clear focus with `None`).
     pub fn set_focus(&mut self, target: Option<ObjectRef>) -> Option<NodeIdx> {
+        let prev = self.input.focused_node();
         let idx = target.and_then(|r| self.resolve_ref(r));
-        self.input.set_focus(&self.tree, idx)
+        let next = self.input.set_focus(&self.tree, idx);
+        if next != prev {
+            self.pending_focus_changed = true;
+        }
+        next
     }
 
     /// Move keyboard focus to the next (or previous) focusable node.
     pub fn advance_focus(&mut self, reverse: bool) -> Option<NodeIdx> {
-        self.input.advance_focus(&self.tree, reverse)
+        let prev = self.input.focused_node();
+        let next = self.input.advance_focus(&self.tree, reverse);
+        if next != prev {
+            self.pending_focus_changed = true;
+        }
+        next
+    }
+
+    /// Advance the scene by `dt` seconds and return a structured [`StepReport`]
+    /// draining presses, swipes, focus changes, and state-machine transitions
+    /// recorded since the previous step (matching `nux_player_step`).
+    pub fn step(&mut self, dt: f32) -> StepReport {
+        let advance = self.advance(dt);
+        let mut state_changes = Vec::new();
+        self.motions.drain_state_changes(&mut state_changes);
+        let focus_changed = self.pending_focus_changed;
+        self.pending_focus_changed = false;
+        StepReport {
+            owes_time: advance.owes_time,
+            advance,
+            presses: std::mem::take(&mut self.pending_presses),
+            swipes: std::mem::take(&mut self.pending_swipes),
+            focus_changed,
+            focused_node: self.input.focused_node(),
+            state_changes,
+        }
+    }
+
+    fn object_ref_for_node(&self, idx: NodeIdx) -> Option<ObjectRef> {
+        if idx == NodeIdx::ROOT {
+            return Some(ObjectRef::Loaded(0));
+        }
+        self.tree.command_id(idx).map(ObjectRef::Id)
     }
 
     /// Insert UTF-8 text into the currently focused `TextInput`.
@@ -1006,6 +1098,7 @@ impl Scene {
                                 | NodeKind::LiveStep
                                 | NodeKind::LiveStepUnit
                                 | NodeKind::LiveFlight
+                                | NodeKind::ScrollPhysics
                         )
                     {
                         return Err(err(BatchProblem::ParentNotNew(parent_ref)));
@@ -1593,8 +1686,40 @@ impl Scene {
                                 }
                             }
                         }
+                        NodeKind::ScrollPhysics => {
+                            let mut cursor = parent_idx;
+                            let mut found_scroll = None;
+                            while cursor.is_some() {
+                                if self.tree.kind(cursor) == NodeKind::ScrollConstraint {
+                                    found_scroll = Some(ScrollId(self.tree.payload(cursor)));
+                                    break;
+                                }
+                                if let Some(sid) = self.scrolls.scroll_for_node(cursor) {
+                                    found_scroll = Some(sid);
+                                    break;
+                                }
+                                cursor = self.tree.parent(cursor);
+                            }
+                            if let Some(sid) = found_scroll {
+                                let physics = if kind == TYPE_ELASTIC_SCROLL_PHYSICS {
+                                    ScrollPhysicsKind::Elastic {
+                                        friction: 8.0,
+                                        speed_multiplier: 1.0,
+                                        elastic_factor: 0.66,
+                                    }
+                                } else {
+                                    ScrollPhysicsKind::Clamped
+                                };
+                                self.scrolls.set_scroll_physics(sid, physics);
+                                self.tree.set_payload(node_id.idx, sid.0);
+                            }
+                        }
                         NodeKind::DraggableConstraint => {
-                            let drag_id = self.scrolls.alloc_drag(node_id.idx, parent_idx);
+                            let drag_id = self.scrolls.alloc_drag(
+                                node_id.idx,
+                                parent_idx,
+                                kind == TYPE_DRAG_SOURCE,
+                            );
                             self.tree.set_payload(node_id.idx, drag_id.0);
                             if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
                                 flags.insert(NodeFlags::HAS_DRAG);
@@ -2280,6 +2405,15 @@ impl Scene {
             NodeKind::ScrollConstraint => {
                 let scroll_id = ScrollId(self.tree.payload(idx));
                 if self.scrolls.set_scroll_property(scroll_id, property, value) {
+                    return true;
+                }
+            }
+            NodeKind::ScrollPhysics => {
+                let scroll_id = ScrollId(self.tree.payload(idx));
+                if self
+                    .scrolls
+                    .set_physics_property(scroll_id, property, value)
+                {
                     return true;
                 }
             }
@@ -4574,5 +4708,245 @@ mod tests {
         );
         scene.advance(0.5);
         assert_eq!(scene.flights.active_keyed_count(), 0);
+    }
+
+    #[test]
+    fn parity3_elastic_overscroll_bounce_and_snap_to_child() {
+        use crate::scroll::{
+            PROP_DRAG_DIRECTION, PROP_ELASTIC_FACTOR, PROP_ELASTIC_FRICTION, PROP_SCROLL_SNAP,
+            TYPE_ELASTIC_SCROLL_PHYSICS, TYPE_SCROLL_CONSTRAINT,
+        };
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // 200x100 viewport with 3 children of height 100 each (y=0, 100, 200; max_scroll_y=200),
+        // ElasticScrollPhysics + snap = true.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            .set_bool(ObjectRef::Id(3), PROP_SCROLL_SNAP, true)
+            .create(4, TYPE_ELASTIC_SCROLL_PHYSICS, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_ELASTIC_FRICTION, 8.0)
+            .set_number(ObjectRef::Id(4), PROP_ELASTIC_FACTOR, 0.55);
+
+        let mut prev = None;
+        for i in 0..3u64 {
+            let row = 10 + i * 2;
+            let css = row + 1;
+            b.create(row, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), prev)
+                .create(
+                    css,
+                    css_keys::LAYOUT_CSS_STYLE,
+                    Some(ObjectRef::Id(row)),
+                    None,
+                )
+                .set_unsigned(ObjectRef::Id(css), css_keys::WIDTH_KIND, 1)
+                .set_number(ObjectRef::Id(css), css_keys::WIDTH_KIND + 1, 200.0)
+                .set_unsigned(ObjectRef::Id(css), css_keys::HEIGHT_KIND, 1)
+                .set_number(ObjectRef::Id(css), css_keys::HEIGHT_KIND + 1, 100.0)
+                .set_number(ObjectRef::Id(css), css_keys::FLEX_SHRINK, 0.0);
+            prev = Some(ObjectRef::Id(row));
+        }
+
+        scene.apply_command_buffer(&b.finish()).expect("elastic");
+        scene.advance(0.0);
+        let scroller_node = scene.resolve_ref(ObjectRef::Id(1)).expect("scroller");
+        let sid = scene.scrolls.scroll_for_node(scroller_node).expect("sid");
+
+        // 1. Drag DOWN (+dy = +40) past top boundary -> negative rubber-band overscroll!
+        scene.pointer_down(50.0, 20.0);
+        scene.pointer_move(50.0, 26.0, 0.016); // exceeds threshold
+        scene.pointer_move(50.0, 66.0, 0.016); // pulls down into negative overscroll
+        let over_y = scene.scrolls.scroll(sid).expect("s").offset_y;
+        assert!(
+            over_y < -5.0 && over_y > -50.0,
+            "expected elastic negative overscroll, got {over_y}"
+        );
+        scene.pointer_up(50.0, 66.0);
+        let bounce_step = scene.advance(0.05);
+        assert!(bounce_step.owes_time);
+        for _ in 0..60 {
+            scene.advance(0.03);
+        }
+        let settled_y = scene.scrolls.scroll(sid).expect("s").offset_y;
+        assert!(
+            settled_y.abs() < 0.5,
+            "expected bounce-back to 0, got {settled_y}"
+        );
+
+        // 2. Drag UP to offset ~65 (past halfway to child 1 at y=100) and release -> snaps to 100!
+        scene.pointer_down(50.0, 80.0);
+        scene.pointer_move(50.0, 74.0, 0.016); // start drag
+        scene.pointer_move(50.0, 15.0, 1.0); // slow drag so velocity is small, offset ~ 65
+        scene.pointer_up(50.0, 15.0);
+        for _ in 0..60 {
+            scene.advance(0.03);
+        }
+        let snapped_y = scene.scrolls.scroll(sid).expect("s").offset_y;
+        assert!(
+            (snapped_y - 100.0).abs() < 1.0,
+            "expected snap-to-child at y=100, got {snapped_y}"
+        );
+    }
+
+    #[test]
+    fn parity3_nested_scroll_arbitration_drag_and_wheel() {
+        use crate::scroll::{PROP_DRAG_DIRECTION, TYPE_SCROLL_CONSTRAINT};
+
+        let mut scene = Scene::with_size(200.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        // Outer vertical scroller (200x100, content 300 -> max_y=200) containing:
+        // - Inner vertical scroller (200x100, content 150 -> max_y=50)
+        // - Trailing sibling (200x200) so outer has 200px scroll room.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 1)
+            // Inner scroller (height 100, child height 150 -> max_y = 50)
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_number(ObjectRef::Id(11), css_keys::FLEX_SHRINK, 0.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::OVERFLOW_Y, 3)
+            .create(12, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(10)), None)
+            .set_unsigned(ObjectRef::Id(12), PROP_DRAG_DIRECTION, 1)
+            .create(13, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(
+                14,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(13)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(14), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(14), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(14), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(14), css_keys::HEIGHT_KIND + 1, 150.0)
+            .set_number(ObjectRef::Id(14), css_keys::FLEX_SHRINK, 0.0)
+            // Outer trailing sibling (200x200)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_number(ObjectRef::Id(21), css_keys::FLEX_SHRINK, 0.0);
+
+        scene.apply_command_buffer(&b.finish()).expect("nested");
+        scene.advance(0.0);
+
+        let outer_sid = scene
+            .scrolls
+            .scroll_for_node(scene.resolve_ref(ObjectRef::Id(1)).expect("outer"))
+            .expect("outer sid");
+        let inner_sid = scene
+            .scrolls
+            .scroll_for_node(scene.resolve_ref(ObjectRef::Id(10)).expect("inner"))
+            .expect("inner sid");
+
+        // Wheel delta of +80px inside inner (max_y=50): inner consumes 50, outer receives overflow 30!
+        assert!(scene.scroll_wheel(50.0, 50.0, 0.0, 80.0));
+        assert!((scene.scrolls.scroll(inner_sid).expect("i").offset_y - 50.0).abs() < 1e-3);
+        assert!((scene.scrolls.scroll(outer_sid).expect("o").offset_y - 30.0).abs() < 1e-3);
+
+        // Pointer drag continuing UP by another 40px: inner is pinned at 50, outer consumes all 40 -> 70!
+        scene.pointer_down(50.0, 80.0);
+        scene.pointer_move(50.0, 74.0, 0.016); // 6px consumed by outer -> 36
+        scene.pointer_move(50.0, 40.0, 0.016); // +34px consumed by outer -> 70
+        scene.pointer_up(50.0, 40.0);
+        assert!((scene.scrolls.scroll(inner_sid).expect("i").offset_y - 50.0).abs() < 1e-3);
+        assert!((scene.scrolls.scroll(outer_sid).expect("o").offset_y - 70.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parity3_drag_source_64pt_swipe_and_step_report() {
+        use crate::scroll::{
+            PROP_DRAG_SOURCE_ARMED_NEG, PROP_DRAG_SOURCE_ARMED_POS, PROP_DRAG_SOURCE_AXIS,
+            PROP_DRAG_SOURCE_TRAVEL, SwipeDirection, TYPE_DRAG_SOURCE,
+        };
+
+        let mut scene = Scene::with_size(300.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::PRESSABLE, 1)
+            .create(3, TYPE_DRAG_SOURCE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_SOURCE_AXIS, 1) // X axis
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_POS, true)
+            .set_bool(ObjectRef::Id(3), PROP_DRAG_SOURCE_ARMED_NEG, false)
+            .set_number(ObjectRef::Id(3), PROP_DRAG_SOURCE_TRAVEL, 200.0);
+        scene.apply_command_buffer(&b.finish()).expect("drag src");
+        let _ = scene.step(0.0);
+
+        let box_idx = scene.resolve_ref(ObjectRef::Id(1)).expect("box");
+
+        // 1. Short click reports a PressReport in StepReport (and no swipe).
+        scene.pointer_down(50.0, 50.0);
+        scene.pointer_up(50.0, 50.0);
+        let rep1 = scene.step(0.016);
+        assert_eq!(rep1.presses.len(), 1);
+        assert_eq!(rep1.presses[0].node, box_idx);
+        assert_eq!(rep1.presses[0].object, Some(ObjectRef::Id(1)));
+        assert!(rep1.swipes.is_empty());
+
+        // 2. Drag +40pt (< 64pt threshold) and lift -> no swipe, no press.
+        scene.pointer_down(50.0, 50.0);
+        scene.pointer_move(90.0, 50.0, 0.016);
+        scene.pointer_up(90.0, 50.0);
+        let rep2 = scene.step(0.016);
+        assert!(rep2.presses.is_empty());
+        assert!(rep2.swipes.is_empty());
+
+        // 3. Drag +84pt (>= 64pt on armed +X side): presented = 64 + 0.2*(84-64) = 68.0 -> Right swipe!
+        scene.pointer_down(50.0, 50.0);
+        scene.pointer_move(134.0, 50.0, 0.016);
+        scene.pointer_up(134.0, 50.0);
+        let rep3 = scene.step(0.016);
+        assert_eq!(rep3.swipes.len(), 1);
+        assert_eq!(rep3.swipes[0].node, box_idx);
+        assert_eq!(rep3.swipes[0].direction, SwipeDirection::Right);
+        assert!((rep3.swipes[0].displacement - 68.0).abs() < 1e-3);
+
+        // 4. Drag -80pt on UNARMED -X side -> no swipe.
+        scene.pointer_down(150.0, 50.0);
+        scene.pointer_move(70.0, 50.0, 0.016);
+        scene.pointer_up(70.0, 50.0);
+        let rep4 = scene.step(0.016);
+        assert!(rep4.swipes.is_empty());
     }
 }

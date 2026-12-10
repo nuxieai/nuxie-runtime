@@ -13,11 +13,18 @@ use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
 /// Schema type keys.
 pub const TYPE_DRAGGABLE_CONSTRAINT: u16 = 520;
 pub const TYPE_SCROLL_CONSTRAINT: u16 = 521;
+pub const TYPE_CLAMPED_SCROLL_PHYSICS: u16 = 524;
+pub const TYPE_ELASTIC_SCROLL_PHYSICS: u16 = 525;
 pub const TYPE_DRAG_SOURCE: u16 = 60007;
 
 /// `DraggableConstraint` (520) / `ScrollConstraint` (521) property keys.
 pub const PROP_DRAG_DIRECTION: u16 = 722;
 pub const PROP_SCROLL_SNAP: u16 = 724;
+pub const PROP_SCROLL_PHYSICS_ID: u16 = 726;
+pub const PROP_SCROLL_PHYSICS_TYPE: u16 = 727;
+pub const PROP_ELASTIC_FRICTION: u16 = 728;
+pub const PROP_ELASTIC_SPEED_MULT: u16 = 729;
+pub const PROP_ELASTIC_FACTOR: u16 = 730;
 pub const PROP_SCROLL_OFFSET_X: u16 = 759;
 pub const PROP_SCROLL_OFFSET_Y: u16 = 760;
 pub const PROP_SCROLL_PERCENT_X: u16 = 761;
@@ -35,9 +42,65 @@ pub const PROP_DRAG_SOURCE_ARMED_POS: u16 = 60045;
 pub const PROP_DRAG_SOURCE_ARMED_NEG: u16 = 60046;
 pub const PROP_DRAG_SOURCE_TRAVEL: u16 = 60047;
 
+/// Distance in points at which `DragSource` resistance begins and lift commits a swipe.
+pub const SWIPE_THRESHOLD_POINTS: f32 = 64.0;
+/// Fraction of finger movement applied past `SWIPE_THRESHOLD_POINTS`.
+pub const SWIPE_PAST_RESISTANCE: f32 = 0.2;
+
 /// Exponential velocity decay rate per second for inertial scrolling.
 const SCROLL_FRICTION: f32 = 6.0;
 const SCROLL_STOP_VELOCITY: f32 = 4.0;
+const ELASTIC_BOUNCE_RATE: f32 = 14.0;
+const SNAP_PULL_RATE: f32 = 12.0;
+const SETTLE_EPSILON: f32 = 0.1;
+
+/// Scroll physics mode attached to a `ScrollConstraint`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollPhysicsKind {
+    Clamped,
+    Elastic {
+        friction: f32,
+        speed_multiplier: f32,
+        elastic_factor: f32,
+    },
+}
+
+impl Default for ScrollPhysicsKind {
+    fn default() -> Self {
+        Self::Clamped
+    }
+}
+
+/// Direction a committed `DragSource` swipe ended in (matches `nuxie_runtime::drag_source::SwipeDirection`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SwipeDirection {
+    Right = 0,
+    Left = 1,
+    Down = 2,
+    Up = 3,
+}
+
+/// One swipe committed when the pointer lifted at or past 64pt in an armed direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeReport {
+    pub node: NodeIdx,
+    pub direction: SwipeDirection,
+    pub displacement: f32,
+}
+
+/// Presented displacement for raw finger delta `delta` along a `DragSource` axis:
+/// 1:1 up to 64 points, then 0.2x past 64 points.
+#[inline]
+pub fn held_displacement(delta: f32) -> f32 {
+    let mag = delta.abs();
+    if mag <= SWIPE_THRESHOLD_POINTS {
+        delta
+    } else {
+        delta.signum()
+            * (SWIPE_THRESHOLD_POINTS + SWIPE_PAST_RESISTANCE * (mag - SWIPE_THRESHOLD_POINTS))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -84,6 +147,9 @@ pub struct ScrollEntry {
     pub interactive: bool,
     pub wheel_interactive: bool,
     pub snap: bool,
+    pub physics: ScrollPhysicsKind,
+    pub snap_target_x: Option<f32>,
+    pub snap_target_y: Option<f32>,
     pub threshold: f32,
     pub drag_multiplier: f32,
     pub active_drag: bool,
@@ -100,6 +166,131 @@ impl ScrollEntry {
     #[inline]
     pub fn max_scroll_y(&self) -> f32 {
         (self.content_height - self.viewport_height).max(0.0)
+    }
+
+    #[inline]
+    pub fn is_elastic(&self) -> bool {
+        matches!(self.physics, ScrollPhysicsKind::Elastic { .. })
+    }
+
+    /// Whether this scroller has non-zero remaining room along `axis` (`0=Y, 1=X`)
+    /// for a scroll offset delta `delta_offset` (positive scrolls toward `max_scroll`).
+    pub fn has_scroll_room(&self, axis: u8, delta_offset: f32) -> bool {
+        if delta_offset.abs() <= 1e-6 {
+            return false;
+        }
+        let (allowed, offset, max_s) = if axis == 1 {
+            (
+                self.direction.allows_x(),
+                self.offset_x,
+                self.max_scroll_x(),
+            )
+        } else {
+            (
+                self.direction.allows_y(),
+                self.offset_y,
+                self.max_scroll_y(),
+            )
+        };
+        if !allowed || max_s <= 1e-4 {
+            return false;
+        }
+        if delta_offset > 0.0 {
+            offset < max_s - 0.5
+        } else {
+            offset > 0.5
+        }
+    }
+
+    /// Apply a raw pointer-scroll offset delta `(delta_x, delta_y)` with optional
+    /// elastic rubber-banding. Returns `(unconsumed_dx, unconsumed_dy)` so an
+    /// outer nested scroller can consume overflow delta cleanly.
+    pub fn apply_scroll_delta(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        dt: f32,
+        allow_overscroll: bool,
+    ) -> (f32, f32) {
+        self.snap_target_x = None;
+        self.snap_target_y = None;
+        let speed_mult = match self.physics {
+            ScrollPhysicsKind::Elastic {
+                speed_multiplier, ..
+            } => speed_multiplier,
+            ScrollPhysicsKind::Clamped => 1.0,
+        };
+        let elastic_factor = match self.physics {
+            ScrollPhysicsKind::Elastic { elastic_factor, .. } => elastic_factor.clamp(0.05, 1.0),
+            ScrollPhysicsKind::Clamped => 0.0,
+        };
+
+        let mut rem_x = delta_x;
+        let mut rem_y = delta_y;
+
+        if self.direction.allows_x() && delta_x.abs() > 0.0 {
+            let max_x = self.max_scroll_x();
+            let prev = self.offset_x;
+            if allow_overscroll && self.is_elastic() {
+                let in_overscroll =
+                    (prev < 0.0 && delta_x < 0.0) || (prev > max_x && delta_x > 0.0);
+                let factor = if in_overscroll {
+                    let over = if prev < 0.0 { -prev } else { prev - max_x };
+                    let dim = self.viewport_width.max(100.0);
+                    (elastic_factor / (1.0 + over / dim)).clamp(0.05, 1.0)
+                } else {
+                    1.0
+                };
+                self.offset_x += delta_x * factor;
+                if dt > 1e-4 {
+                    self.velocity_x = (delta_x * factor * speed_mult) / dt;
+                }
+                rem_x = 0.0;
+            } else {
+                let target = (prev + delta_x).clamp(0.0, max_x);
+                let consumed = target - prev;
+                self.offset_x = target;
+                rem_x = delta_x - consumed;
+                if dt > 1e-4 && consumed.abs() > 1e-4 {
+                    self.velocity_x = (consumed * speed_mult) / dt;
+                } else if consumed.abs() <= 1e-4 {
+                    self.velocity_x = 0.0;
+                }
+            }
+        }
+
+        if self.direction.allows_y() && delta_y.abs() > 0.0 {
+            let max_y = self.max_scroll_y();
+            let prev = self.offset_y;
+            if allow_overscroll && self.is_elastic() {
+                let in_overscroll =
+                    (prev < 0.0 && delta_y < 0.0) || (prev > max_y && delta_y > 0.0);
+                let factor = if in_overscroll {
+                    let over = if prev < 0.0 { -prev } else { prev - max_y };
+                    let dim = self.viewport_height.max(100.0);
+                    (elastic_factor / (1.0 + over / dim)).clamp(0.05, 1.0)
+                } else {
+                    1.0
+                };
+                self.offset_y += delta_y * factor;
+                if dt > 1e-4 {
+                    self.velocity_y = (delta_y * factor * speed_mult) / dt;
+                }
+                rem_y = 0.0;
+            } else {
+                let target = (prev + delta_y).clamp(0.0, max_y);
+                let consumed = target - prev;
+                self.offset_y = target;
+                rem_y = delta_y - consumed;
+                if dt > 1e-4 && consumed.abs() > 1e-4 {
+                    self.velocity_y = (consumed * speed_mult) / dt;
+                } else if consumed.abs() <= 1e-4 {
+                    self.velocity_y = 0.0;
+                }
+            }
+        }
+
+        (rem_x, rem_y)
     }
 
     pub fn clamp_offsets(&mut self) {
@@ -120,6 +311,46 @@ pub struct DragEntry {
     pub travel_x: f32,
     pub travel_y: f32,
     pub active: bool,
+    pub is_drag_source: bool,
+    pub axis: u8,
+    pub armed_positive: bool,
+    pub armed_negative: bool,
+    pub raw_delta: f32,
+    pub presented: f32,
+}
+
+impl DragEntry {
+    /// Evaluate whether releasing this `DragSource` commits a 64pt swipe.
+    pub fn evaluate_swipe_on_release(&self) -> Option<SwipeReport> {
+        if !self.is_drag_source {
+            return None;
+        }
+        if self.raw_delta >= SWIPE_THRESHOLD_POINTS && self.armed_positive {
+            let direction = if self.axis == 1 {
+                SwipeDirection::Right
+            } else {
+                SwipeDirection::Down
+            };
+            return Some(SwipeReport {
+                node: self.owner_node,
+                direction,
+                displacement: self.presented,
+            });
+        }
+        if self.raw_delta <= -SWIPE_THRESHOLD_POINTS && self.armed_negative {
+            let direction = if self.axis == 1 {
+                SwipeDirection::Left
+            } else {
+                SwipeDirection::Up
+            };
+            return Some(SwipeReport {
+                node: self.owner_node,
+                direction,
+                displacement: self.presented,
+            });
+        }
+        None
+    }
 }
 
 /// Statistics returned by [`ScrollTable::advance`].
@@ -208,6 +439,9 @@ impl ScrollTable {
                     interactive: true,
                     wheel_interactive: true,
                     snap: false,
+                    physics: ScrollPhysicsKind::Clamped,
+                    snap_target_x: None,
+                    snap_target_y: None,
                     threshold: 4.0,
                     drag_multiplier: 1.0,
                     active_drag: false,
@@ -235,6 +469,9 @@ impl ScrollTable {
                 interactive: true,
                 wheel_interactive: true,
                 snap: false,
+                physics: ScrollPhysicsKind::Clamped,
+                snap_target_x: None,
+                snap_target_y: None,
                 threshold: 4.0,
                 drag_multiplier: 1.0,
                 active_drag: false,
@@ -257,39 +494,153 @@ impl ScrollTable {
         }
     }
 
-    pub fn alloc_drag(&mut self, node: NodeIdx, owner_node: NodeIdx) -> DragId {
+    pub fn alloc_drag(
+        &mut self,
+        node: NodeIdx,
+        owner_node: NodeIdx,
+        is_drag_source: bool,
+    ) -> DragId {
+        let entry_val = DragEntry {
+            alive: true,
+            node,
+            owner_node,
+            direction: if is_drag_source {
+                ScrollDirection::Vertical
+            } else {
+                ScrollDirection::Both
+            },
+            offset_x: 0.0,
+            offset_y: 0.0,
+            travel_x: 1.0,
+            travel_y: 1.0,
+            active: false,
+            is_drag_source,
+            axis: 0,
+            armed_positive: false,
+            armed_negative: false,
+            raw_delta: 0.0,
+            presented: 0.0,
+        };
         let id = if let Some(reused) = self.free_drags.pop() {
             if let Some(entry) = self.drags.get_mut(reused.as_usize()) {
-                *entry = DragEntry {
-                    alive: true,
-                    node,
-                    owner_node,
-                    direction: ScrollDirection::Both,
-                    offset_x: 0.0,
-                    offset_y: 0.0,
-                    travel_x: 1.0,
-                    travel_y: 1.0,
-                    active: false,
-                };
+                *entry = entry_val;
             }
             reused
         } else {
             let id = DragId(self.drags.len() as u32);
-            self.drags.push(DragEntry {
-                alive: true,
-                node,
-                owner_node,
-                direction: ScrollDirection::Both,
-                offset_x: 0.0,
-                offset_y: 0.0,
-                travel_x: 1.0,
-                travel_y: 1.0,
-                active: false,
-            });
+            self.drags.push(entry_val);
             id
         };
         self.node_to_drag.insert(owner_node, id);
         id
+    }
+
+    /// Attach `ElasticScrollPhysics` or `ClampedScrollPhysics` to `id`.
+    pub fn set_scroll_physics(&mut self, id: ScrollId, physics: ScrollPhysicsKind) -> bool {
+        let Some(entry) = self.scrolls.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !entry.alive {
+            return false;
+        }
+        entry.physics = physics;
+        true
+    }
+
+    /// Update an elastic physics property (`friction=728`, `speedMultiplier=729`, `elasticFactor=730`).
+    pub fn set_physics_property(
+        &mut self,
+        id: ScrollId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some(entry) = self.scrolls.get_mut(id.as_usize()) else {
+            return false;
+        };
+        if !entry.alive {
+            return false;
+        }
+        let ScrollPhysicsKind::Elastic {
+            friction,
+            speed_multiplier,
+            elastic_factor,
+        } = &mut entry.physics
+        else {
+            return false;
+        };
+        match (property, value) {
+            (PROP_ELASTIC_FRICTION, BorrowedValue::Number(v)) => {
+                *friction = v.max(0.5);
+                true
+            }
+            (PROP_ELASTIC_SPEED_MULT, BorrowedValue::Number(v)) => {
+                *speed_multiplier = v.max(0.0);
+                true
+            }
+            (PROP_ELASTIC_FACTOR, BorrowedValue::Number(v)) => {
+                *elastic_factor = v.clamp(0.05, 1.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Compute and latch the nearest direct child snap target for `id` when `snap == true`.
+    pub fn latch_snap_target(&mut self, id: ScrollId, tree: &TreeTable, layout: &LayoutTable) {
+        let Some(s) = self.scrolls.get_mut(id.as_usize()) else {
+            return;
+        };
+        if !s.alive || !s.snap {
+            return;
+        }
+        let friction = match s.physics {
+            ScrollPhysicsKind::Elastic { friction, .. } => friction.max(0.5),
+            ScrollPhysicsKind::Clamped => SCROLL_FRICTION,
+        };
+        let proj_x = (s.offset_x + s.velocity_x / friction).clamp(0.0, s.max_scroll_x());
+        let proj_y = (s.offset_y + s.velocity_y / friction).clamp(0.0, s.max_scroll_y());
+
+        let mut best_x: Option<(f32, f32)> = None;
+        let mut best_y: Option<(f32, f32)> = None;
+        let max_x = s.max_scroll_x();
+        let max_y = s.max_scroll_y();
+        let mut child = tree.first_child(s.owner_node);
+        while child.is_some() {
+            if !tree.flags(child).intersects(NodeFlags::COLLAPSED)
+                && !tree.flags(child).intersects(NodeFlags::LEAVING)
+            {
+                let r = match tree.kind(child) {
+                    NodeKind::Box => Some(layout.solved_rect(BoxId(tree.payload(child)))),
+                    NodeKind::Text | NodeKind::Image => Some(layout.leaf_solved_rect(child)),
+                    _ => None,
+                };
+                if let Some(r) = r {
+                    if s.direction.allows_x() {
+                        let cand = r.x.clamp(0.0, max_x);
+                        let dist = (cand - proj_x).abs();
+                        if best_x.is_none_or(|(d, _)| dist < d) {
+                            best_x = Some((dist, cand));
+                        }
+                    }
+                    if s.direction.allows_y() {
+                        let cand = r.y.clamp(0.0, max_y);
+                        let dist = (cand - proj_y).abs();
+                        if best_y.is_none_or(|(d, _)| dist < d) {
+                            best_y = Some((dist, cand));
+                        }
+                    }
+                }
+            }
+            child = tree.next_sibling(child);
+        }
+        if let Some((_, tx)) = best_x {
+            s.snap_target_x = Some(tx);
+            s.velocity_x = 0.0;
+        }
+        if let Some((_, ty)) = best_y {
+            s.snap_target_y = Some(ty);
+            s.velocity_y = 0.0;
+        }
     }
 
     pub fn retire_drag(&mut self, id: DragId) {
@@ -351,6 +702,18 @@ impl ScrollTable {
                 entry.snap = b;
                 true
             }
+            (PROP_SCROLL_PHYSICS_TYPE, BorrowedValue::Unsigned(v)) => {
+                entry.physics = if v == 0 {
+                    ScrollPhysicsKind::Elastic {
+                        friction: 8.0,
+                        speed_multiplier: 1.0,
+                        elastic_factor: 0.66,
+                    }
+                } else {
+                    ScrollPhysicsKind::Clamped
+                };
+                true
+            }
             (PROP_SCROLL_THRESHOLD, BorrowedValue::Number(v)) => {
                 entry.threshold = v.max(0.0);
                 true
@@ -390,6 +753,7 @@ impl ScrollTable {
             }
             (PROP_DRAG_SOURCE_AXIS, BorrowedValue::Unsigned(v)) => {
                 // DragSource axis: 0 = y (vertical), 1 = x (horizontal).
+                entry.axis = if v == 1 { 1 } else { 0 };
                 entry.direction = if v == 1 {
                     ScrollDirection::Horizontal
                 } else {
@@ -403,32 +767,40 @@ impl ScrollTable {
                 entry.travel_y = travel;
                 true
             }
-            (PROP_DRAG_SOURCE_ARMED_POS | PROP_DRAG_SOURCE_ARMED_NEG, BorrowedValue::Bool(_)) => {
+            (PROP_DRAG_SOURCE_ARMED_POS, BorrowedValue::Bool(b)) => {
+                entry.armed_positive = b;
+                true
+            }
+            (PROP_DRAG_SOURCE_ARMED_NEG, BorrowedValue::Bool(b)) => {
+                entry.armed_negative = b;
                 true
             }
             _ => false,
         }
     }
 
-    /// Apply a wheel scroll delta `(dx, dy)` in points to `id`.
-    pub fn scroll_wheel(&mut self, id: ScrollId, dx: f32, dy: f32) -> bool {
+    /// Apply a wheel scroll delta `(dx, dy)` in points to `id`, returning
+    /// `(changed, remaining_dx, remaining_dy)` so nested scroll containers can
+    /// arbitrate overflow cleanly.
+    pub fn scroll_wheel_overflow(&mut self, id: ScrollId, dx: f32, dy: f32) -> (bool, f32, f32) {
         let Some(entry) = self.scrolls.get_mut(id.as_usize()) else {
-            return false;
+            return (false, dx, dy);
         };
         if !entry.alive || !entry.wheel_interactive {
-            return false;
+            return (false, dx, dy);
         }
         let prev = (entry.offset_x, entry.offset_y);
-        if entry.direction.allows_x() {
-            entry.offset_x += dx;
-            entry.velocity_x = 0.0;
-        }
-        if entry.direction.allows_y() {
-            entry.offset_y += dy;
-            entry.velocity_y = 0.0;
-        }
-        entry.clamp_offsets();
-        entry.offset_x.to_bits() != prev.0.to_bits() || entry.offset_y.to_bits() != prev.1.to_bits()
+        let (rem_x, rem_y) = entry.apply_scroll_delta(dx, dy, 0.0, false);
+        entry.velocity_x = 0.0;
+        entry.velocity_y = 0.0;
+        let changed = entry.offset_x.to_bits() != prev.0.to_bits()
+            || entry.offset_y.to_bits() != prev.1.to_bits();
+        (changed, rem_x, rem_y)
+    }
+
+    /// Apply a wheel scroll delta `(dx, dy)` in points to `id`.
+    pub fn scroll_wheel(&mut self, id: ScrollId, dx: f32, dy: f32) -> bool {
+        self.scroll_wheel_overflow(id, dx, dy).0
     }
 
     /// Sample `(position, travel)` for an `AnimationFollow` source node (either
@@ -520,30 +892,111 @@ impl ScrollTable {
             s.content_width = max_right;
             s.content_height = max_bottom;
 
-            // Step inertial velocity when not actively dragging.
+            // Step inertial velocity, elastic bounce-back, and snap-to-child when not actively dragging.
             if !s.active_drag {
-                if s.velocity_x.abs() > SCROLL_STOP_VELOCITY {
-                    s.offset_x += s.velocity_x * dt;
-                    s.velocity_x *= decay;
-                    stats.owes_time = true;
-                } else {
+                let friction = match s.physics {
+                    ScrollPhysicsKind::Elastic { friction, .. } => friction.max(0.5),
+                    ScrollPhysicsKind::Clamped => SCROLL_FRICTION,
+                };
+                let s_decay = (-friction * dt.max(0.0)).exp();
+                let bounce_alpha = 1.0 - (-ELASTIC_BOUNCE_RATE * dt.max(0.0)).exp();
+                let snap_alpha = 1.0 - (-SNAP_PULL_RATE * dt.max(0.0)).exp();
+                let max_x = s.max_scroll_x();
+                let max_y = s.max_scroll_y();
+
+                // X axis
+                if let Some(target_x) = s.snap_target_x {
+                    let diff = target_x - s.offset_x;
+                    if diff.abs() <= SETTLE_EPSILON {
+                        s.offset_x = target_x;
+                        s.snap_target_x = None;
+                    } else {
+                        s.offset_x += diff * snap_alpha;
+                        stats.owes_time = true;
+                    }
                     s.velocity_x = 0.0;
-                }
-                if s.velocity_y.abs() > SCROLL_STOP_VELOCITY {
-                    s.offset_y += s.velocity_y * dt;
-                    s.velocity_y *= decay;
-                    stats.owes_time = true;
                 } else {
-                    s.velocity_y = 0.0;
+                    if s.velocity_x.abs() > SCROLL_STOP_VELOCITY {
+                        s.offset_x += s.velocity_x * dt;
+                        s.velocity_x *= s_decay;
+                        stats.owes_time = true;
+                    } else {
+                        s.velocity_x = 0.0;
+                    }
+                    if s.is_elastic() {
+                        if s.offset_x < 0.0 {
+                            s.velocity_x = 0.0;
+                            if -s.offset_x <= SETTLE_EPSILON {
+                                s.offset_x = 0.0;
+                            } else {
+                                s.offset_x += (0.0 - s.offset_x) * bounce_alpha;
+                                stats.owes_time = true;
+                            }
+                        } else if s.offset_x > max_x {
+                            s.velocity_x = 0.0;
+                            if (s.offset_x - max_x) <= SETTLE_EPSILON {
+                                s.offset_x = max_x;
+                            } else {
+                                s.offset_x += (max_x - s.offset_x) * bounce_alpha;
+                                stats.owes_time = true;
+                            }
+                        }
+                    } else {
+                        s.offset_x = s.offset_x.clamp(0.0, max_x);
+                        if s.offset_x == 0.0 || s.offset_x == max_x {
+                            s.velocity_x = 0.0;
+                        }
+                    }
                 }
+
+                // Y axis
+                if let Some(target_y) = s.snap_target_y {
+                    let diff = target_y - s.offset_y;
+                    if diff.abs() <= SETTLE_EPSILON {
+                        s.offset_y = target_y;
+                        s.snap_target_y = None;
+                    } else {
+                        s.offset_y += diff * snap_alpha;
+                        stats.owes_time = true;
+                    }
+                    s.velocity_y = 0.0;
+                } else {
+                    if s.velocity_y.abs() > SCROLL_STOP_VELOCITY {
+                        s.offset_y += s.velocity_y * dt;
+                        s.velocity_y *= s_decay;
+                        stats.owes_time = true;
+                    } else {
+                        s.velocity_y = 0.0;
+                    }
+                    if s.is_elastic() {
+                        if s.offset_y < 0.0 {
+                            s.velocity_y = 0.0;
+                            if -s.offset_y <= SETTLE_EPSILON {
+                                s.offset_y = 0.0;
+                            } else {
+                                s.offset_y += (0.0 - s.offset_y) * bounce_alpha;
+                                stats.owes_time = true;
+                            }
+                        } else if s.offset_y > max_y {
+                            s.velocity_y = 0.0;
+                            if (s.offset_y - max_y) <= SETTLE_EPSILON {
+                                s.offset_y = max_y;
+                            } else {
+                                s.offset_y += (max_y - s.offset_y) * bounce_alpha;
+                                stats.owes_time = true;
+                            }
+                        }
+                    } else {
+                        s.offset_y = s.offset_y.clamp(0.0, max_y);
+                        if s.offset_y == 0.0 || s.offset_y == max_y {
+                            s.velocity_y = 0.0;
+                        }
+                    }
+                }
+            } else if !s.is_elastic() {
+                s.clamp_offsets();
             }
-            s.clamp_offsets();
-            if s.offset_x == 0.0 || s.offset_x == s.max_scroll_x() {
-                s.velocity_x = 0.0;
-            }
-            if s.offset_y == 0.0 || s.offset_y == s.max_scroll_y() {
-                s.velocity_y = 0.0;
-            }
+            let _ = decay;
 
             stats.active_scrolls = stats.active_scrolls.saturating_add(1);
 

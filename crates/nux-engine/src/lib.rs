@@ -36,7 +36,7 @@ pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
 pub use motion::{
     InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
-    PropertyTransitionSpec, PropertyWrite, SpringTransition, TransitionValue,
+    PropertyTransitionSpec, PropertyWrite, SpringTransition, StateChangeReport, TransitionValue,
 };
 pub use nxcb::{
     BorrowedValue, CommandIter, CommandRecord, CommandStream, DecodeError, DecodeProblem,
@@ -47,9 +47,13 @@ pub use rig::{
     WeightEntry, deform_point_with_matrices,
 };
 pub use scene::{
-    AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, Scene,
+    AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, PressReport,
+    Scene, StepReport,
 };
-pub use scroll::{DragEntry, ScrollAdvanceStats, ScrollDirection, ScrollEntry, ScrollTable};
+pub use scroll::{
+    DragEntry, SWIPE_PAST_RESISTANCE, SWIPE_THRESHOLD_POINTS, ScrollAdvanceStats, ScrollDirection,
+    ScrollEntry, ScrollPhysicsKind, ScrollTable, SwipeDirection, SwipeReport, held_displacement,
+};
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
 pub use shape::{
     DashSpec, FeatherSpec, GradientSpec, PaintKind, PaintOwner, PathKind, ShapeRebuildStats,

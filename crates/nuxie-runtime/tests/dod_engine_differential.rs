@@ -1266,3 +1266,211 @@ fn differential_parity3_drag_source_and_elastic_scroll_parity() {
         dod.layout_rect(DodRef::Id(10)).expect("r").height
     );
 }
+
+#[test]
+fn differential_parity4_video_and_script_node_nxcb_parity() {
+    use nux_engine::id::ScriptId;
+    use nux_engine::media::PROP_IMAGE_ASSET_ID;
+    use nux_engine::script::{
+        PROP_COMPONENT_NAME, PROP_CUSTOM_NUMBER_VALUE, PROP_SCRIPTED_DRAWABLE_ASSET_ID,
+        TYPE_SCRIPT_INPUT_NUMBER, TYPE_SCRIPTED_DRAWABLE, TYPE_SCRIPTED_LAYOUT,
+    };
+    use nux_engine::video::{
+        PROP_VIDEO_AUTOPLAY, PROP_VIDEO_CAPTIONS, PROP_VIDEO_LOOP, PROP_VIDEO_LOOP_END,
+        PROP_VIDEO_LOOP_START, PROP_VIDEO_PAUSED, PROP_VIDEO_PLAYBACK_RATE, PROP_VIDEO_VOLUME,
+        TYPE_VIDEO, VideoAssetEntry, VideoPlaybackState,
+    };
+    use nuxie_binary::{
+        FixtureProperty, FixtureRecord, FixtureValue, RuntimeFile, encode_runtime_file,
+    };
+    use nuxie_runtime::video::playback::PlaybackState as LegacyPlaybackState;
+
+    // 1. Exact VideoPlaybackState ordinal parity with `nuxie_runtime::video::playback::PlaybackState`.
+    let state_pairs = [
+        (
+            VideoPlaybackState::Opening as u8,
+            LegacyPlaybackState::Opening as u8,
+        ),
+        (
+            VideoPlaybackState::Ready as u8,
+            LegacyPlaybackState::Ready as u8,
+        ),
+        (
+            VideoPlaybackState::Playing as u8,
+            LegacyPlaybackState::Playing as u8,
+        ),
+        (
+            VideoPlaybackState::Paused as u8,
+            LegacyPlaybackState::Paused as u8,
+        ),
+        (
+            VideoPlaybackState::Seeking as u8,
+            LegacyPlaybackState::Seeking as u8,
+        ),
+        (
+            VideoPlaybackState::Buffering as u8,
+            LegacyPlaybackState::Buffering as u8,
+        ),
+        (
+            VideoPlaybackState::Ended as u8,
+            LegacyPlaybackState::Ended as u8,
+        ),
+        (
+            VideoPlaybackState::Failed as u8,
+            LegacyPlaybackState::Failed as u8,
+        ),
+        (
+            VideoPlaybackState::Disposed as u8,
+            LegacyPlaybackState::Disposed as u8,
+        ),
+    ];
+    for (dod_ord, legacy_ord) in state_pairs {
+        assert_eq!(dod_ord, legacy_ord, "VideoPlaybackState ordinal mismatch");
+    }
+
+    // 2. Identical NXCB buffer creating a Video (60001) node attached to a VideoAsset (id 0)
+    //    applies cleanly and produces identical world transforms in BOTH engines.
+    let prop = |owner: &str, name: &str, value: FixtureValue| -> FixtureProperty {
+        let def = nuxie_schema::definition_by_name(owner).expect("def");
+        let key = std::iter::once(def.name)
+            .chain(def.ancestors.iter().copied())
+            .filter_map(nuxie_schema::definition_by_name)
+            .flat_map(|d| d.properties)
+            .find(|p| p.name == name)
+            .expect("prop")
+            .key
+            .int;
+        FixtureProperty { key, value }
+    };
+    let rec = |owner: &str, properties: Vec<FixtureProperty>| -> FixtureRecord {
+        FixtureRecord {
+            type_key: nuxie_schema::definition_by_name(owner)
+                .expect("def")
+                .type_key
+                .int,
+            properties,
+        }
+    };
+    let riv_bytes = encode_runtime_file(
+        &RuntimeFile::from_fixture_records(vec![
+            rec("Backboard", vec![]),
+            rec(
+                "VideoAsset",
+                vec![
+                    prop(
+                        "VideoAsset",
+                        "name",
+                        FixtureValue::String("assets/demo.mp4".into()),
+                    ),
+                    prop(
+                        "VideoAsset",
+                        "sourceKey",
+                        FixtureValue::String("assets/demo.mp4".into()),
+                    ),
+                    prop("VideoAsset", "width", FixtureValue::Double(160.0)),
+                    prop("VideoAsset", "height", FixtureValue::Double(90.0)),
+                ],
+            ),
+            rec(
+                "Artboard",
+                vec![
+                    prop("Artboard", "width", FixtureValue::Double(320.0)),
+                    prop("Artboard", "height", FixtureValue::Double(240.0)),
+                ],
+            ),
+        ])
+        .expect("runtime file"),
+    )
+    .expect("encode riv");
+
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let file = File::import(
+        &riv_bytes,
+        RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
+        None,
+        None,
+        None,
+    )
+    .expect("video riv imports");
+    let board = ArtboardInstance::from_native(file.clone(), 0).expect("artboard 0");
+    let mut legacy = LegacyHarness {
+        factory,
+        _file: file,
+        board,
+        playback: Playback::StaticArtboard,
+        player: PagePlayer::default(),
+    };
+
+    let mut dod = Scene::with_size(320.0, 240.0);
+    dod.register_video_asset(VideoAssetEntry {
+        asset_id: 0,
+        source_key: "assets/demo.mp4".to_owned(),
+        content_type: "video/mp4".to_owned(),
+        duration: 10.0,
+        encoded_bytes: None,
+    });
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, TYPE_NODE, Some(DodRef::Id(1)), None)
+        .create(10, TYPE_VIDEO, Some(DodRef::Id(3)), None)
+        .set_asset(DodRef::Id(10), PROP_IMAGE_ASSET_ID, "assets/demo.mp4")
+        .set_unsigned(DodRef::Id(10), PROP_VIDEO_AUTOPLAY, 1)
+        .set_bool(DodRef::Id(10), PROP_VIDEO_LOOP, true)
+        .set_number(DodRef::Id(10), PROP_VIDEO_LOOP_START, 1.0)
+        .set_number(DodRef::Id(10), PROP_VIDEO_LOOP_END, 5.0)
+        .set_number(DodRef::Id(10), PROP_VIDEO_PLAYBACK_RATE, 1.5)
+        .set_number(DodRef::Id(10), PROP_VIDEO_VOLUME, 0.75)
+        .set_text(
+            DodRef::Id(10),
+            PROP_VIDEO_CAPTIONS,
+            r#"{"version":1,"language":"en","cues":[{"start":0.0,"end":2.0,"text":"Hello"}]}"#,
+        )
+        .set_bool(DodRef::Id(10), PROP_VIDEO_PAUSED, false)
+        .set_number(DodRef::Id(10), PROP_NODE_X, 42.0)
+        .set_number(DodRef::Id(10), PROP_NODE_Y, 18.0);
+    let buf = b.finish();
+
+    legacy.apply_nxcb(&buf).expect("legacy video nxcb");
+    dod.apply_command_buffer(&buf).expect("dod video nxcb");
+    legacy.advance(0.0);
+    dod.advance(0.0);
+
+    let (l_wt, _) = legacy.world_transform(10);
+    let d_idx = dod.resolve_ref(DodRef::Id(10)).expect("dod video");
+    let d_wt = dod.transforms.world(d_idx);
+    assert!(
+        (l_wt[4] - d_wt[4]).abs() < 1e-3 && (l_wt[5] - d_wt[5]).abs() < 1e-3,
+        "Video world transform mismatch: legacy=({}, {}) dod=({}, {})",
+        l_wt[4],
+        l_wt[5],
+        d_wt[4],
+        d_wt[5]
+    );
+
+    // 3. ScriptedDrawable (603), ScriptedLayout (637), and ScriptInputNumber (611)
+    //    apply cleanly through nux-engine's NXCB decoder and attach to flat tables.
+    let mut sb = NxcbBuilder::new();
+    sb.create(25, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(26, TYPE_NODE, Some(DodRef::Id(25)), None)
+        .create(30, TYPE_SCRIPTED_DRAWABLE, Some(DodRef::Id(26)), None)
+        .set_unsigned(DodRef::Id(30), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 7)
+        .set_number(DodRef::Id(30), PROP_NODE_X, 12.0)
+        .set_number(DodRef::Id(30), PROP_NODE_Y, 24.0)
+        .create(31, TYPE_SCRIPT_INPUT_NUMBER, Some(DodRef::Id(30)), None)
+        .set_text(DodRef::Id(31), PROP_COMPONENT_NAME, "gain")
+        .set_number(DodRef::Id(31), PROP_CUSTOM_NUMBER_VALUE, 3.5)
+        .create(40, TYPE_SCRIPTED_LAYOUT, Some(DodRef::Id(25)), None)
+        .set_unsigned(DodRef::Id(40), PROP_SCRIPTED_DRAWABLE_ASSET_ID, 8);
+    dod.apply_command_buffer(&sb.finish())
+        .expect("dod script nxcb");
+    dod.advance(0.0);
+    assert!(!dod.scripts.is_empty());
+    let d30 = dod.resolve_ref(DodRef::Id(30)).expect("scripted drawable");
+    assert_eq!(dod.transforms.world(d30)[4], 12.0);
+    assert_eq!(dod.transforms.world(d30)[5], 24.0);
+    let sid30 = ScriptId(dod.tree.payload(d30));
+    assert_eq!(dod.scripts.script(sid30).expect("s30").asset_id, 7);
+}

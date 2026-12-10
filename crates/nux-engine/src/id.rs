@@ -390,3 +390,41 @@ impl VertexId {
         self.0 as usize
     }
 }
+
+/// Dense 32-bit index into [`crate::VideoTable`]'s video pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct VideoId(pub u32);
+
+impl VideoId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Dense 32-bit index into [`crate::ScriptTable`]'s script instance pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ScriptId(pub u32);
+
+impl ScriptId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}

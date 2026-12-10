@@ -15,15 +15,17 @@ use nuxie_render_api::{
 };
 
 use crate::flight::FlightTable;
-use crate::id::{BoxId, ImageId, NodeIdx, ShapeId, StackingCtxId, TextId};
+use crate::id::{BoxId, ImageId, NodeIdx, ScriptId, ShapeId, StackingCtxId, TextId, VideoId};
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
 use crate::media::MediaTable;
 use crate::nxcb::BorrowedValue;
+use crate::script::ScriptTable;
 use crate::shape::{ShapeTable, color_modulate_opacity};
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
+use crate::video::VideoTable;
 
 /// Schema type/property keys for `ClippingShape` (42).
 pub const TYPE_CLIPPING_SHAPE: u16 = 42;
@@ -62,6 +64,10 @@ pub enum DrawOp {
     Text { node: NodeIdx, text_id: TextId },
     /// Draw a bitmap/GPU image (`ImageId` + owning `NodeIdx`).
     Image { node: NodeIdx, image_id: ImageId },
+    /// Draw a decoded video frame or poster (`VideoId` + owning `NodeIdx`).
+    Video { node: NodeIdx, video_id: VideoId },
+    /// Execute a Luau `ScriptedDrawable` / `ScriptedLayout` `draw(self, renderer)`.
+    Scripted { node: NodeIdx, script_id: ScriptId },
     /// Recurse into a child stacking context.
     ChildCtx(StackingCtxId),
 }
@@ -84,6 +90,8 @@ pub struct DrawStats {
     pub shapes_drawn: usize,
     pub texts_drawn: usize,
     pub images_drawn: usize,
+    pub videos_drawn: usize,
+    pub scripts_drawn: usize,
     pub clips_pushed: usize,
 }
 
@@ -414,6 +422,8 @@ impl DrawOrder {
         shapes: &mut ShapeTable,
         texts: &TextTable,
         media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
@@ -432,6 +442,8 @@ impl DrawOrder {
             shapes,
             texts,
             media,
+            videos,
+            scripts,
             input,
             flights,
             renderer,
@@ -451,6 +463,8 @@ impl DrawOrder {
         shapes: &mut ShapeTable,
         texts: &TextTable,
         media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
         input: &InputTable,
         flights: &FlightTable,
         renderer: &mut dyn Renderer,
@@ -819,10 +833,58 @@ impl DrawOrder {
                     renderer.restore();
                     stats.images_drawn = stats.images_drawn.saturating_add(1);
                 }
+                DrawOp::Video { node, video_id } => {
+                    let flags = tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP)
+                        || flags.intersects(NodeFlags::COLLAPSED)
+                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+                    {
+                        continue;
+                    }
+                    let opacity = transforms.render_opacity(node);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let Some(entry) = videos.video(video_id) else {
+                        continue;
+                    };
+                    let world = transforms.world(node);
+                    let Some((render_image, xform)) = videos.draw_transform(video_id, world) else {
+                        continue;
+                    };
+                    renderer.save();
+                    renderer.transform(RenderMat2D(*xform.values()));
+                    renderer.draw_image(
+                        Some(render_image),
+                        entry.sampler,
+                        entry.blend_mode,
+                        opacity,
+                    );
+                    renderer.restore();
+                    stats.videos_drawn = stats.videos_drawn.saturating_add(1);
+                }
+                DrawOp::Scripted { node, script_id } => {
+                    let flags = tree.flags(node);
+                    if flags.intersects(NodeFlags::ASLEEP)
+                        || flags.intersects(NodeFlags::COLLAPSED)
+                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+                    {
+                        continue;
+                    }
+                    let opacity = transforms.render_opacity(node);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let world = transforms.world(node);
+                    let cmds = scripts.draw_script(script_id, world, opacity, renderer, factory);
+                    if cmds > 0 {
+                        stats.scripts_drawn = stats.scripts_drawn.saturating_add(1);
+                    }
+                }
                 DrawOp::ChildCtx(child_ctx) => {
                     self.draw_ctx(
-                        child_ctx, tree, transforms, layout, shapes, texts, media, input, flights,
-                        renderer, factory, stats,
+                        child_ctx, tree, transforms, layout, shapes, texts, media, videos, scripts,
+                        input, flights, renderer, factory, stats,
                     );
                 }
             }
@@ -966,6 +1028,18 @@ fn collect_subtree_ops(
                         out.push(DrawOp::Image {
                             node: child,
                             image_id: ImageId(tree.payload(child)),
+                        });
+                    }
+                    NodeKind::Video => {
+                        out.push(DrawOp::Video {
+                            node: child,
+                            video_id: VideoId(tree.payload(child)),
+                        });
+                    }
+                    NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
+                        out.push(DrawOp::Scripted {
+                            node: child,
+                            script_id: ScriptId(tree.payload(child)),
                         });
                     }
                     _ => {}

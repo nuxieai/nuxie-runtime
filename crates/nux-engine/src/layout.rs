@@ -16,12 +16,14 @@ use nuxie_render_api::{Factory, FillRule, RenderPath};
 use taffy::prelude::{AvailableSpace, Dimension, Size, Style, TaffyTree};
 use taffy::tree::LayoutOutput;
 
-use crate::id::{BoxId, ImageId, NodeIdx, PaintId, TextId};
+use crate::id::{BoxId, ImageId, NodeIdx, PaintId, ScriptId, TextId, VideoId};
 use crate::media::MediaTable;
 use crate::nxcb::BorrowedValue;
+use crate::script::ScriptTable;
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
+use crate::video::VideoTable;
 
 /// Solved layout rectangle in parent coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -802,12 +804,15 @@ impl LayoutTable {
     /// Incrementally sync dirty styles & children to Taffy, run Taffy layout with
     /// intrinsic `Text`/`Image` leaf measurement, and write changed `(x, y)`
     /// locations directly into [`TransformTable`].
+    #[allow(clippy::too_many_arguments)]
     pub fn solve(
         &mut self,
         tree: &mut TreeTable,
         transforms: &mut TransformTable,
         texts: &mut TextTable,
         media: &mut MediaTable,
+        videos: &mut VideoTable,
+        scripts: &mut ScriptTable,
     ) -> LayoutSolveStats {
         let root_w = transforms
             .width
@@ -890,7 +895,10 @@ impl LayoutTable {
                                 self.children_scratch.push(child_tid);
                             }
                         }
-                        NodeKind::Text | NodeKind::Image => {
+                        NodeKind::Text
+                        | NodeKind::Image
+                        | NodeKind::Video
+                        | NodeKind::ScriptedLayout => {
                             if let Some(Some(leaf_tid)) =
                                 self.leaf_taffy.get(child.as_usize()).copied()
                             {
@@ -941,6 +949,36 @@ impl LayoutTable {
                         style,
                         inputs,
                     )),
+                    NodeKind::Video => LayoutOutput::from_outer_size(videos.measure_for_taffy(
+                        VideoId(tree.payload(node)),
+                        style,
+                        inputs,
+                    )),
+                    NodeKind::ScriptedLayout => {
+                        let sid = ScriptId(tree.payload(node));
+                        taffy::compute_leaf_layout(
+                            inputs,
+                            style,
+                            |_, _| 0.0,
+                            |known, avail| {
+                                let max_w = known.width.unwrap_or_else(|| match avail.width {
+                                    AvailableSpace::Definite(v) => v,
+                                    _ => f32::INFINITY,
+                                });
+                                let max_h = known.height.unwrap_or_else(|| match avail.height {
+                                    AvailableSpace::Definite(v) => v,
+                                    _ => f32::INFINITY,
+                                });
+                                let (w, h) = scripts
+                                    .measure_layout(sid, max_w, max_h)
+                                    .unwrap_or((0.0, 0.0));
+                                Size {
+                                    width: w,
+                                    height: h,
+                                }
+                            },
+                        )
+                    }
                     NodeKind::Text => {
                         let text_id = TextId(tree.payload(node));
                         taffy::compute_leaf_layout(
@@ -999,6 +1037,13 @@ impl LayoutTable {
                             NodeKind::Image => LayoutOutput::from_outer_size(
                                 media.measure_for_taffy(ImageId(tree.payload(node)), style, inputs),
                             ),
+                            NodeKind::Video => {
+                                LayoutOutput::from_outer_size(videos.measure_for_taffy(
+                                    VideoId(tree.payload(node)),
+                                    style,
+                                    inputs,
+                                ))
+                            }
                             NodeKind::Text => {
                                 let text_id = TextId(tree.payload(node));
                                 taffy::compute_leaf_layout(
@@ -1106,13 +1151,20 @@ impl LayoutTable {
                 while child.is_some() {
                     if matches!(
                         tree.kind(child),
-                        NodeKind::Box | NodeKind::Text | NodeKind::Image
+                        NodeKind::Box
+                            | NodeKind::Text
+                            | NodeKind::Image
+                            | NodeKind::Video
+                            | NodeKind::ScriptedLayout
                     ) {
                         self.walk_scratch.push(child);
                     }
                     child = tree.prev_sibling(child);
                 }
-            } else if matches!(kind, NodeKind::Text | NodeKind::Image) {
+            } else if matches!(
+                kind,
+                NodeKind::Text | NodeKind::Image | NodeKind::Video | NodeKind::ScriptedLayout
+            ) {
                 let ni = node.as_usize();
                 if let Some(Some(tid)) = self.leaf_taffy.get(ni).copied()
                     && let Ok(layout) = self.taffy.layout(tid)
@@ -1143,18 +1195,36 @@ impl LayoutTable {
                             }
                             tree.mark_dirty(node, DirtyBits::WORLD_TRANSFORM);
                         }
-                        if kind == NodeKind::Text {
-                            texts.set_solved_size(
-                                TextId(tree.payload(node)),
-                                new_rect.width,
-                                new_rect.height,
-                            );
-                        } else {
-                            media.set_solved_size(
-                                ImageId(tree.payload(node)),
-                                new_rect.width,
-                                new_rect.height,
-                            );
+                        match kind {
+                            NodeKind::Text => {
+                                texts.set_solved_size(
+                                    TextId(tree.payload(node)),
+                                    new_rect.width,
+                                    new_rect.height,
+                                );
+                            }
+                            NodeKind::Image => {
+                                media.set_solved_size(
+                                    ImageId(tree.payload(node)),
+                                    new_rect.width,
+                                    new_rect.height,
+                                );
+                            }
+                            NodeKind::Video => {
+                                videos.set_solved_size(
+                                    VideoId(tree.payload(node)),
+                                    new_rect.width,
+                                    new_rect.height,
+                                );
+                            }
+                            NodeKind::ScriptedLayout => {
+                                scripts.notify_resize(
+                                    ScriptId(tree.payload(node)),
+                                    new_rect.width,
+                                    new_rect.height,
+                                );
+                            }
+                            _ => {}
                         }
                         stats.rects_changed = stats.rects_changed.saturating_add(1);
                     }

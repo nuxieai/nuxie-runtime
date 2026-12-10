@@ -1210,7 +1210,12 @@ dependencies = [
 name = "nux-engine"
 version = "0.1.0"
 dependencies = [
+ "luaur-ast",
+ "luaur-bytecode",
+ "luaur-common",
+ "luaur-compiler",
  "nux-kernels",
+ "nuxie-luau-vm",
  "nuxie-render-api",
  "nuxie-schema",
  "taffy",

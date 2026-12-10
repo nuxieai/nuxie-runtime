@@ -306,7 +306,17 @@ impl Playback {
             media_events: VecDeque::new(),
         }
     }
-    pub(crate) fn configure_starting_settings(&mut self, settings: PlaybackSettings) {
+    pub(crate) fn configure_starting_settings(&mut self, mut settings: PlaybackSettings) {
+        settings.volume = if settings.volume.is_finite() {
+            settings.volume.clamp(0.0, 1.0)
+        } else {
+            self.settings.volume
+        };
+        settings.rate = if settings.rate.is_finite() {
+            settings.rate.clamp(0.25, 4.0)
+        } else {
+            self.settings.rate
+        };
         self.settings = settings;
         self.wants_play = settings.autoplay;
         self.state = if settings.valid() {
@@ -368,7 +378,7 @@ impl Playback {
         settings.looping = values.0[0] != 0.0;
         settings.muted = values.0[1] != 0.0;
         settings.volume = (values.0[2] as f32).clamp(0.0, 1.0);
-        settings.rate = values.0[3] as f32;
+        settings.rate = (values.0[3] as f32).clamp(0.25, 4.0);
         settings.loop_start = values.0[4];
         settings.loop_end = values.0[5];
         let mut explicitly_paused = self.explicitly_paused;
@@ -511,9 +521,17 @@ impl Playback {
         if was_timeupdate && !now_timeupdate {
             self.last_timeupdate_monotonic = None;
             self.last_timeupdate_position = None;
-            self.media_events
-                .retain(|event| !matches!(event, MediaEvent::TimeUpdate(_)));
         }
+        self.media_events.retain(|event| {
+            let bit = match event {
+                MediaEvent::Ended => MEDIA_EVENT_ENDED,
+                MediaEvent::Pause => MEDIA_EVENT_PAUSE,
+                MediaEvent::Playing => MEDIA_EVENT_PLAYING,
+                MediaEvent::TimeUpdate(_) => MEDIA_EVENT_TIMEUPDATE,
+                MediaEvent::DurationChange(_) => MEDIA_EVENT_DURATIONCHANGE,
+            };
+            mask & bit != 0
+        });
         Ok(())
     }
     pub fn pop_event(&mut self) -> Option<PlaybackEvent> {
@@ -879,6 +897,25 @@ impl Playback {
             self.playback_or_seek_started = true;
             self.transition(PlaybackState::Playing);
         }
+    }
+    pub fn can_accept_frame(&self, generation: u64, pts: f64) -> bool {
+        if generation != self.generation
+            || !pts.is_finite()
+            || pts < 0.0
+            || matches!(self.state, PlaybackState::Disposed | PlaybackState::Failed)
+            || self.reopening
+        {
+            return false;
+        }
+        if self.loop_enabled() {
+            if pts < self.settings.loop_start {
+                return false;
+            }
+            if self.loop_end().is_some_and(|end| pts >= end) {
+                return false;
+            }
+        }
+        true
     }
     pub fn accept_frame(&mut self, generation: u64, pts: f64) -> bool {
         self.track_properties(|playback| playback.accept_frame_inner(generation, pts))

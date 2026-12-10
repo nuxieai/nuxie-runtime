@@ -745,7 +745,11 @@ pub unsafe extern "C" fn nux_player_video_command(
         status(with_video(player, component_id, |video, occurrence| {
             let command = command(kind, value, reason)?;
             video
-                .with_downcast_mut::<Video, _>(|v| v.playback.enqueue(command))
+                .with_downcast_mut::<Video, _>(|v| {
+                    v.playback.enqueue(command)?;
+                    v.promote_deferred_frame();
+                    Ok(())
+                })
                 .ok_or(NuxStatus::NotFound)?
                 .map_err(playback_status)?;
             Video::flush_property_changes(video);
@@ -785,17 +789,17 @@ pub unsafe extern "C" fn nux_player_video_step(
                     )
                 })
                 .ok_or(NuxStatus::NotFound)?;
-            let actions = video
+            let (actions, promoted) = video
                 .with_downcast_mut::<Video, _>(|v| {
                     if observation == 6 && generation == v.playback.generation() {
                         if matches!(
                             v.playback.state(),
                             PlaybackState::Failed | PlaybackState::Disposed
                         ) {
-                            return Vec::new();
+                            return (Vec::new(), false);
                         }
                         v.playback.failed(generation);
-                        return vec![DecoderAction::Dispose];
+                        return (vec![DecoderAction::Dispose], false);
                     }
                     let mut actions = v.playback.drain_actions();
                     match observation {
@@ -806,10 +810,13 @@ pub unsafe extern "C" fn nux_player_video_step(
                         5 => v.playback.observed_play_blocked(generation),
                         _ => {}
                     }
-                    if v.playback.state() == PlaybackState::Disposed {
+                    let promoted = if v.playback.state() == PlaybackState::Disposed {
                         v.clear_frame();
-                    }
-                    actions
+                        false
+                    } else {
+                        v.promote_deferred_frame()
+                    };
+                    (actions, promoted)
                 })
                 .ok_or(NuxStatus::NotFound)?;
             let generation = video
@@ -863,7 +870,7 @@ pub unsafe extern "C" fn nux_player_video_step(
                 })
                 .ok_or(NuxStatus::NotFound)?;
             let properties_changed = Video::flush_property_changes(video);
-            occurrence.commit_runtime_change(before != after || properties_changed)
+            occurrence.commit_runtime_change(before != after || properties_changed || promoted)
         }))
     })
 }
@@ -964,7 +971,12 @@ pub(crate) unsafe fn present_frame(
 
 /// Present the image `make_image` returns as the video's current frame.
 /// Frames of an old decoder generation are ignored before any image is made.
+/// When an explicit authored `poster=` is held while paused before playback or
+/// a seek begins (`holds_explicit_poster()`), `Video::present` preserves the
+/// explicit poster (`showing_poster = true`) and retains the decoded frame so
+/// it promotes immediately once playback begins.
 #[cfg(any(
+    test,
     all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
     feature = "android-vulkan"
 ))]
@@ -3596,12 +3608,34 @@ mod occurrence_tests {
             assert_eq!(vstate.wants_paused_first_frame, 0);
             assert_eq!(vstate.source_generation, 1);
 
-            // 3. Apply reactive props (muted=true, loop=true, volume=0.6, rate=2.0, paused=false, position=1.5).
-            run_batch(mutate_reactive_props, &mut driver_state);
+            // 2b. UNIV-8366 P2: presenting frame 0 via present_image while
+            // holds_explicit_poster == 1 must preserve the explicit poster
+            // (has_video_frame == 0) while retaining the decoded frame until play.
             assert_eq!(
                 nux_player_video_step(player, id, 1, 1, 5.0, Some(ignore_action), ptr::null_mut()),
                 NuxStatus::Ok
             );
+            let mut frame_png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            frame_png.extend_from_slice(&4u32.to_be_bytes());
+            frame_png.extend_from_slice(&4u32.to_be_bytes());
+            let mut rec_factory =
+                nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
+            let frame_img: std::rc::Rc<dyn nuxie::RenderImage> = std::rc::Rc::from(
+                nuxie_render_api::Factory::decode_image(&mut rec_factory, &frame_png).unwrap(),
+            );
+            with_video(player, id, |video, occurrence| {
+                present_image(video, occurrence, 1, 0.0, || Ok(frame_img.clone()))
+            })
+            .expect("present_image succeeds while explicit poster is held");
+            assert_eq!(
+                nux_player_video_state(player, id, &mut vstate),
+                NuxStatus::Ok
+            );
+            assert_eq!(vstate.holds_explicit_poster, 1);
+            assert_eq!(vstate.has_video_frame, 0);
+
+            // 3. Apply reactive props (muted=true, loop=true, volume=0.6, rate=2.0, paused=false, position=1.5).
+            run_batch(mutate_reactive_props, &mut driver_state);
             assert_eq!(
                 nux_player_video_state(player, id, &mut vstate),
                 NuxStatus::Ok
@@ -3609,6 +3643,8 @@ mod occurrence_tests {
             assert_eq!(vstate.effective_audio_policy, 0); // muted => ambient (never interrupting)
             assert_eq!(vstate.looping, 1);
             assert_eq!(vstate.holds_explicit_poster, 0);
+            // Retained frame 0 promoted immediately once playback started (before seek drained).
+            assert_eq!(vstate.has_video_frame, 1);
 
             // 4. Swap source dynamically to clip_b: position resets to 0, reactive props preserved!
             run_batch(swap_to_b, &mut driver_state);
@@ -3643,6 +3679,123 @@ mod occurrence_tests {
             assert_eq!(vstate.has_explicit_poster, 0);
             assert_eq!(vstate.holds_explicit_poster, 0);
             assert_eq!(vstate.source_generation, 3);
+
+            // 6. UNIV-8366 P1: Command::Create with out-of-range initial volume,
+            // playbackRate, and position clamps cleanly and never enters Failed.
+            let create_clamped = encode_commands(&[
+                Command::Create {
+                    id: 198,
+                    kind: kind_id("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: Some(ObjectRef::Id(100)),
+                },
+                Command::Create {
+                    id: 199,
+                    kind: kind_id("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(198)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(198),
+                    property: key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(199)),
+                },
+                Command::Create {
+                    id: 200,
+                    kind: Video::TYPE_KEY,
+                    parent: Some(ObjectRef::Id(198)),
+                    after: Some(ObjectRef::Id(199)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(200),
+                    property: key("Video", "assetId"),
+                    value: CommandValue::Asset("clip_a".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(200),
+                    property: key("Video", "volume"),
+                    value: CommandValue::Number(-0.5),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(200),
+                    property: key("Video", "playbackRate"),
+                    value: CommandValue::Number(0.0),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(200),
+                    property: key("Video", "position"),
+                    value: CommandValue::Number(-2.0),
+                },
+                Command::Create {
+                    id: 201,
+                    kind: kind_id("LayoutComponent"),
+                    parent: Some(ObjectRef::Loaded(0)),
+                    after: Some(ObjectRef::Id(198)),
+                },
+                Command::Create {
+                    id: 202,
+                    kind: kind_id("LayoutComponentStyle"),
+                    parent: Some(ObjectRef::Id(201)),
+                    after: None,
+                },
+                Command::Set {
+                    object: ObjectRef::Id(201),
+                    property: key("LayoutComponent", "styleId"),
+                    value: CommandValue::Id(ObjectRef::Id(202)),
+                },
+                Command::Create {
+                    id: 203,
+                    kind: Video::TYPE_KEY,
+                    parent: Some(ObjectRef::Id(201)),
+                    after: Some(ObjectRef::Id(202)),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(203),
+                    property: key("Video", "assetId"),
+                    value: CommandValue::Asset("clip_b".into()),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(203),
+                    property: key("Video", "volume"),
+                    value: CommandValue::Number(1.75),
+                },
+                Command::Set {
+                    object: ObjectRef::Id(203),
+                    property: key("Video", "playbackRate"),
+                    value: CommandValue::Number(8.0),
+                },
+            ])
+            .unwrap();
+            run_batch(create_clamped, &mut driver_state);
+            list.clear();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut list).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(list.len(), 3);
+            let low = list
+                .iter()
+                .find(|entry| entry.1 == 0)
+                .expect("clip_a video");
+            assert_eq!(low.4, 0.0); // volume clamped from -0.5 -> 0.0
+            assert_eq!(low.5, 0.25); // playbackRate clamped from 0.0 -> 0.25
+            assert_eq!(low.7, 0.0); // position clamped from -2.0 -> 0.0
+            let high = list
+                .iter()
+                .find(|entry| entry.1 == 1)
+                .expect("clip_b video");
+            assert_eq!(high.4, 1.0); // volume clamped from 1.75 -> 1.0
+            assert_eq!(high.5, 4.0); // playbackRate clamped from 8.0 -> 4.0
+            for entry in [low, high] {
+                with_video(player, entry.0, |video, _| {
+                    let state = video
+                        .with_downcast::<Video, _>(|v| v.playback.state())
+                        .expect("video");
+                    assert_eq!(state, PlaybackState::Opening);
+                    Ok(())
+                })
+                .expect("clamped video is in Opening state, not Failed");
+            }
 
             nux_player_free(player);
             nux_artboard_instance_free(artboard);

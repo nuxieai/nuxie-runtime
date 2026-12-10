@@ -592,3 +592,184 @@ fn replace_source_preserving_intent_keeps_reactive_props_and_resets_position() {
             .contains(&DecoderAction::Play)
     );
 }
+
+#[test]
+fn deserialize_and_write_property_clamp_volume_rate_position_and_ignore_non_finite() {
+    use nuxie_runtime::{
+        source::core::{CoreObject, binary_reader::BinaryReader},
+        video::{
+            playback::PlaybackState,
+            properties::{POSITION, RATE, VOLUME, Write},
+        },
+    };
+
+    // Out-of-range finite values during deserialize clamp cleanly without failing.
+    let mut low = Video::default();
+    assert!(low.deserialize(VOLUME, &mut BinaryReader::new(&(-0.5_f32).to_le_bytes())));
+    assert!(low.deserialize(RATE, &mut BinaryReader::new(&0.0_f32.to_le_bytes())));
+    assert!(low.deserialize(POSITION, &mut BinaryReader::new(&(-2.0_f32).to_le_bytes())));
+    assert_eq!(low.playback.state(), PlaybackState::Opening);
+    assert_eq!(low.property_number(VOLUME), Some(0.0));
+    assert_eq!(low.property_number(RATE), Some(0.25));
+    assert_eq!(low.property_number(POSITION), Some(0.0));
+
+    let mut high = Video::default();
+    assert!(high.deserialize(VOLUME, &mut BinaryReader::new(&1.5_f32.to_le_bytes())));
+    assert!(high.deserialize(RATE, &mut BinaryReader::new(&8.0_f32.to_le_bytes())));
+    assert_eq!(high.playback.state(), PlaybackState::Opening);
+    assert_eq!(high.property_number(VOLUME), Some(1.0));
+    assert_eq!(high.property_number(RATE), Some(4.0));
+
+    // Non-finite values during deserialize are ignored, keeping defaults (1.0 / 1.0 / 0.0).
+    let mut non_finite = Video::default();
+    assert!(non_finite.deserialize(VOLUME, &mut BinaryReader::new(&f32::NAN.to_le_bytes())));
+    assert!(non_finite.deserialize(RATE, &mut BinaryReader::new(&f32::INFINITY.to_le_bytes())));
+    assert!(non_finite.deserialize(
+        POSITION,
+        &mut BinaryReader::new(&f32::NEG_INFINITY.to_le_bytes())
+    ));
+    assert_eq!(non_finite.playback.state(), PlaybackState::Opening);
+    assert_eq!(non_finite.property_number(VOLUME), Some(1.0));
+    assert_eq!(non_finite.property_number(RATE), Some(1.0));
+    assert_eq!(non_finite.property_number(POSITION), Some(0.0));
+
+    // Direct Write::Number path also clamps finite values and rejects non-finite.
+    let mut direct = Video::default();
+    direct.playback.opened(0, 10.0);
+    direct.playback.drain_actions();
+    direct.write_property(Write::Number(VOLUME, 2.5)).unwrap();
+    direct.write_property(Write::Number(RATE, 0.05)).unwrap();
+    direct
+        .write_property(Write::Number(POSITION, -4.0))
+        .unwrap();
+    assert_eq!(direct.property_number(VOLUME), Some(1.0));
+    assert_eq!(direct.property_number(RATE), Some(0.25));
+    assert_eq!(direct.property_number(POSITION), Some(0.0));
+    assert!(
+        direct
+            .write_property(Write::Number(VOLUME, f64::NAN))
+            .is_err()
+    );
+    assert!(
+        direct
+            .write_property(Write::Number(RATE, f64::INFINITY))
+            .is_err()
+    );
+    assert!(
+        direct
+            .write_property(Write::Number(POSITION, f64::NAN))
+            .is_err()
+    );
+    assert_eq!(direct.playback.state(), PlaybackState::Paused);
+}
+
+#[test]
+fn video_present_preserves_explicit_poster_and_dynamic_poster_attach_replaces_omitted_frame_zero() {
+    use nuxie_render_api::{Factory, PersistentFactory, RecordingFactory, RenderImage};
+    use nuxie_runtime::{
+        source::{assets::image_asset::ImageAsset, factory::RuntimeFactoryHandle},
+        video::properties::{PAUSED, Write},
+    };
+    use std::rc::Rc;
+
+    let make_png = |w: u32, h: u32| -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&w.to_be_bytes());
+        png.extend_from_slice(&h.to_be_bytes());
+        png
+    };
+    let mut factory = PersistentFactory::new(RecordingFactory::new());
+    let frame_img: Rc<dyn RenderImage> = Rc::from(factory.decode_image(&make_png(4, 4)).unwrap());
+
+    let arena = CoreArena::default();
+    let poster_asset = arena.insert(ImageAsset::default());
+    {
+        let rfh = RuntimeFactoryHandle::from_factory(&mut factory).unwrap();
+        let mut poster_bytes = make_png(8, 8);
+        poster_asset.with_downcast_mut::<ImageAsset, _>(|a| {
+            assert!(a.decode(&mut poster_bytes, &rfh));
+        });
+    }
+
+    // 1. UNIV-8366 P2: Video::present while holds_explicit_poster() == true keeps
+    // the explicit poster displayed and retains frame 0 until playback starts.
+    let video = arena.insert(Video::default());
+    assert!(Video::set_poster_occurrence(
+        &video,
+        1,
+        Some(poster_asset.clone())
+    ));
+    video.with_downcast_mut::<Video, _>(|v| {
+        v.playback.opened(0, 10.0);
+        v.playback.drain_actions();
+        assert!(v.holds_explicit_poster());
+        assert!(!v.present(0, frame_img.clone(), 0.0));
+        assert!(v.holds_explicit_poster());
+        assert!(!v.has_video_frame());
+        assert_eq!(v.render_image().map(|img| img.width()), Some(8));
+    });
+
+    // Once playback starts (PAUSED = false), the retained frame promotes immediately.
+    video.with_downcast_mut::<Video, _>(|v| {
+        v.write_property(Write::Bool(PAUSED, false)).unwrap();
+        assert!(!v.holds_explicit_poster());
+        assert!(v.has_video_frame());
+        assert_eq!(v.render_image().map(|img| img.width()), Some(4));
+    });
+
+    // 2. UNIV-8366 P3: Dynamically binding an explicit poster onto a paused video
+    // that already presented omitted-poster frame 0 immediately displays the poster,
+    // and starting playback restores frame 0.
+    let omitted = arena.insert(Video::default());
+    omitted.with_downcast_mut::<Video, _>(|v| {
+        v.playback.opened(0, 10.0);
+        v.playback.drain_actions();
+        assert!(v.present(0, frame_img.clone(), 0.0));
+        assert!(v.has_video_frame());
+        assert_eq!(v.render_image().map(|img| img.width()), Some(4));
+    });
+    assert!(Video::set_poster_occurrence(
+        &omitted,
+        2,
+        Some(poster_asset.clone())
+    ));
+    omitted.with_downcast::<Video, _>(|v| {
+        assert!(v.holds_explicit_poster());
+        assert!(!v.has_video_frame());
+        assert_eq!(v.render_image().map(|img| img.width()), Some(8));
+    });
+    omitted.with_downcast_mut::<Video, _>(|v| {
+        v.write_property(Write::Bool(PAUSED, false)).unwrap();
+        assert!(!v.holds_explicit_poster());
+        assert!(v.has_video_frame());
+        assert_eq!(v.render_image().map(|img| img.width()), Some(4));
+    });
+}
+
+#[test]
+fn set_media_event_mask_purges_all_disabled_queued_event_kinds() {
+    use nuxie_runtime::video::playback::{
+        Command, MEDIA_EVENT_ALL, MEDIA_EVENT_ENDED, MEDIA_EVENT_PAUSE, MediaEvent, Playback,
+    };
+
+    let mut playback = Playback::default();
+    playback.set_media_event_mask(MEDIA_EVENT_ALL).unwrap();
+    playback.opened(0, 5.0); // queues DurationChange(5.0)
+    playback.enqueue(Command::Play).unwrap();
+    playback.drain_actions();
+    playback.observed_playing(0); // queues Playing
+    playback.observe_timeupdate(1.0, 1.0, true); // queues TimeUpdate(1.0)
+    playback.enqueue(Command::Pause).unwrap();
+    playback.drain_actions(); // queues Pause
+    playback.ended(0); // queues TimeUpdate(5.0) + Ended
+
+    // Narrow mask to ONLY Pause + Ended: DurationChange, Playing, and TimeUpdate must be purged.
+    playback
+        .set_media_event_mask(MEDIA_EVENT_PAUSE | MEDIA_EVENT_ENDED)
+        .unwrap();
+    let mut drained = Vec::new();
+    while let Some(event) = playback.pop_media_event() {
+        drained.push(event);
+    }
+    assert_eq!(drained, vec![MediaEvent::Pause, MediaEvent::Ended]);
+}

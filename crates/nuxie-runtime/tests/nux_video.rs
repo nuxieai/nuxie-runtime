@@ -577,7 +577,15 @@ fn authored_poster_is_available_before_decode_and_after_frame_release() {
     video
         .with_downcast_mut::<Video, _>(|v| {
             let poster = v.render_image().expect("authored poster snapshot");
-            assert!(v.present(0, frame.clone(), 0.0));
+            // Explicit poster stays displayed while paused before playback/seek begins (UNIV-8051 / UNIV-8366).
+            assert!(!v.present(0, frame.clone(), 0.0));
+            assert!(Rc::ptr_eq(&poster, &v.render_image().unwrap()));
+            // Starting playback promotes the retained decoded frame immediately.
+            v.write_property(nuxie_runtime::video::properties::Write::Bool(
+                nuxie_runtime::video::properties::PAUSED,
+                false,
+            ))
+            .unwrap();
             assert!(Rc::ptr_eq(&frame, &v.render_image().unwrap()));
             assert!(!Rc::ptr_eq(&poster, &frame));
             v.clear_frame();

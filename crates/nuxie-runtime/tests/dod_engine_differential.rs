@@ -1200,3 +1200,69 @@ fn differential_parity2_leaving_layout_and_sleep_parity() {
     assert!(legacy.board.native_handle().command_object(20).is_some());
     assert!(dod.resolve_ref(DodRef::Id(20)).is_some());
 }
+
+#[test]
+fn differential_parity3_drag_source_and_elastic_scroll_parity() {
+    use nux_engine::scroll::{
+        PROP_DRAG_DIRECTION, PROP_DRAG_SOURCE_ARMED_NEG, PROP_DRAG_SOURCE_ARMED_POS,
+        PROP_DRAG_SOURCE_AXIS, PROP_DRAG_SOURCE_TRAVEL, PROP_ELASTIC_FACTOR, PROP_ELASTIC_FRICTION,
+        PROP_SCROLL_SNAP, TYPE_DRAG_SOURCE, TYPE_ELASTIC_SCROLL_PHYSICS, TYPE_SCROLL_CONSTRAINT,
+        held_displacement as dod_held_displacement,
+    };
+
+    // 1. Exact DragSource 64pt resistance curve parity against legacy `drag_source::held_displacement`.
+    for delta in [-150.0f32, -84.0, -64.0, -30.0, 0.0, 30.0, 64.0, 84.0, 150.0] {
+        let legacy_val = nuxie_runtime::drag_source::held_displacement(delta);
+        let dod_val = dod_held_displacement(delta);
+        assert!(
+            (legacy_val - dod_val).abs() < 1e-5,
+            "held_displacement({delta}) mismatch: legacy={legacy_val} dod={dod_val}"
+        );
+    }
+
+    // 2. Identical NXCB buffer creating ElasticScrollPhysics + snap + DragSource succeeds in both engines.
+    let mut legacy = LegacyHarness::with_size(200.0, 200.0, false);
+    let mut dod = Scene::with_size(200.0, 200.0);
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(3), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(DodRef::Id(3), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::WIDTH_KIND + 1, 200.0)
+        .set_unsigned(DodRef::Id(3), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(3), css_keys::HEIGHT_KIND + 1, 100.0)
+        .set_unsigned(DodRef::Id(3), css_keys::OVERFLOW_Y, 3)
+        .create(4, TYPE_SCROLL_CONSTRAINT, Some(DodRef::Id(1)), None)
+        .set_unsigned(DodRef::Id(4), PROP_DRAG_DIRECTION, 1)
+        .set_bool(DodRef::Id(4), PROP_SCROLL_SNAP, true)
+        .create(5, TYPE_ELASTIC_SCROLL_PHYSICS, Some(DodRef::Id(4)), None)
+        .set_number(DodRef::Id(5), PROP_ELASTIC_FRICTION, 8.0)
+        .set_number(DodRef::Id(5), PROP_ELASTIC_FACTOR, 0.55)
+        .create(10, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(1)), None)
+        .create(11, TYPE_LAYOUT_STYLE, Some(DodRef::Id(10)), None)
+        .set_id(DodRef::Id(10), PROP_LAYOUT_STYLE_ID, DodRef::Id(11))
+        .create(12, css_keys::LAYOUT_CSS_STYLE, Some(DodRef::Id(10)), None)
+        .set_unsigned(DodRef::Id(12), css_keys::WIDTH_KIND, 1)
+        .set_number(DodRef::Id(12), css_keys::WIDTH_KIND + 1, 200.0)
+        .set_unsigned(DodRef::Id(12), css_keys::HEIGHT_KIND, 1)
+        .set_number(DodRef::Id(12), css_keys::HEIGHT_KIND + 1, 200.0)
+        .create(13, TYPE_DRAG_SOURCE, Some(DodRef::Id(10)), None)
+        .set_unsigned(DodRef::Id(13), PROP_DRAG_SOURCE_AXIS, 1)
+        .set_bool(DodRef::Id(13), PROP_DRAG_SOURCE_ARMED_POS, true)
+        .set_bool(DodRef::Id(13), PROP_DRAG_SOURCE_ARMED_NEG, true)
+        .set_number(DodRef::Id(13), PROP_DRAG_SOURCE_TRAVEL, 200.0);
+
+    let buf = b.finish();
+    legacy.apply_nxcb(&buf).expect("legacy parity3");
+    dod.apply_command_buffer(&buf).expect("dod parity3");
+    legacy.advance(0.0);
+    let rep = dod.step(0.0);
+    assert!(!rep.owes_time);
+    assert_eq!(
+        legacy.layout_rect(10).height,
+        dod.layout_rect(DodRef::Id(10)).expect("r").height
+    );
+}

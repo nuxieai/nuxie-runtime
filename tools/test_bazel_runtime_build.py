@@ -11,11 +11,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.bazel_runtime_build import (
+    ANDROID_DISTRIBUTION_FALLBACK_EXIT,
+    ANDROID_DISTRIBUTION_FILES,
     BazelRuntime,
     PROVENANCE_KEYS,
+    _load_nested_modal_flags,
     canonical,
     digest,
     retain_packaging_tool,
+    run_android_distribution,
     verify_android_artifact,
     verify_pooled_host_platform,
 )
@@ -871,6 +875,273 @@ class PoolRoutingAndVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must include an attested host triple"):
                     runtime.build(LABEL, TARGET, root / "out/libnux_capi.so")
                 mock_run.assert_not_called()
+
+
+class NestedModalFlagsTests(unittest.TestCase):
+    def test_nested_modal_flags_allowlist_applies_only_to_build_and_queries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = root / "nuxie-bazel"
+            executable.touch()
+            flags_file = root / "modal-flags.json"
+            allowed_startup = ["--host_jvm_args=-Xmx8192m"]
+            allowed_command = [
+                "--jobs=8",
+                "--local_test_jobs=4",
+                "--local_resources=cpu=8",
+                "--local_resources=memory=16384",
+                "--remote_executor=",
+                "--spawn_strategy=local",
+                "--strategy=TestRunner=local",
+                "--remote_local_fallback=false",
+                "--remote_cache=grpc://127.0.0.1:8098",
+                "--remote_instance_name=homelab",
+                "--remote_upload_local_results=false",
+                "--remote_verify_downloads=true",
+                "--remote_download_outputs=all",
+                "--remote_timeout=60s",
+                "--remote_retries=2",
+                "--remote_max_connections=16",
+                "--disk_cache=",
+                "--repository_cache=/downloads/repositories",
+                "--repo_contents_cache=/downloads/repository-contents",
+                "--repo_env=NUXIE_BAZEL_BOOTSTRAP_JOBS=4",
+                "--inject_repository=nuxie_homelab_platform=/job/platform",
+                "--extra_execution_platforms=@nuxie_homelab_platform//:linux",
+                "--action_env=NUXIE_HOMELAB_NATIVE_DOMAIN=" + "a" * 64,
+                "--host_action_env=NUXIE_HOMELAB_NATIVE_DOMAIN=" + "b" * 64,
+                "--remote_accept_cached=false",
+            ]
+            flags_file.write_text(json.dumps({"startup": allowed_startup, "command": allowed_command}))
+
+            env = {
+                "_NUXIE_POOL_NESTED": "1",
+                "NUXIE_BAZEL_MODAL_FLAGS_FILE": str(flags_file),
+                "NUXIE_BAZEL_BIN": str(executable),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                startup, command = _load_nested_modal_flags()
+                self.assertEqual(startup, allowed_startup)
+                self.assertEqual(command, allowed_command)
+                with patch.object(
+                    BazelRuntime, "run", side_effect=["release 9.3.0", str(root), str(root), str(root)]
+                ):
+                    runtime = BazelRuntime(root)
+                self.assertEqual(runtime.executable, executable)
+                self.assertIn("--host_jvm_args=-Xmx8192m", runtime.startup)
+                self.assertEqual(runtime.nested_command_flags, allowed_command)
+
+                invoked = []
+
+                def fake_run(argv, **kwargs):
+                    invoked.append(argv)
+                    return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+                with patch("tools.bazel_runtime_build.subprocess.run", side_effect=fake_run):
+                    runtime.run("info", "release")
+                    runtime.run("aquery", "mnemonic")
+                    runtime.run("cquery", "deps(//a:b)")
+                    runtime.run("build", "//a:b")
+
+                info_argv, aquery_argv, cquery_argv, build_argv = invoked
+                self.assertEqual(info_argv[-2:], ["info", "release"])
+                for argv, subcmd in ((aquery_argv, "aquery"), (cquery_argv, "cquery"), (build_argv, "build")):
+                    idx = argv.index(subcmd)
+                    self.assertEqual(argv[idx + 1 : idx + 1 + len(allowed_command)], allowed_command)
+
+    def test_nested_modal_flags_rejects_non_nested_symlinks_and_disallowed_flags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            flags_file = root / "modal-flags.json"
+            flags_file.write_text(json.dumps({"startup": [], "command": ["--jobs=4"]}))
+
+            # Rejected outside _NUXIE_POOL_NESTED=1.
+            with patch.dict(os.environ, {"NUXIE_BAZEL_MODAL_FLAGS_FILE": str(flags_file)}, clear=True):
+                with self.assertRaisesRegex(ValueError, "_NUXIE_POOL_NESTED=1"):
+                    _load_nested_modal_flags()
+
+            # Symlink rejected.
+            link = root / "link.json"
+            link.symlink_to(flags_file)
+            with patch.dict(
+                os.environ,
+                {"_NUXIE_POOL_NESTED": "1", "NUXIE_BAZEL_MODAL_FLAGS_FILE": str(link)},
+                clear=True,
+            ):
+                with self.assertRaisesRegex(ValueError, "ordinary file"):
+                    _load_nested_modal_flags()
+
+            # Disallowed startup flags.
+            for bad_startup in ("--host_jvm_args=-Xmx0m", "--host_jvm_args=-Dfoo=bar", "--output_base=/tmp/x"):
+                with self.subTest(bad_startup=bad_startup):
+                    flags_file.write_text(json.dumps({"startup": [bad_startup], "command": []}))
+                    with patch.dict(
+                        os.environ,
+                        {"_NUXIE_POOL_NESTED": "1", "NUXIE_BAZEL_MODAL_FLAGS_FILE": str(flags_file)},
+                        clear=True,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "disallowed nested Modal Bazel startup flag"):
+                            _load_nested_modal_flags()
+
+            # Disallowed command flags.
+            for bad_command in (
+                "--define=NUX_RUNTIME_SOURCE_REVISION=deadbeef",
+                "--config=opt",
+                "--platforms=//bazel/platforms:aarch64-linux-android",
+                "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=0",
+                "--remote_executor=grpc://127.0.0.1:8098",
+                "--remote_cache=grpc://10.0.0.1:8098",
+                "--remote_cache=grpc://127.0.0.1:70000",
+                "--repository_cache=/tmp/other",
+                "--action_env=PATH=/tmp/evil",
+                "--jobs=0",
+            ):
+                with self.subTest(bad_command=bad_command):
+                    flags_file.write_text(json.dumps({"startup": [], "command": [bad_command]}))
+                    with patch.dict(
+                        os.environ,
+                        {"_NUXIE_POOL_NESTED": "1", "NUXIE_BAZEL_MODAL_FLAGS_FILE": str(flags_file)},
+                        clear=True,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "disallowed nested Modal Bazel command flag"):
+                            _load_nested_modal_flags()
+
+
+class AndroidDistributionOverflowTests(unittest.TestCase):
+    @staticmethod
+    def _make_delivered_run(root, source_revision, source_date_epoch, *, platform="linux"):
+        run_dir = root / ".nuxie/homelab/run-dist-1"
+        products = run_dir / "products"
+        products.mkdir(parents=True)
+        outputs = {}
+        for name in ANDROID_DISTRIBUTION_FILES:
+            payload = f"payload-for-{name}".encode("utf-8")
+            path = products / name
+            path.write_bytes(payload)
+            outputs[f"products/{name}"] = digest(path)
+        report = {
+            "schema": "nuxie-android-distribution-result.v1",
+            "exitCode": 0,
+            "invocation": {
+                "platform": platform,
+                "sourceRevision": source_revision,
+                "sourceDateEpoch": source_date_epoch,
+                "ndkVersion": "29.0.14206865",
+            },
+            "hostAdmission": {"owner": "modal"},
+            "outputs": outputs,
+        }
+        report_path = run_dir / "evidence/report.json"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report))
+        return run_dir, report_path
+
+    def test_android_distribution_returns_10_when_router_unavailable_or_declines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            out = root / "out"
+            ndk = root / "ndk"
+            ndk.mkdir()
+            rev = "a" * 40
+
+            with patch("tools.bazel_runtime_build.pool_router", return_value=None), \
+                    patch("tools.bazel_runtime_build.BazelRuntime") as mock_bazel:
+                status = run_android_distribution(
+                    repo_root=root, output_root=out, source_revision=rev,
+                    source_date_epoch=1700000000, ndk_root=ndk,
+                )
+            self.assertEqual(status, ANDROID_DISTRIBUTION_FALLBACK_EXIT)
+            mock_bazel.assert_not_called()
+
+            declining_router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=lambda *args: None,
+            )
+            with patch("tools.bazel_runtime_build.pool_router", return_value=declining_router), \
+                    patch("tools.bazel_runtime_build.BazelRuntime") as mock_bazel:
+                status = run_android_distribution(
+                    repo_root=root, output_root=out, source_revision=rev,
+                    source_date_epoch=1700000000, ndk_root=ndk,
+                )
+            self.assertEqual(status, ANDROID_DISTRIBUTION_FALLBACK_EXIT)
+            mock_bazel.assert_not_called()
+
+    def test_android_distribution_verifies_and_atomically_publishes_verified_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            out = root / "out"
+            stale_build = out / "build/stale"
+            stale_build.mkdir(parents=True)
+            (stale_build / "old.txt").write_text("stale")
+            ndk = root / "ndk"
+            ndk.mkdir()
+            rev = "a" * 40
+            epoch = 1700000000
+            run_dir, report_path = self._make_delivered_run(root, rev, epoch)
+
+            router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=lambda *args: (0, run_dir),
+            )
+            subproc_calls = []
+
+            def fake_subproc(argv, **kwargs):
+                subproc_calls.append(argv)
+                return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+            with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
+                    patch("tools.bazel_runtime_build.subprocess.run", side_effect=fake_subproc):
+                status = run_android_distribution(
+                    repo_root=root, output_root=out, source_revision=rev,
+                    source_date_epoch=epoch, ndk_root=ndk,
+                )
+            self.assertEqual(status, 0)
+            self.assertFalse((out / "build").exists())
+            self.assertEqual(len(subproc_calls), 2)
+            self.assertIn("verify", subproc_calls[0])
+            self.assertIn("--cross-host-report", subproc_calls[0])
+            self.assertIn(str(report_path), subproc_calls[0])
+            self.assertIn("release-notes", subproc_calls[1])
+            for name in ANDROID_DISTRIBUTION_FILES:
+                published = out / name
+                self.assertEqual(published.read_bytes(), (run_dir / "products" / name).read_bytes())
+                self.assertEqual(stat.S_IMODE(published.stat().st_mode), 0o644)
+
+    def test_android_distribution_fails_closed_on_remote_error_or_tampered_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            out = root / "out"
+            ndk = root / "ndk"
+            ndk.mkdir()
+            rev = "a" * 40
+            epoch = 1700000000
+
+            # Non-zero remote exit code fails closed (never falls back with 10).
+            failing_router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=lambda *args: (2, root / ".nuxie/homelab/run-fail"),
+            )
+            with patch("tools.bazel_runtime_build.pool_router", return_value=failing_router):
+                with self.assertRaisesRegex(ValueError, "failed with exit code 2"):
+                    run_android_distribution(
+                        repo_root=root, output_root=out, source_revision=rev,
+                        source_date_epoch=epoch, ndk_root=ndk,
+                    )
+
+            # Tampered artifact SHA-256 fails closed before caller-side verify or publish.
+            run_dir, _ = self._make_delivered_run(root, rev, epoch)
+            (run_dir / "products/NuxieRuntimeAndroid.zip").write_bytes(b"tampered")
+            tampered_router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=lambda *args: (0, run_dir),
+            )
+            with patch("tools.bazel_runtime_build.pool_router", return_value=tampered_router):
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    run_android_distribution(
+                        repo_root=root, output_root=out, source_revision=rev,
+                        source_date_epoch=epoch, ndk_root=ndk,
+                    )
+            self.assertFalse((out / "NuxieRuntimeAndroid.zip").exists())
 
 
 if __name__ == "__main__":

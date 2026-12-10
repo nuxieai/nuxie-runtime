@@ -40,6 +40,84 @@ PROVENANCE_KEYS = (
     "NUX_RUNTIME_RUSTC_VERSION", "NUX_RUNTIME_DISTRIBUTION_ROOT_PACKAGE",
 )
 PROVENANCE_RECORD = re.compile(rb'\{"schemaVersion":6,"rootPackage":"nux-capi"[^{}\r\n]*\}')
+ANDROID_DISTRIBUTION_FALLBACK_EXIT = 10
+ANDROID_DISTRIBUTION_FILES = (
+    "NuxieRuntimeAndroid.zip",
+    "NuxieRuntimeAndroid.json",
+    "NuxieRuntimeAndroid-BUILD_INPUTS.json",
+    "NuxieRuntimeAndroid-SIZE_REPORT.json",
+)
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}\Z")
+_GIT_SHA_HEX = re.compile(r"^[0-9a-f]{40}\Z")
+_NESTED_MODAL_STARTUP_PATTERN = re.compile(r"^--host_jvm_args=-Xmx[1-9][0-9]*m\Z")
+_NESTED_MODAL_REMOTE_CACHE_PATTERN = re.compile(r"^--remote_cache=grpc://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
+_NESTED_MODAL_COMMAND_LITERALS = frozenset({
+    "--remote_executor=",
+    "--spawn_strategy=local",
+    "--strategy=TestRunner=local",
+    "--remote_local_fallback=false",
+    "--remote_instance_name=homelab",
+    "--remote_upload_local_results=false",
+    "--remote_verify_downloads=true",
+    "--remote_download_outputs=all",
+    "--disk_cache=",
+    "--repository_cache=/downloads/repositories",
+    "--repo_contents_cache=/downloads/repository-contents",
+    "--inject_repository=nuxie_homelab_platform=/job/platform",
+    "--extra_execution_platforms=@nuxie_homelab_platform//:linux",
+    "--remote_accept_cached=false",
+})
+_NESTED_MODAL_COMMAND_PATTERNS = (
+    re.compile(r"^--jobs=[1-9][0-9]*\Z"),
+    re.compile(r"^--local_test_jobs=[1-9][0-9]*\Z"),
+    re.compile(r"^--local_resources=(?:cpu|memory)=[1-9][0-9]*\Z"),
+    re.compile(r"^--remote_timeout=[1-9][0-9]*s\Z"),
+    re.compile(r"^--remote_retries=[0-9]+\Z"),
+    re.compile(r"^--remote_max_connections=[1-9][0-9]*\Z"),
+    re.compile(r"^--repo_env=NUXIE_BAZEL_BOOTSTRAP_JOBS=[1-9][0-9]*\Z"),
+    re.compile(r"^--action_env=NUXIE_HOMELAB_NATIVE_DOMAIN=[0-9a-f]{64}\Z"),
+    re.compile(r"^--host_action_env=NUXIE_HOMELAB_NATIVE_DOMAIN=[0-9a-f]{64}\Z"),
+)
+
+
+def _is_allowed_nested_modal_command_flag(flag):
+    if not isinstance(flag, str):
+        return False
+    if flag in _NESTED_MODAL_COMMAND_LITERALS:
+        return True
+    cache_match = _NESTED_MODAL_REMOTE_CACHE_PATTERN.match(flag)
+    if cache_match is not None:
+        return 1 <= int(cache_match.group(1)) <= 65535
+    return any(pattern.match(flag) is not None for pattern in _NESTED_MODAL_COMMAND_PATTERNS)
+
+
+def _load_nested_modal_flags():
+    """Load strictly allowlisted backend Bazel flags only during nested Modal execution."""
+    encoded = os.environ.get("NUXIE_BAZEL_MODAL_FLAGS_FILE")
+    if not encoded:
+        return [], []
+    if os.environ.get("_NUXIE_POOL_NESTED") != "1":
+        raise ValueError("NUXIE_BAZEL_MODAL_FLAGS_FILE is only allowed when _NUXIE_POOL_NESTED=1")
+    path = Path(encoded)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"NUXIE_BAZEL_MODAL_FLAGS_FILE must be an ordinary file: {path}")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"NUXIE_BAZEL_MODAL_FLAGS_FILE is malformed JSON: {path}") from error
+    if not isinstance(document, dict) or not set(document.keys()) <= {"startup", "command"}:
+        raise ValueError("NUXIE_BAZEL_MODAL_FLAGS_FILE must be an object with only 'startup' and 'command' keys")
+    startup = document.get("startup", [])
+    command = document.get("command", [])
+    if not isinstance(startup, list) or not isinstance(command, list):
+        raise ValueError("NUXIE_BAZEL_MODAL_FLAGS_FILE 'startup' and 'command' must be lists")
+    for flag in startup:
+        if not isinstance(flag, str) or _NESTED_MODAL_STARTUP_PATTERN.match(flag) is None:
+            raise ValueError(f"disallowed nested Modal Bazel startup flag: {flag!r}")
+    for flag in command:
+        if not _is_allowed_nested_modal_command_flag(flag):
+            raise ValueError(f"disallowed nested Modal Bazel command flag: {flag!r}")
+    return list(startup), list(command)
 
 
 def pool_router(startup):
@@ -291,6 +369,7 @@ class BazelRuntime:
                                 if item and Path(item).is_file()), None)
         if self.executable is None:
             raise ValueError("Bazelisk is required; it reads the pinned .bazelversion")
+        nested_startup, nested_command = _load_nested_modal_flags()
         self.startup = ["--nosystem_rc", "--nohome_rc", *startup_options(self.root)]
         output_root = os.environ.get("NUXIE_BAZEL_OUTPUT_USER_ROOT")
         if output_root:
@@ -304,6 +383,8 @@ class BazelRuntime:
             self.startup.append(f"--output_base={output_base}")
         if os.environ.get("NUXIE_BAZEL_BATCH", os.environ.get("CI", "0")) == "1":
             self.startup.append("--batch")
+        self.startup.extend(nested_startup)
+        self.nested_command_flags = list(nested_command)
         if self.run("info", "release").strip() != f"release {BAZEL_VERSION}":
             raise ValueError(f"runtime distributions require Bazel {BAZEL_VERSION}")
         self.execroot = Path(self.run("info", "execution_root").strip())
@@ -327,15 +408,21 @@ class BazelRuntime:
         return getattr(router, "runtime_android_build_supported", 0) >= required_version
 
     def run(self, command, *arguments, routed=False):
+        nested_flags = (
+            list(getattr(self, "nested_command_flags", ()))
+            if command in ("aquery", "cquery", "build")
+            else []
+        )
+        command_arguments = (*nested_flags, *arguments)
         if os.environ.get("NUXIE_CI_RUNNER_POLICY_VERSION") == "2":
-            invocation = ["/bin/bash", str(self.root / "tools/bazel/bazel.sh"), command, *arguments]
+            invocation = ["/bin/bash", str(self.root / "tools/bazel/bazel.sh"), command, *command_arguments]
             environment = dict(os.environ, NUXIE_BAZEL_BIN=str(self.executable))
         elif routed:
             router = Path.home() / ".local/share/nuxie-homelab/rust/route.py"
-            invocation = [sys.executable, "-I", str(router), str(self.executable), *self.startup, command, *arguments]
+            invocation = [sys.executable, "-I", str(router), str(self.executable), *self.startup, command, *command_arguments]
             environment = dict(os.environ)
         else:
-            invocation = [str(self.executable), *self.startup, command, *arguments]
+            invocation = [str(self.executable), *self.startup, command, *command_arguments]
             environment = dict(os.environ)
         if not hasattr(self, "pool_invocation"):
             self.pool_invocation = str(uuid.uuid4())
@@ -584,16 +671,227 @@ class BazelRuntime:
                 pending.unlink(missing_ok=True)
 
 
+def _publish_file_atomic(source, destination, *, expected_sha256=None):
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent, prefix="." + destination.name + "-", delete=False
+        ) as stream:
+            pending = Path(stream.name)
+            with source.open("rb") as reader:
+                shutil.copyfileobj(reader, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(pending, 0o644)
+        if expected_sha256 is not None and digest(pending) != expected_sha256:
+            raise ValueError(f"artifact changed while being published: {destination.name}")
+        pending.replace(destination)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def run_android_distribution(*, repo_root, output_root, source_revision, source_date_epoch, ndk_root):
+    """Overflow a complete Android distribution cut to a capable pool backend and verify locally."""
+    if not _GIT_SHA_HEX.match(source_revision):
+        raise ValueError(f"source revision must be a 40-hex Git SHA: {source_revision!r}")
+    if not isinstance(source_date_epoch, int) or isinstance(source_date_epoch, bool) or source_date_epoch < 0:
+        raise ValueError(f"source date epoch must be a non-negative integer: {source_date_epoch!r}")
+    repo_root = Path(repo_root).resolve()
+    output_root = Path(output_root).resolve()
+    ndk_root = Path(ndk_root).resolve()
+    if output_root in (Path("/"), repo_root):
+        raise ValueError(f"refusing unsafe Android distribution output path: {output_root}")
+
+    router = pool_router(["--nosystem_rc", "--nohome_rc"])
+    if router is None or getattr(router, "runtime_android_distribution_supported", 0) < 1:
+        return ANDROID_DISTRIBUTION_FALLBACK_EXIT
+    outcome = router.android_distribution(repo_root, source_revision, source_date_epoch)
+    if outcome is None:
+        return ANDROID_DISTRIBUTION_FALLBACK_EXIT
+
+    exit_code, delivered_dir = outcome
+    if exit_code != 0:
+        raise ValueError(f"pooled Android distribution failed with exit code {exit_code}")
+
+    delivered_path = Path(delivered_dir)
+    if not delivered_path.is_dir() or delivered_path.is_symlink():
+        raise ValueError(f"pooled Android distribution output must be an ordinary directory: {delivered_path}")
+    homelab_root = (repo_root / ".nuxie/homelab").resolve()
+    delivered_resolved = delivered_path.resolve()
+    if not delivered_resolved.is_relative_to(homelab_root) or delivered_resolved == homelab_root:
+        raise ValueError(f"pooled Android distribution output escapes homelab directory: {delivered_path}")
+
+    evidence_dir = delivered_resolved / "evidence"
+    if not evidence_dir.is_dir() or evidence_dir.is_symlink():
+        raise ValueError(f"pooled Android distribution evidence directory missing: {evidence_dir}")
+    report_path = evidence_dir / "report.json"
+    if not report_path.is_file() or report_path.is_symlink():
+        raise ValueError(f"pooled Android distribution missing evidence report: {report_path}")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"pooled Android distribution evidence report is malformed: {report_path}") from error
+    if not isinstance(report, dict):
+        raise ValueError(f"pooled Android distribution evidence report must be a JSON object: {report_path}")
+    if report.get("schema") != "nuxie-android-distribution-result.v1":
+        raise ValueError(f"unexpected Android distribution report schema: {report.get('schema')!r}")
+    if report.get("exitCode") != 0:
+        raise ValueError(f"pooled Android distribution report recorded non-zero exitCode: {report.get('exitCode')!r}")
+
+    invocation = report.get("invocation")
+    if not isinstance(invocation, dict):
+        raise ValueError("pooled Android distribution report missing invocation metadata")
+    if invocation.get("platform") != "linux":
+        raise ValueError(f"pooled Android distribution must execute on 'linux', found {invocation.get('platform')!r}")
+    if invocation.get("sourceRevision") != source_revision:
+        raise ValueError(
+            f"pooled Android distribution sourceRevision mismatch: {invocation.get('sourceRevision')!r}"
+        )
+    if invocation.get("sourceDateEpoch") != source_date_epoch:
+        raise ValueError(
+            f"pooled Android distribution sourceDateEpoch mismatch: {invocation.get('sourceDateEpoch')!r}"
+        )
+    if invocation.get("ndkVersion") != ANDROID_NDK_VERSION:
+        raise ValueError(f"pooled Android distribution ndkVersion mismatch: {invocation.get('ndkVersion')!r}")
+
+    outputs = report.get("outputs")
+    if not isinstance(outputs, dict):
+        raise ValueError("pooled Android distribution report missing outputs map")
+    expected_keys = {f"products/{name}" for name in ANDROID_DISTRIBUTION_FILES}
+    product_outputs = {key: value for key, value in outputs.items() if key.startswith("products/")}
+    if set(product_outputs) != expected_keys:
+        raise ValueError(
+            "pooled Android distribution report products differ from expected 4 files: "
+            f"missing={sorted(expected_keys - set(product_outputs))}, "
+            f"extra={sorted(set(product_outputs) - expected_keys)}"
+        )
+
+    products_dir = delivered_resolved / "products"
+    if not products_dir.is_dir() or products_dir.is_symlink():
+        raise ValueError(f"pooled Android distribution products directory missing: {products_dir}")
+    actual_entries = sorted(entry.name for entry in products_dir.iterdir())
+    if actual_entries != sorted(ANDROID_DISTRIBUTION_FILES):
+        raise ValueError(
+            f"pooled Android distribution products directory contains unexpected entries: {actual_entries}"
+        )
+    expected_hashes = {}
+    for name in ANDROID_DISTRIBUTION_FILES:
+        rel = f"products/{name}"
+        expected_hash = product_outputs[rel]
+        if not isinstance(expected_hash, str) or _SHA256_HEX.match(expected_hash) is None:
+            raise ValueError(f"pooled Android distribution report has invalid SHA-256 for {rel}")
+        artifact_path = products_dir / name
+        if not artifact_path.is_file() or artifact_path.is_symlink():
+            raise ValueError(f"pooled Android distribution artifact must be an ordinary file: {artifact_path}")
+        actual_hash = digest(artifact_path)
+        if actual_hash != expected_hash:
+            raise ValueError(
+                f"pooled Android distribution SHA-256 mismatch for {rel}: expected {expected_hash}, got {actual_hash}"
+            )
+        expected_hashes[name] = expected_hash
+
+    contract_script = Path(__file__).resolve().parent / "android_runtime_contract.py"
+    verify_result = subprocess.run(
+        [
+            sys.executable,
+            str(contract_script),
+            "verify",
+            "--repo-root",
+            str(repo_root),
+            "--artifact-root",
+            str(products_dir),
+            "--ndk-root",
+            str(ndk_root),
+            "--cross-host-report",
+            str(report_path),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if verify_result.returncode != 0:
+        detail = (verify_result.stderr or verify_result.stdout).strip()
+        raise ValueError(f"caller-side Android contract verification failed:\n{detail}")
+
+    with tempfile.TemporaryDirectory(prefix="nuxie-android-release-notes-") as notes_dir:
+        notes_path = Path(notes_dir) / "release-notes.md"
+        notes_result = subprocess.run(
+            [
+                sys.executable,
+                str(contract_script),
+                "release-notes",
+                "--artifact-root",
+                str(products_dir),
+                str(notes_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if notes_result.returncode != 0:
+            detail = (notes_result.stderr or notes_result.stdout).strip()
+            raise ValueError(f"caller-side Android release-notes rendering failed:\n{detail}")
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    stale_build = output_root / "build"
+    if stale_build.is_symlink():
+        stale_build.unlink()
+    elif stale_build.is_dir():
+        shutil.rmtree(stale_build)
+    for name in ANDROID_DISTRIBUTION_FILES:
+        _publish_file_atomic(
+            products_dir / name,
+            output_root / name,
+            expected_sha256=expected_hashes[name],
+        )
+
+    print(
+        f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
+        f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
+        f"Build inputs: {output_root / 'NuxieRuntimeAndroid-BUILD_INPUTS.json'}\n"
+        f"Sizes: {output_root / 'NuxieRuntimeAndroid-SIZE_REPORT.json'}"
+    )
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("build", "toolchain"))
+    parser.add_argument("command", choices=("build", "toolchain", "android-distribution"))
     parser.add_argument("--repo-root", default=Path(__file__).resolve().parents[1], type=Path)
-    parser.add_argument("--label", required=True)
-    parser.add_argument("--target", required=True)
+    parser.add_argument("--label")
+    parser.add_argument("--target")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--output-root", type=Path)
+    parser.add_argument("--source-revision")
+    parser.add_argument("--source-date-epoch", type=int)
+    parser.add_argument("--ndk-root", type=Path)
     parser.add_argument("--minimum-ios-version", default="15.0")
     parser.add_argument("--minimum-macos-version", default="12.0")
     args = parser.parse_args()
+    if args.command == "android-distribution":
+        for flag_name, value in (
+            ("--output-root", args.output_root),
+            ("--source-revision", args.source_revision),
+            ("--source-date-epoch", args.source_date_epoch),
+            ("--ndk-root", args.ndk_root),
+        ):
+            if value is None:
+                parser.error(f"android-distribution requires {flag_name}")
+        status = run_android_distribution(
+            repo_root=args.repo_root,
+            output_root=args.output_root,
+            source_revision=args.source_revision,
+            source_date_epoch=args.source_date_epoch,
+            ndk_root=args.ndk_root,
+        )
+        if status != 0:
+            raise SystemExit(status)
+        return
+    if not args.label or not args.target:
+        parser.error(f"{args.command} requires --label and --target")
     runtime = BazelRuntime(args.repo_root)
     versions = {"ios": args.minimum_ios_version, "macos": args.minimum_macos_version}
     if args.command == "build":

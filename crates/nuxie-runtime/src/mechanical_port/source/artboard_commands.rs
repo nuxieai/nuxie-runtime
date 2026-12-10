@@ -2290,13 +2290,8 @@ pub(super) struct PlannedSurfaceFlight {
 }
 
 pub(super) enum PlannedFlightOp {
-    Begin {
-        command: usize,
-        flights: Vec<PlannedSurfaceFlight>,
-    },
-    End {
-        command: usize,
-    },
+    Begin(Vec<PlannedSurfaceFlight>),
+    End,
 }
 
 pub(super) struct Plan {
@@ -2872,11 +2867,9 @@ impl Artboard {
             source_rebound,
         };
         crate::hosted_scene::batch_applied(root, &receipt);
-        if !plan.flight_ops.is_empty() {
-            let root_instance = root.runtime_arena_owner().ok_or(BatchError {
-                command: 0,
-                problem: BatchProblem::NotAnInstance,
-            })?;
+        if !plan.flight_ops.is_empty()
+            && let Some(root_instance) = root.runtime_arena_owner()
+        {
             let resolve_target = |target: &Target| -> CoreHandle {
                 match target {
                     Target::Existing(handle, _) => handle.clone(),
@@ -2889,7 +2882,7 @@ impl Artboard {
             let mut moves = crate::live_move::LiveMoves::default();
             for op in &plan.flight_ops {
                 match op {
-                    PlannedFlightOp::Begin { command, flights } => {
+                    PlannedFlightOp::Begin(flights) => {
                         let resolved = flights
                             .iter()
                             .map(|flight| crate::live_move::plan::ResolvedSurfaceFlight {
@@ -2902,20 +2895,10 @@ impl Artboard {
                                 to_row_root: flight.to_row_root.as_ref().map(&resolve_target),
                             })
                             .collect();
-                        moves
-                            .begin_surface_flights(&root_instance, resolved)
-                            .map_err(|_| BatchError {
-                                command: *command,
-                                problem: BatchProblem::InvalidFlight("surface flight failed"),
-                            })?;
+                        moves.begin_surface_flights(&root_instance, resolved);
                     }
-                    PlannedFlightOp::End { command } => {
-                        moves
-                            .end_surface_flights(&root_instance)
-                            .map_err(|_| BatchError {
-                                command: *command,
-                                problem: BatchProblem::InvalidFlight("surface flight end failed"),
-                            })?;
+                    PlannedFlightOp::End => {
+                        moves.end_surface_flights(&root_instance);
                     }
                 }
             }

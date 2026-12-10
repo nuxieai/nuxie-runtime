@@ -136,7 +136,7 @@ impl ApplePlayer {
             source,
             generation,
             max_frame_bytes,
-            AudioPolicy::Automatic,
+            AudioPolicy::Ambient,
             AudioSessionOwnership::HostManaged,
         )
     }
@@ -412,13 +412,7 @@ impl AppleScenePlayer {
         let policy = video
             .with_downcast::<nuxie_runtime::video::Video, _>(|v| v.playback.settings().audio_policy)
             .ok_or(AppleError::InvalidSource)?;
-        let policy = match policy {
-            0 => AudioPolicy::Automatic,
-            1 => AudioPolicy::Mix,
-            2 => AudioPolicy::Duck,
-            3 => AudioPolicy::Exclusive,
-            _ => return Err(AppleError::InvalidSource),
-        };
+        let policy = AudioPolicy::from_u32(policy).ok_or(AppleError::InvalidSource)?;
         let scene = crate::scene::ScenePlayer::new(video, 5.0, true)
             .map_err(|_| AppleError::InvalidSource)?;
         let source_generation = scene.source_generation().ok_or(AppleError::InvalidSource)?;
@@ -483,13 +477,8 @@ impl AppleScenePlayer {
         if source.is_empty() || source.as_bytes().contains(&0) {
             return Err(AppleError::InvalidSource);
         }
-        let policy = match settings.audio_policy {
-            0 => AudioPolicy::Automatic,
-            1 => AudioPolicy::Mix,
-            2 => AudioPolicy::Duck,
-            3 => AudioPolicy::Exclusive,
-            _ => return Err(AppleError::InvalidSource),
-        };
+        let policy =
+            AudioPolicy::from_u32(settings.audio_policy).ok_or(AppleError::InvalidSource)?;
         let generation = self
             .scene
             .replace_source(settings)

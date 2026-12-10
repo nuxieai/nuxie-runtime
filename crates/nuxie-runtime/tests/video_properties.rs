@@ -4,7 +4,7 @@ use nuxie_runtime::{
 };
 
 #[test]
-fn video_properties_write_the_decoder_queue_and_reject_invalid_volume() {
+fn video_properties_write_the_decoder_queue_and_clamp_runtime_volume() {
     let arena = CoreArena::default();
     let video = arena.insert(Video::default());
     video.with_downcast_mut::<Video, _>(|v| v.playback.opened(0, 12.5));
@@ -16,11 +16,22 @@ fn video_properties_write_the_decoder_queue_and_reject_invalid_volume() {
     CoreRegistry::set_bool_handle(&video, 60005, false);
     CoreRegistry::set_double_handle(&video, 60006, 0.5);
     CoreRegistry::set_double_handle(&video, 60006, 2.0);
-    assert_eq!(CoreRegistry::get_double_handle(&video, 60006), Some(0.5));
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60006), Some(1.0));
+    CoreRegistry::set_double_handle(&video, 60006, -0.5);
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60006), Some(0.0));
+    CoreRegistry::set_double_handle(&video, 60006, 0.6);
+    CoreRegistry::set_double_handle(&video, 60006, f32::NAN);
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60006), Some(0.6));
     video.with_downcast_mut::<Video, _>(|v| {
         assert_eq!(
             v.playback.drain_actions(),
-            vec![DecoderAction::Volume(1.0), DecoderAction::Volume(0.5)]
+            vec![
+                DecoderAction::Volume(1.0),
+                DecoderAction::Volume(0.5),
+                DecoderAction::Volume(1.0),
+                DecoderAction::Volume(0.0),
+                DecoderAction::Volume(0.6),
+            ]
         );
     });
 }
@@ -219,4 +230,365 @@ fn synchronization_correction_publishes_follower_position() {
     assert!(measurements[0].corrected);
     DataBind::update_data_bind_handle(&binding, true);
     assert_eq!(CoreRegistry::get_double_handle(&number, 575), Some(1.0));
+}
+
+#[test]
+fn video_rate_clamps_runtime_values_and_preserves_volume_while_muted() {
+    let arena = CoreArena::default();
+    let video = arena.insert(Video::default());
+    video.with_downcast_mut::<Video, _>(|v| {
+        v.playback.opened(0, 10.0);
+        v.playback.drain_actions();
+    });
+
+    CoreRegistry::set_double_handle(&video, 60007, 0.1);
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60007), Some(0.25));
+    CoreRegistry::set_double_handle(&video, 60007, 8.0);
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60007), Some(4.0));
+    CoreRegistry::set_double_handle(&video, 60007, 1.5);
+    CoreRegistry::set_double_handle(&video, 60007, f32::NAN);
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60007), Some(1.5));
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(
+            v.playback.drain_actions(),
+            vec![
+                DecoderAction::Rate(0.25),
+                DecoderAction::Rate(4.0),
+                DecoderAction::Rate(1.5),
+            ]
+        );
+    });
+
+    // Volume writes while muted update stored volume without unmuting decoder output,
+    // and restore cleanly upon unmute.
+    CoreRegistry::set_bool_handle(&video, 60005, true);
+    CoreRegistry::set_double_handle(&video, 60006, 0.35);
+    assert_eq!(CoreRegistry::get_double_handle(&video, 60006), Some(0.35));
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(
+            v.playback.drain_actions(),
+            vec![DecoderAction::Volume(0.0), DecoderAction::Volume(0.0)]
+        );
+    });
+    CoreRegistry::set_bool_handle(&video, 60005, false);
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(
+            v.playback.drain_actions(),
+            vec![DecoderAction::Volume(0.35)]
+        );
+    });
+}
+
+#[test]
+fn unpausing_an_ended_video_rewinds_to_zero_and_replays() {
+    use nuxie_runtime::video::playback::PlaybackState;
+    let arena = CoreArena::default();
+    let video = arena.insert(Video::default());
+    video.with_downcast_mut::<Video, _>(|v| {
+        v.playback.opened(0, 5.0);
+        v.playback.drain_actions();
+    });
+    CoreRegistry::set_bool_handle(&video, 60016, false);
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(v.playback.drain_actions(), vec![DecoderAction::Play]);
+        v.playback.observed_playing(0);
+        assert!(v.playback.accept_frame(0, 4.9));
+        let ended_actions = v.playback.ended(0);
+        assert_eq!(ended_actions, vec![DecoderAction::Pause]);
+        assert_eq!(v.playback.state(), PlaybackState::Ended);
+        assert!(!v.playback.wants_play());
+    });
+    assert_eq!(CoreRegistry::get_bool_handle(&video, 60016), Some(true));
+    assert_eq!(CoreRegistry::get_bool_handle(&video, 60019), Some(true));
+
+    // Unpausing while ended automatically rewinds to 0 and replays.
+    CoreRegistry::set_bool_handle(&video, 60016, false);
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(
+            v.playback.drain_actions(),
+            vec![
+                DecoderAction::Seek {
+                    seconds: 0.0,
+                    generation: 1
+                },
+                DecoderAction::Play,
+            ]
+        );
+        assert_eq!(v.playback.position(), 0.0);
+        assert_eq!(v.playback.state(), PlaybackState::Seeking);
+        assert!(v.playback.wants_play());
+    });
+}
+
+#[test]
+fn audio_policy_defaults_to_ambient_and_muted_never_interrupts() {
+    use nuxie_runtime::video::playback::{AudioPolicy, Playback, PlaybackSettings};
+
+    assert_eq!(AudioPolicy::default(), AudioPolicy::Ambient);
+    assert_eq!(AudioPolicy::Ambient as u32, 0);
+    assert_eq!(AudioPolicy::Mix as u32, 1);
+    assert_eq!(AudioPolicy::Duck as u32, 2);
+    assert_eq!(AudioPolicy::Exclusive as u32, 3);
+    assert!(!AudioPolicy::Ambient.is_interrupting());
+    assert!(!AudioPolicy::Mix.is_interrupting());
+    assert!(AudioPolicy::Duck.is_interrupting());
+    assert!(AudioPolicy::Exclusive.is_interrupting());
+
+    let default_settings = PlaybackSettings::default();
+    assert_eq!(default_settings.audio_policy, 0);
+    assert_eq!(
+        default_settings.effective_audio_policy(),
+        AudioPolicy::Ambient
+    );
+
+    for (raw, expected) in [(2, AudioPolicy::Duck), (3, AudioPolicy::Exclusive)] {
+        let mut playback = Playback::new(PlaybackSettings {
+            audio_policy: raw,
+            muted: true,
+            volume: 0.8,
+            ..Default::default()
+        });
+        assert_eq!(playback.effective_audio_policy(), AudioPolicy::Ambient);
+        playback
+            .write_property(nuxie_runtime::video::properties::Write::Bool(60005, false))
+            .unwrap();
+        assert_eq!(playback.effective_audio_policy(), expected);
+        playback
+            .write_property(nuxie_runtime::video::properties::Write::Number(60006, 0.0))
+            .unwrap();
+        assert_eq!(playback.effective_audio_policy(), AudioPolicy::Ambient);
+    }
+}
+
+#[test]
+fn omitted_poster_wants_paused_first_frame_while_explicit_poster_holds_until_play_or_seek() {
+    use nuxie_runtime::source::assets::image_asset::ImageAsset;
+    let arena = CoreArena::default();
+
+    // Omitted poster: wants frame 0 even while paused.
+    let no_poster = arena.insert(Video::default());
+    no_poster.with_downcast_mut::<Video, _>(|v| {
+        assert!(!v.has_explicit_poster());
+        assert!(!v.holds_explicit_poster());
+        assert!(v.wants_paused_first_frame());
+        v.playback.opened(0, 6.0);
+        assert!(v.wants_paused_first_frame());
+    });
+
+    // Explicit poster: holds poster while paused until playback or seek starts.
+    let poster_asset = arena.insert(ImageAsset::default());
+    let with_poster = arena.insert(Video::default());
+    assert!(Video::set_poster_occurrence(
+        &with_poster,
+        1,
+        Some(poster_asset.clone())
+    ));
+    with_poster.with_downcast_mut::<Video, _>(|v| {
+        v.playback.opened(0, 6.0);
+        assert!(v.has_explicit_poster());
+        assert!(v.holds_explicit_poster());
+        assert!(!v.wants_paused_first_frame());
+    });
+
+    // Seeking releases the explicit poster hold even while still paused.
+    CoreRegistry::set_double_handle(&with_poster, 60017, 1.5);
+    with_poster.with_downcast_mut::<Video, _>(|v| {
+        let actions = v.playback.drain_actions();
+        assert_eq!(
+            actions,
+            vec![DecoderAction::Seek {
+                seconds: 1.5,
+                generation: 1
+            }]
+        );
+        assert!(v.playback.playback_or_seek_started());
+        assert!(!v.holds_explicit_poster());
+    });
+
+    // Clearing the explicit poster switches to omitted-poster frame-0 semantics.
+    let cleared = arena.insert(Video::default());
+    assert!(Video::set_poster_occurrence(
+        &cleared,
+        1,
+        Some(poster_asset)
+    ));
+    assert!(Video::set_poster_occurrence(&cleared, u32::MAX, None));
+    cleared.with_downcast::<Video, _>(|v| {
+        assert!(!v.has_explicit_poster());
+        assert!(!v.holds_explicit_poster());
+        assert!(v.wants_paused_first_frame());
+    });
+}
+
+#[test]
+fn media_events_respect_subscription_mask_and_throttle_timeupdate() {
+    use nuxie_runtime::video::playback::{
+        Command, MEDIA_EVENT_ALL, MEDIA_EVENT_DURATIONCHANGE, MEDIA_EVENT_ENDED, MEDIA_EVENT_PAUSE,
+        MEDIA_EVENT_PLAYING, MEDIA_EVENT_TIMEUPDATE, MediaEvent, Playback, PlaybackSettings,
+    };
+
+    let mut playback = Playback::new(PlaybackSettings::default());
+    assert_eq!(playback.media_event_mask(), 0);
+    assert!(playback.set_media_event_mask(1 << 20).is_err());
+
+    // Disarmed: no media events accumulate.
+    playback.opened(0, 10.0);
+    playback.observe_timeupdate(0.0, 0.5, true);
+    assert_eq!(playback.pop_media_event(), None);
+
+    // Arm all events and exercise lifecycle.
+    let mut armed = Playback::new(PlaybackSettings::default());
+    armed.set_media_event_mask(MEDIA_EVENT_ALL).unwrap();
+    armed.opened(0, 8.0);
+    assert_eq!(
+        armed.pop_media_event(),
+        Some(MediaEvent::DurationChange(8.0))
+    );
+    assert_eq!(armed.pop_media_event(), None);
+
+    armed.enqueue(Command::Play).unwrap();
+    armed.drain_actions();
+    armed.observed_playing(0);
+    assert_eq!(armed.pop_media_event(), Some(MediaEvent::Playing));
+
+    // timeupdate throttled to >= 250 ms (~4 Hz).
+    armed.observe_timeupdate(1.00, 0.1, true);
+    armed.observe_timeupdate(1.10, 0.2, true);
+    armed.observe_timeupdate(1.24, 0.34, true);
+    armed.observe_timeupdate(1.25, 0.35, true);
+    assert_eq!(armed.pop_media_event(), Some(MediaEvent::TimeUpdate(0.1)));
+    assert_eq!(armed.pop_media_event(), Some(MediaEvent::TimeUpdate(0.35)));
+    assert_eq!(armed.pop_media_event(), None);
+
+    // Pause emits pause event.
+    armed.enqueue(Command::Pause).unwrap();
+    armed.drain_actions();
+    assert_eq!(armed.pop_media_event(), Some(MediaEvent::Pause));
+
+    // Ended snaps timeupdate to duration and emits ended event.
+    armed.ended(0);
+    assert_eq!(armed.pop_media_event(), Some(MediaEvent::TimeUpdate(8.0)));
+    assert_eq!(armed.pop_media_event(), Some(MediaEvent::Ended));
+    assert_eq!(armed.pop_media_event(), None);
+
+    // Source replacement preserves subscription mask.
+    let mask = MEDIA_EVENT_ENDED
+        | MEDIA_EVENT_PAUSE
+        | MEDIA_EVENT_PLAYING
+        | MEDIA_EVENT_TIMEUPDATE
+        | MEDIA_EVENT_DURATIONCHANGE;
+    assert_eq!(armed.media_event_mask(), mask);
+    let next_gen = armed.replace_source_preserving_intent().unwrap();
+    assert_eq!(armed.media_event_mask(), mask);
+    assert_eq!(
+        armed.pop_media_event(),
+        Some(MediaEvent::DurationChange(0.0))
+    );
+    armed.opened(next_gen, 12.0);
+    assert_eq!(
+        armed.pop_media_event(),
+        Some(MediaEvent::DurationChange(12.0))
+    );
+}
+
+#[test]
+fn position_property_seeks_only_on_change_and_clamps_negative_to_zero() {
+    let arena = CoreArena::default();
+    let video = arena.insert(Video::default());
+    video.with_downcast_mut::<Video, _>(|v| {
+        v.playback.opened(0, 10.0);
+        v.playback.drain_actions();
+    });
+
+    // Unchanged position (0.0 -> 0.0) does not enqueue a seek.
+    CoreRegistry::set_double_handle(&video, 60017, 0.0);
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert!(v.playback.drain_actions().is_empty());
+    });
+
+    // Changed position seeks once; writing the same target again does not re-seek.
+    CoreRegistry::set_double_handle(&video, 60017, 2.5);
+    CoreRegistry::set_double_handle(&video, 60017, 2.5);
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(
+            v.playback.drain_actions(),
+            vec![DecoderAction::Seek {
+                seconds: 2.5,
+                generation: 1
+            }]
+        );
+    });
+
+    // Negative position clamps to 0.0 cleanly.
+    CoreRegistry::set_double_handle(&video, 60017, -3.0);
+    video.with_downcast_mut::<Video, _>(|v| {
+        assert_eq!(
+            v.playback.drain_actions(),
+            vec![DecoderAction::Seek {
+                seconds: 0.0,
+                generation: 2
+            }]
+        );
+    });
+}
+
+#[test]
+fn replace_source_preserving_intent_keeps_reactive_props_and_resets_position() {
+    use nuxie_runtime::video::playback::{AudioPolicy, Command, Playback, PlaybackSettings};
+
+    let mut playback = Playback::new(PlaybackSettings {
+        autoplay: false,
+        audio_policy: AudioPolicy::Duck as u32,
+        ..Default::default()
+    });
+    playback.opened(0, 10.0);
+    playback.drain_actions();
+    playback.enqueue(Command::Mute(true)).unwrap();
+    playback.enqueue(Command::Loop(true)).unwrap();
+    playback.enqueue(Command::Volume(0.45)).unwrap();
+    playback.enqueue(Command::Rate(1.75)).unwrap();
+    playback.enqueue(Command::Seek(4.0)).unwrap();
+    playback.enqueue(Command::Play).unwrap();
+
+    // Even before drain_actions(), queued reactive props survive replace_source_preserving_intent.
+    let next_gen = playback.replace_source_preserving_intent().unwrap();
+    assert_eq!(playback.position(), 0.0);
+    assert_eq!(playback.duration(), None);
+    assert_eq!(playback.source_generation(), 1);
+    assert_eq!(playback.decoder_generation(), 1);
+    assert!(playback.wants_play());
+    let settings = playback.settings();
+    assert!(settings.muted);
+    assert!(settings.looping);
+    assert_eq!(settings.volume, 0.45);
+    assert_eq!(settings.rate, 1.75);
+    assert_eq!(settings.audio_policy, AudioPolicy::Duck as u32);
+    assert_eq!(playback.effective_audio_policy(), AudioPolicy::Ambient);
+
+    let opened_actions = playback.opened(next_gen, 6.0);
+    assert_eq!(
+        opened_actions,
+        vec![
+            DecoderAction::Rate(1.75),
+            DecoderAction::Volume(0.0),
+            DecoderAction::Play,
+        ]
+    );
+
+    // An explicitly paused autoplay video remains paused across source replacement.
+    let mut autoplay_paused = Playback::new(PlaybackSettings {
+        autoplay: true,
+        ..Default::default()
+    });
+    autoplay_paused.opened(0, 5.0);
+    autoplay_paused.drain_actions();
+    autoplay_paused.enqueue(Command::Pause).unwrap();
+    autoplay_paused.drain_actions();
+    let gen2 = autoplay_paused.replace_source_preserving_intent().unwrap();
+    assert!(!autoplay_paused.wants_play());
+    assert!(
+        !autoplay_paused
+            .opened(gen2, 5.0)
+            .contains(&DecoderAction::Play)
+    );
 }

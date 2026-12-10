@@ -2769,6 +2769,25 @@
       ]
     },
     {
+      "name": "NuxVideoMediaEvent",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "kind",
+          "offset": 4
+        },
+        {
+          "name": "value",
+          "offset": 8
+        }
+      ]
+    },
+    {
       "name": "NuxVideoPixelBufferFrame",
       "size": 32,
       "alignment": 8,
@@ -2807,6 +2826,73 @@
         {
           "name": "max_embedded_bytes",
           "offset": 8
+        }
+      ]
+    },
+    {
+      "name": "NuxVideoState",
+      "size": 72,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "has_explicit_poster",
+          "offset": 4
+        },
+        {
+          "name": "has_poster_image",
+          "offset": 8
+        },
+        {
+          "name": "has_video_frame",
+          "offset": 12
+        },
+        {
+          "name": "playback_or_seek_started",
+          "offset": 16
+        },
+        {
+          "name": "wants_paused_first_frame",
+          "offset": 20
+        },
+        {
+          "name": "holds_explicit_poster",
+          "offset": 24
+        },
+        {
+          "name": "effective_audio_policy",
+          "offset": 28
+        },
+        {
+          "name": "has_duration",
+          "offset": 32
+        },
+        {
+          "name": "has_source",
+          "offset": 36
+        },
+        {
+          "name": "looping",
+          "offset": 40
+        },
+        {
+          "name": "reserved",
+          "offset": 44
+        },
+        {
+          "name": "duration_seconds",
+          "offset": 48
+        },
+        {
+          "name": "decoder_generation",
+          "offset": 56
+        },
+        {
+          "name": "source_generation",
+          "offset": 64
         }
       ]
     },

@@ -1637,7 +1637,7 @@ pub(super) const SET_CLASSES: &[(&str, SetClass, &[&str])] = &[
     ("TextStyleFeature", SetClass::Tree, &["featureValue", "tag"]),
     ("TextStyleGlobal", SetClass::Tree, &["artboardId"]),
     ("TextVariationModifier", SetClass::Tree, &["axisTag"]),
-    ("Video", SetClass::Tree, &["duration", "ended", "loop", "loopEnd", "loopStart", "muted", "paused", "playbackRate", "position", "state", "volume"]),
+    ("Video", SetClass::Tree, &["duration", "ended", "loop", "loopEnd", "loopStart", "muted", "paused", "playbackRate", "position", "posterAssetId", "state", "volume"]),
     ("ViewModelInstance", SetClass::Tree, &["viewModelId"]),
     ("ViewModelInstanceArtboard", SetClass::Tree, &["propertyValue"]),
     ("ViewModelInstanceAsset", SetClass::Tree, &["propertyValue"]),
@@ -1769,21 +1769,29 @@ const ASSET_ID_PROPERTIES: &[(&str, &str, &str)] = &[
     ("ScriptInputVideo", "assetId", "VideoAsset"),
 ];
 
-/// Kinds that take the asset they name only when attached (a video its clip or
-/// poster, a scripted drawable or path effect its script) and do nothing when
-/// that property changes after: on an existing one, a `Set` naming another
-/// asset is refused (`ResolvedOnlyAtAttach`). Plain `Image` (`assetId`) is
-/// excluded here so runtime-addressed pictures can bind, rebind, and clear
-/// (`CommandValue::Asset("")`) live (UNIV-8019).
-const ASSET_TAKEN_AT_ATTACH: &[&str] = &["Video", "ScriptedDrawable", "ScriptedPathEffect"];
+/// Kinds that take the asset they name only when attached (a scripted drawable
+/// or path effect its script) and do nothing when that property changes after:
+/// on an existing one, a `Set` naming another asset is refused
+/// (`ResolvedOnlyAtAttach`). Plain `Image` (`assetId`, UNIV-8019) and `Video`
+/// (`assetId` and `posterAssetId`, UNIV-8051) are excluded here so
+/// runtime-addressed pictures and videos can bind, rebind, and clear
+/// (`CommandValue::Asset("")`) live.
+const ASSET_TAKEN_AT_ATTACH: &[&str] = &["ScriptedDrawable", "ScriptedPathEffect"];
 
 /// Whether `property` on `kind` accepts `CommandValue::Asset("")` to clear its
 /// bound asset or artboard (leaving its id `u32::MAX`): plain `Image.assetId`
-/// (UNIV-8019) and `ScriptInputArtboard.artboardId`.
+/// (UNIV-8019), `Video.assetId` and `Video.posterAssetId` (UNIV-8051), and
+/// `ScriptInputArtboard.artboardId`.
 pub(super) fn allows_empty_asset_clear(kind: u16, property: u16) -> bool {
     (kind == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::TYPE_KEY
         && property
             == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY)
+        || (kind == crate::video::Video::TYPE_KEY
+            && matches!(
+                property,
+                crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY
+                    | crate::video::properties::POSTER_ASSET_ID
+            ))
         || (kind == ScriptInputArtboardBase::TYPE_KEY
             && property == ScriptInputArtboardBase::ARTBOARD_ID_PROPERTY_KEY)
 }
@@ -2235,6 +2243,10 @@ pub(super) struct NewObject {
     /// The file asset a `Set` named for it, which it takes before it is
     /// attached, as import gives it one.
     pub(super) asset: Option<CoreHandle>,
+    /// Whether a `Set` explicitly wrote this object's primary asset property
+    /// (including `CommandValue::Asset("")` on `Video.assetId` to create an
+    /// initially empty runtime-addressed video without faulting).
+    pub(super) asset_explicitly_set: bool,
     /// The poster `ImageAsset` a `Set` of `Video.posterAssetId` named for it,
     /// which it takes before it is attached, as `resolve_poster` gives it one.
     pub(super) poster: Option<CoreHandle>,
@@ -5482,6 +5494,30 @@ impl Artboard {
     /// exists (`write_existing`). Whether its value changed.
     fn set_existing(set: &ExistingSet, route: WriteRoute<'_>) -> bool {
         let object = &set.object;
+        // Live Video.assetId and Video.posterAssetId rebinding and clearing
+        // (`CommandValue::Asset("")`, UNIV-8051). Handled before `write_existing`
+        // so `Video::set_asset_occurrence` sees the previous id/handle cleanly
+        // and `posterAssetId` (a batch-only uint field) updates directly.
+        if let Some(target_asset) = &set.asset
+            && object.core_type() == Some(crate::video::Video::TYPE_KEY)
+        {
+            if set.property
+                == crate::mechanical_port::source::generated::shapes::image_base::ImageBase::ASSET_ID_PROPERTY_KEY
+            {
+                return crate::video::Video::set_asset_occurrence(
+                    object,
+                    set.id_slot,
+                    target_asset.clone(),
+                );
+            }
+            if set.property == crate::video::properties::POSTER_ASSET_ID {
+                return crate::video::Video::set_poster_occurrence(
+                    object,
+                    set.id_slot,
+                    target_asset.clone(),
+                );
+            }
+        }
         let value = match &set.value {
             CommandValue::Number(value) => ExistingValue::Number(*value),
             // A signed property takes its value by the int setter, decoded
@@ -5950,6 +5986,7 @@ mod attach_order_tests {
             parent: parent.map(Target::New),
             after: after.map(Target::New),
             asset: None,
+            asset_explicitly_set: false,
             poster: None,
             physics: None,
         }

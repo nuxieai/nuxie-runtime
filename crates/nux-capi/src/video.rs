@@ -5,7 +5,8 @@ use nuxie::runtime::generated::core_registry::CoreCapabilities;
 use nuxie::video::{
     Video, VideoAsset,
     playback::{
-        Command, DecoderAction, PlaybackError, PlaybackEvent, PlaybackState, SuspensionReason,
+        Command, DecoderAction, MediaEvent, PlaybackError, PlaybackEvent, PlaybackState,
+        SuspensionReason,
     },
 };
 
@@ -435,6 +436,13 @@ pub struct NuxVideoInfo {
     pub rate: f32,
     pub muted: u32,
     pub wants_play: u32,
+    /// Authored audio policy (`Video.audioPolicy`, key `60010`):
+    /// `0` = ambient (default: mixes with other audio, obeys silent switch),
+    /// `1` = mix (legacy non-interrupting),
+    /// `2` = duck (ducks other audio, ignores silent switch),
+    /// `3` = exclusive (interrupts other audio, ignores silent switch).
+    /// Muted videos never request interrupting audio focus; query
+    /// `nux_player_video_state` for `effective_audio_policy`.
     pub audio_policy: u32,
     pub source_key: NuxStringView,
     pub content_type: NuxStringView,
@@ -1034,6 +1042,220 @@ pub unsafe extern "C" fn nux_player_video_next_event(
                 *out_event = event;
             }
             Ok(())
+        }))
+    })
+}
+
+/// Extended live playback, poster, audio-policy, and source-generation state
+/// for one video occurrence. Strictly additive companion to `NuxVideoInfo`.
+/// Initialize `struct_size = sizeof(NuxVideoState)` before calling
+/// `nux_player_video_state`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxVideoState {
+    pub struct_size: u32,
+    /// `1` when an explicit `poster=` asset is authored/attached on this video,
+    /// `0` when omitted or cleared (`""`).
+    pub has_explicit_poster: u32,
+    /// `1` when a decoded poster image is currently available to draw.
+    pub has_poster_image: u32,
+    /// `1` when a decoded video frame has been presented for the current source.
+    pub has_video_frame: u32,
+    /// `1` when playback or a seek has begun for the current source generation.
+    pub playback_or_seek_started: u32,
+    /// `1` when `poster=` is omitted and the host should decode and present
+    /// frame 0 once ready even while paused (`autoplay=false` / `paused=true`).
+    pub wants_paused_first_frame: u32,
+    /// `1` when an explicit authored `poster=` must stay displayed while paused
+    /// because playback or a seek has not begun yet.
+    pub holds_explicit_poster: u32,
+    /// Effective audio policy accounting for `muted` and `volume == 0`:
+    /// `0` = ambient (default, non-interrupting, obeys silent switch),
+    /// `1` = mix (legacy non-interrupting),
+    /// `2` = duck,
+    /// `3` = exclusive.
+    /// Always `0` when muted or `volume == 0`.
+    pub effective_audio_policy: u32,
+    /// `1` when `duration_seconds` is known from metadata, `0` before metadata.
+    pub has_duration: u32,
+    /// `1` when a live `VideoAsset` is currently bound, `0` when cleared (`""`).
+    pub has_source: u32,
+    /// `1` when looping (`Video.loop`) is enabled, `0` otherwise.
+    pub looping: u32,
+    /// Reserved for future flags; always `0`.
+    pub reserved: u32,
+    /// Source duration in seconds when `has_duration == 1`, otherwise `0.0`.
+    pub duration_seconds: f64,
+    /// Monotonic counter incremented on `replace_source` and `reclaim_decoder`,
+    /// never on ordinary seeks or loop wraps.
+    pub decoder_generation: u64,
+    /// Monotonic counter incremented only when the occurrence's media source
+    /// changes (`replace_source` or dynamic `assetId` rebinding).
+    pub source_generation: u64,
+}
+impl Default for NuxVideoState {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            has_explicit_poster: 0,
+            has_poster_image: 0,
+            has_video_frame: 0,
+            playback_or_seek_started: 0,
+            wants_paused_first_frame: 0,
+            holds_explicit_poster: 0,
+            effective_audio_policy: 0,
+            has_duration: 0,
+            has_source: 0,
+            looping: 0,
+            reserved: 0,
+            duration_seconds: 0.0,
+            decoder_generation: 0,
+            source_generation: 0,
+        }
+    }
+}
+
+/// Query extended live playback, poster, first-frame, effective audio-policy,
+/// duration, and source-generation state for one video occurrence.
+/// Initialize `out_state->struct_size = sizeof(NuxVideoState)` before calling.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_video_state(
+    player: *const NuxPlayer,
+    component_id: usize,
+    out_state: *mut NuxVideoState,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        status(with_video(player, component_id, |video, _| {
+            if out_state.is_null() {
+                return Err(NuxStatus::NullArgument);
+            }
+            let state = video
+                .with_downcast::<Video, _>(|v| {
+                    let duration = v.playback.duration();
+                    NuxVideoState {
+                        struct_size: size_of::<NuxVideoState>() as u32,
+                        has_explicit_poster: u32::from(v.has_explicit_poster()),
+                        has_poster_image: u32::from(v.has_poster()),
+                        has_video_frame: u32::from(v.has_video_frame()),
+                        playback_or_seek_started: u32::from(v.playback.playback_or_seek_started()),
+                        wants_paused_first_frame: u32::from(v.wants_paused_first_frame()),
+                        holds_explicit_poster: u32::from(v.holds_explicit_poster()),
+                        effective_audio_policy: v.playback.effective_audio_policy() as u32,
+                        has_duration: u32::from(duration.is_some()),
+                        has_source: u32::from(v.has_source()),
+                        looping: u32::from(
+                            v.property_bool(nuxie::video::properties::LOOP)
+                                .unwrap_or(v.playback.settings().looping),
+                        ),
+                        reserved: 0,
+                        duration_seconds: duration.unwrap_or(0.0),
+                        decoder_generation: v.playback.decoder_generation(),
+                        source_generation: v.playback.source_generation(),
+                    }
+                })
+                .ok_or(NuxStatus::NotFound)?;
+            unsafe { write_caller_struct(out_state, &state, size_of::<NuxVideoState>()) }
+        }))
+    })
+}
+
+/// Opt-in media event returned by `nux_player_video_next_media_event`.
+/// Initialize `struct_size = sizeof(NuxVideoMediaEvent)` before calling.
+/// `kind`: `0` = ended, `1` = pause, `2` = playing, `3` = timeupdate
+/// (`value` = media time in seconds, throttled ~4 Hz / 250 ms),
+/// `4` = durationchange (`value` = duration in seconds).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxVideoMediaEvent {
+    pub struct_size: u32,
+    pub kind: u32,
+    pub value: f64,
+}
+impl Default for NuxVideoMediaEvent {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            kind: 0,
+            value: 0.0,
+        }
+    }
+}
+
+/// Configure which opt-in media events are recorded for one video occurrence.
+/// Bitmask flags:
+/// - `1 << 0` (`1`): `ended`
+/// - `1 << 1` (`2`): `pause`
+/// - `1 << 2` (`4`): `playing`
+/// - `1 << 3` (`8`): `timeupdate` (throttled ~4 Hz / 250 ms, armed only when set)
+/// - `1 << 4` (`16`): `durationchange`
+/// Unknown bits are rejected with `NuxStatus::InvalidArgument`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_video_set_event_mask(
+    player: *const NuxPlayer,
+    component_id: usize,
+    mask: u32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        status(with_video(player, component_id, |video, _| {
+            video
+                .with_downcast_mut::<Video, _>(|v| v.playback.set_media_event_mask(mask))
+                .ok_or(NuxStatus::NotFound)?
+                .map_err(playback_status)
+        }))
+    })
+}
+
+/// Pop the next opt-in media event armed by `nux_player_video_set_event_mask`.
+/// Initialize `out_event->struct_size = sizeof(NuxVideoMediaEvent)` before calling.
+/// Returns `NuxStatus::NotFound` when no media event is pending; output is
+/// unchanged on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_video_next_media_event(
+    player: *const NuxPlayer,
+    component_id: usize,
+    out_event: *mut NuxVideoMediaEvent,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        status(with_video(player, component_id, |video, _| {
+            if out_event.is_null() {
+                return Err(NuxStatus::NullArgument);
+            }
+            let caller_size = unsafe { out_event.cast::<u32>().read() };
+            if !struct_size_supports(caller_size, size_of::<NuxVideoMediaEvent>()) {
+                return Err(NuxStatus::InvalidStructSize);
+            }
+            let event = video
+                .with_downcast_mut::<Video, _>(|v| v.playback.pop_media_event())
+                .flatten()
+                .ok_or(NuxStatus::NotFound)?;
+            let event = match event {
+                MediaEvent::Ended => NuxVideoMediaEvent {
+                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                    kind: 0,
+                    value: 0.0,
+                },
+                MediaEvent::Pause => NuxVideoMediaEvent {
+                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                    kind: 1,
+                    value: 0.0,
+                },
+                MediaEvent::Playing => NuxVideoMediaEvent {
+                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                    kind: 2,
+                    value: 0.0,
+                },
+                MediaEvent::TimeUpdate(seconds) => NuxVideoMediaEvent {
+                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                    kind: 3,
+                    value: seconds,
+                },
+                MediaEvent::DurationChange(seconds) => NuxVideoMediaEvent {
+                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                    kind: 4,
+                    value: seconds,
+                },
+            };
+            unsafe { write_caller_struct(out_event, &event, size_of::<NuxVideoMediaEvent>()) }
         }))
     })
 }
@@ -2990,6 +3212,437 @@ mod occurrence_tests {
                 NuxStatus::Ok
             );
             assert_eq!(visible, 1, "woken nested video must report visible again");
+
+            nux_player_free(player);
+            nux_artboard_instance_free(artboard);
+            nux_file_free(file);
+        }
+    }
+
+    #[test]
+    fn command_created_video_dynamic_source_poster_clear_and_metadata_layout() {
+        use crate::player_driver::{
+            NUX_SCENE_COMMAND_OBJECT_LOADED, NuxPlayerDriver, NuxPlayerDriverRound,
+            NuxSceneCommandOutcome, NuxSceneObject, NuxSceneWriter, nux_player_driver_set,
+            nux_scene_writer_apply_commands,
+        };
+        use nuxie::page_player::command_buffer::encode_commands;
+        use nuxie::page_player::{Command, CommandValue, ObjectRef};
+        use nuxie_binary::{FixtureProperty as P, FixtureRecord as R, FixtureValue as V};
+
+        let records = vec![
+            R {
+                type_key: 23,
+                properties: vec![],
+            },
+            // Asset 0: VideoAsset "clip_a" (0x0 unknown dimensions initially)
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("clip_a".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:clip_a".into()),
+                    },
+                ],
+            },
+            // Asset 1: VideoAsset "clip_b" (320x180)
+            R {
+                type_key: 60000,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(1),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("clip_b".into()),
+                    },
+                    P {
+                        key: 60000,
+                        value: V::String("asset:clip_b".into()),
+                    },
+                    P {
+                        key: 207,
+                        value: V::Double(180.0),
+                    },
+                    P {
+                        key: 208,
+                        value: V::Double(320.0),
+                    },
+                ],
+            },
+            // Asset 2: ImageAsset "poster_a"
+            R {
+                type_key: 105,
+                properties: vec![
+                    P {
+                        key: 204,
+                        value: V::Uint(2),
+                    },
+                    P {
+                        key: 203,
+                        value: V::String("poster_a".into()),
+                    },
+                ],
+            },
+            // 0: Artboard "$nuxie.page"
+            R {
+                type_key: 1,
+                properties: vec![
+                    P {
+                        key: 4,
+                        value: V::String("$nuxie.page".into()),
+                    },
+                    P {
+                        key: 7,
+                        value: V::Double(400.0),
+                    },
+                    P {
+                        key: 8,
+                        value: V::Double(300.0),
+                    },
+                ],
+            },
+            // 1: ArtboardComponentList "screens"
+            R {
+                type_key: 559,
+                properties: vec![
+                    P {
+                        key: 5,
+                        value: V::Uint(0),
+                    },
+                    P {
+                        key: 4,
+                        value: V::String("screens".into()),
+                    },
+                ],
+            },
+        ];
+        let bytes = nuxie_binary::encode_runtime_file(
+            &nuxie_binary::RuntimeFile::from_fixture_records(records).unwrap(),
+        )
+        .unwrap();
+
+        let key = |kind_name: &str, prop_name: &str| {
+            let def = nuxie_schema::definition_by_name(kind_name).expect("kind");
+            std::iter::once(def)
+                .chain(
+                    def.ancestors
+                        .iter()
+                        .filter_map(|name| nuxie_schema::definition_by_name(name)),
+                )
+                .flat_map(|d| d.properties.iter())
+                .find(|p| p.name == prop_name)
+                .expect("property")
+                .key
+                .int
+        };
+        let kind_id = |kind_name: &str| {
+            nuxie_schema::definition_by_name(kind_name)
+                .expect("kind")
+                .type_key
+                .int
+        };
+
+        struct DriverState {
+            pending: Option<Vec<u8>>,
+        }
+        unsafe extern "C" fn drive(
+            user_data: *mut c_void,
+            _round: *const NuxPlayerDriverRound,
+            writer: *mut NuxSceneWriter,
+        ) -> NuxStatus {
+            let state = unsafe { &mut *user_data.cast::<DriverState>() };
+            let Some(cmd_bytes) = state.pending.take() else {
+                return NuxStatus::Ok;
+            };
+            let target = NuxSceneObject {
+                struct_size: u32::try_from(size_of::<NuxSceneObject>()).unwrap(),
+                local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+                created_id: 0,
+            };
+            let mut outcome: NuxSceneCommandOutcome = unsafe { std::mem::zeroed() };
+            outcome.struct_size = u32::try_from(size_of::<NuxSceneCommandOutcome>()).unwrap();
+            unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &target,
+                    cmd_bytes.as_ptr(),
+                    cmd_bytes.len(),
+                    &mut outcome,
+                )
+            }
+        }
+        unsafe extern "C" fn collect(user_data: *mut c_void, info: *const NuxVideoInfo) {
+            let info = unsafe { &*info };
+            let out = unsafe {
+                &mut *(user_data as *mut Vec<(usize, u32, u32, u32, f32, f32, u32, f64)>)
+            };
+            out.push((
+                info.component_id,
+                info.asset_id,
+                info.wants_play,
+                info.muted,
+                info.volume,
+                info.rate,
+                info.audio_policy,
+                info.position_seconds,
+            ));
+        }
+        unsafe extern "C" fn ignore_action(_: *mut c_void, _: *const NuxVideoAction) {}
+
+        // Create Video with empty "" source and omitted poster, audioPolicy=3 (exclusive).
+        let create_empty = encode_commands(&[
+            Command::Create {
+                id: 100,
+                kind: kind_id("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 101,
+                kind: kind_id("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(100)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(100),
+                property: key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(101)),
+            },
+            Command::Create {
+                id: 102,
+                kind: Video::TYPE_KEY,
+                parent: Some(ObjectRef::Id(100)),
+                after: Some(ObjectRef::Id(101)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "assetId"),
+                value: CommandValue::Asset(String::new()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "audioPolicy"),
+                value: CommandValue::Unsigned(3),
+            },
+        ])
+        .unwrap();
+
+        let bind_a_and_poster = encode_commands(&[
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "assetId"),
+                value: CommandValue::Asset("clip_a".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "posterAssetId"),
+                value: CommandValue::Asset("poster_a".into()),
+            },
+        ])
+        .unwrap();
+
+        let mutate_reactive_props = encode_commands(&[
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "muted"),
+                value: CommandValue::Bool(true),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "loop"),
+                value: CommandValue::Bool(true),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "volume"),
+                value: CommandValue::Number(0.6),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "playbackRate"),
+                value: CommandValue::Number(2.0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "paused"),
+                value: CommandValue::Bool(false),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "position"),
+                value: CommandValue::Number(1.5),
+            },
+        ])
+        .unwrap();
+
+        let swap_to_b = encode_commands(&[Command::Set {
+            object: ObjectRef::Id(102),
+            property: key("Video", "assetId"),
+            value: CommandValue::Asset("clip_b".into()),
+        }])
+        .unwrap();
+
+        let clear_both = encode_commands(&[
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "assetId"),
+                value: CommandValue::Asset(String::new()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(102),
+                property: key("Video", "posterAssetId"),
+                value: CommandValue::Asset(String::new()),
+            },
+        ])
+        .unwrap();
+
+        let capabilities = NuxVideoPlaybackCapabilities {
+            playback_available: 1,
+            ..Default::default()
+        };
+        let (mut file, mut artboard, mut player, mut result) = (
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let mut driver_state = DriverState { pending: None };
+        let step = NuxPlayerStep {
+            elapsed_seconds: 0.0,
+            ..NuxPlayerStep::default()
+        };
+        unsafe {
+            assert_eq!(
+                nux_file_import_with_video_capabilities(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &NuxRenderCallbacks::default(),
+                    &capabilities,
+                    &mut file,
+                    &mut result
+                ),
+                NuxStatus::Ok
+            );
+            nux_capi_result_free(result);
+            assert_eq!(
+                nux_artboard_instance_new(file, 0, &mut artboard),
+                NuxStatus::Ok
+            );
+            assert_eq!(nux_player_new_static(artboard, &mut player), NuxStatus::Ok);
+            let driver = NuxPlayerDriver {
+                struct_size: u32::try_from(size_of::<NuxPlayerDriver>()).unwrap(),
+                context: ptr::from_mut(&mut driver_state).cast(),
+                drive: Some(drive),
+                release: None,
+            };
+            assert_eq!(nux_player_driver_set(player, &driver), NuxStatus::Ok);
+
+            let run_batch = |pending: Vec<u8>, state: &mut DriverState| {
+                state.pending = Some(pending);
+                let mut step_result = ptr::null_mut();
+                assert_eq!(
+                    nux_player_step(player, &step, &mut step_result),
+                    NuxStatus::Ok
+                );
+                nux_player_step_result_free(step_result);
+            };
+
+            // 1. Created with empty "" source and no poster: no fault, wants paused frame 0.
+            run_batch(create_empty, &mut driver_state);
+            let mut list: Vec<(usize, u32, u32, u32, f32, f32, u32, f64)> = Vec::new();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut list).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(list.len(), 1);
+            let id = list[0].0;
+            assert_eq!(list[0].1, u32::MAX);
+            assert_eq!(list[0].6, 3); // authored audioPolicy=exclusive
+            let mut vstate = NuxVideoState::default();
+            assert_eq!(
+                nux_player_video_state(player, id, &mut vstate),
+                NuxStatus::Ok
+            );
+            assert_eq!(vstate.has_source, 0);
+            assert_eq!(vstate.has_explicit_poster, 0);
+            assert_eq!(vstate.holds_explicit_poster, 0);
+            assert_eq!(vstate.wants_paused_first_frame, 1);
+            assert_eq!(vstate.effective_audio_policy, 3);
+
+            // 2. Dynamically bind clip_a + poster_a: explicit poster held while paused.
+            run_batch(bind_a_and_poster, &mut driver_state);
+            assert_eq!(
+                nux_player_video_state(player, id, &mut vstate),
+                NuxStatus::Ok
+            );
+            assert_eq!(vstate.has_source, 1);
+            assert_eq!(vstate.has_explicit_poster, 1);
+            assert_eq!(vstate.holds_explicit_poster, 1);
+            assert_eq!(vstate.wants_paused_first_frame, 0);
+            assert_eq!(vstate.source_generation, 1);
+
+            // 3. Apply reactive props (muted=true, loop=true, volume=0.6, rate=2.0, paused=false, position=1.5).
+            run_batch(mutate_reactive_props, &mut driver_state);
+            assert_eq!(
+                nux_player_video_step(player, id, 1, 1, 5.0, Some(ignore_action), ptr::null_mut()),
+                NuxStatus::Ok
+            );
+            assert_eq!(
+                nux_player_video_state(player, id, &mut vstate),
+                NuxStatus::Ok
+            );
+            assert_eq!(vstate.effective_audio_policy, 0); // muted => ambient (never interrupting)
+            assert_eq!(vstate.looping, 1);
+            assert_eq!(vstate.holds_explicit_poster, 0);
+
+            // 4. Swap source dynamically to clip_b: position resets to 0, reactive props preserved!
+            run_batch(swap_to_b, &mut driver_state);
+            list.clear();
+            assert_eq!(
+                nux_player_visit_videos(player, Some(collect), ptr::from_mut(&mut list).cast()),
+                NuxStatus::Ok
+            );
+            assert_eq!(list[0].1, 1); // clip_b
+            assert_eq!(list[0].2, 1); // wants_play preserved
+            assert_eq!(list[0].3, 1); // muted preserved
+            assert_eq!(list[0].4, 0.6); // volume preserved
+            assert_eq!(list[0].5, 2.0); // rate preserved
+            assert_eq!(list[0].6, 3); // authored audioPolicy preserved
+            assert_eq!(list[0].7, 0.0); // position reset to 0
+            assert_eq!(
+                nux_player_video_state(player, id, &mut vstate),
+                NuxStatus::Ok
+            );
+            assert_eq!(vstate.source_generation, 2);
+            assert_eq!(vstate.has_duration, 0);
+            assert_eq!(vstate.looping, 1);
+            assert_eq!(vstate.effective_audio_policy, 0);
+
+            // 5. Clear source & poster with "": renders empty without faulting.
+            run_batch(clear_both, &mut driver_state);
+            assert_eq!(
+                nux_player_video_state(player, id, &mut vstate),
+                NuxStatus::Ok
+            );
+            assert_eq!(vstate.has_source, 0);
+            assert_eq!(vstate.has_explicit_poster, 0);
+            assert_eq!(vstate.holds_explicit_poster, 0);
+            assert_eq!(vstate.source_generation, 3);
 
             nux_player_free(player);
             nux_artboard_instance_free(artboard);

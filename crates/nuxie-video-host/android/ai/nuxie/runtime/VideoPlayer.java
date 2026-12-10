@@ -430,7 +430,8 @@ public final class VideoPlayer {
   }
   @SuppressWarnings("deprecation")
   private boolean acquireFocus() {
-    if (volume == 0 || audioPolicy == 1 || ownsFocus)
+    // 0 = ambient (default), 1 = legacy mix, volume == 0 (muted): never request audio focus.
+    if (volume == 0 || audioPolicy == 0 || audioPolicy == 1 || ownsFocus)
       return true;
     int kind = audioPolicy == 2
                    ? AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK

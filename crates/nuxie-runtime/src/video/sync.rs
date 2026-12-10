@@ -534,6 +534,14 @@ pub fn report_media_clock(
             }
             let before = video.property_number(super::properties::POSITION);
             video.sync_clock = Some((sample, now));
+            if let Some(clock) = sample
+                && clock.generation == video.playback.generation()
+                && !video.playback.has_pending_seek()
+            {
+                video
+                    .playback
+                    .observe_timeupdate(now, clock.seconds, clock.playing);
+            }
             if before != video.property_number(super::properties::POSITION) {
                 video.playback.mark_position_changed();
             }

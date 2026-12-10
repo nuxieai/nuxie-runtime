@@ -170,6 +170,15 @@ impl VideoEntry {
     pub fn effective_volume(&self) -> f32 {
         if self.muted { 0.0 } else { self.volume }
     }
+
+    #[inline]
+    pub fn effective_audio_policy(&self) -> u32 {
+        if self.muted || self.volume <= 0.0 {
+            0
+        } else {
+            self.audio_policy
+        }
+    }
 }
 
 /// Statistics returned by [`VideoTable::advance`].
@@ -345,6 +354,7 @@ impl VideoTable {
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Unsigned(aid)) => {
                 Some((aid, self.assets.get(&aid).map(|a| a.duration)))
             }
+            (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("")) => Some((u32::MAX, None)),
             (PROP_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => self
                 .asset_names
                 .get(name)
@@ -360,6 +370,7 @@ impl VideoTable {
         };
         let resolved_poster = match (property, value) {
             (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Unsigned(pid)) => Some(pid),
+            (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset("")) => Some(u32::MAX),
             (PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset(name)) => {
                 self.poster_names.get(name).copied()
             }
@@ -370,8 +381,19 @@ impl VideoTable {
         };
         if let Some((aid, asset_dur)) = resolved_asset {
             let changed = v.asset_id != aid;
+            let had_source = v.asset_id != u32::MAX;
             v.asset_id = aid;
-            if let Some(dur) = asset_dur
+            if changed {
+                if had_source {
+                    v.position = 0.0;
+                    v.ended = false;
+                    v.frame_image = None;
+                    v.frame_pts = 0.0;
+                    v.state = VideoPlaybackState::Opening;
+                    v.seek_generation = v.seek_generation.saturating_add(1);
+                }
+                v.duration = asset_dur.filter(|d| *d > 0.0).unwrap_or(0.0);
+            } else if let Some(dur) = asset_dur
                 && dur > 0.0
             {
                 v.duration = dur;
@@ -418,6 +440,9 @@ impl VideoTable {
                 c
             }
             (PROP_VIDEO_VOLUME, BorrowedValue::Number(vol)) => {
+                if !vol.is_finite() {
+                    return false;
+                }
                 let clamped = vol.clamp(0.0, 1.0);
                 let c = v.volume.to_bits() != clamped.to_bits();
                 v.volume = clamped;
@@ -428,7 +453,10 @@ impl VideoTable {
                 c
             }
             (PROP_VIDEO_PLAYBACK_RATE, BorrowedValue::Number(rate)) => {
-                let clamped = rate.max(0.0);
+                if !rate.is_finite() {
+                    return false;
+                }
+                let clamped = rate.clamp(0.25, 4.0);
                 let c = v.playback_rate.to_bits() != clamped.to_bits();
                 v.playback_rate = clamped;
                 if c {
@@ -490,6 +518,11 @@ impl VideoTable {
                         if v.ended {
                             v.ended = false;
                             v.position = v.loop_start;
+                            v.seek_generation = v.seek_generation.saturating_add(1);
+                            v.pending_actions.push(VideoDecoderAction::Seek {
+                                seconds: v.position,
+                                generation: v.seek_generation,
+                            });
                         }
                         v.state = VideoPlaybackState::Playing;
                         v.pending_actions.push(VideoDecoderAction::Play);
@@ -498,12 +531,18 @@ impl VideoTable {
                 c
             }
             (PROP_VIDEO_POSITION, BorrowedValue::Number(sec)) => {
+                if !sec.is_finite() {
+                    return false;
+                }
                 let target = f64::from(sec.max(0.0));
                 let clamped = if v.duration > 0.0 {
                     target.min(v.duration)
                 } else {
                     target
                 };
+                if v.position.to_bits() == clamped.to_bits() {
+                    return false;
+                }
                 v.position = clamped;
                 v.ended = false;
                 v.seek_generation = v.seek_generation.saturating_add(1);
@@ -672,5 +711,112 @@ impl VideoTable {
 impl Default for VideoTable {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_table_clamps_volume_and_rate_rewinds_ended_and_rebinds_source() {
+        let mut table = VideoTable::new();
+        table.register_named_asset(
+            "clip_a",
+            VideoAssetEntry {
+                asset_id: 1,
+                source_key: "a.mp4".into(),
+                content_type: "video/mp4".into(),
+                duration: 4.0,
+                encoded_bytes: None,
+            },
+        );
+        table.register_named_asset(
+            "clip_b",
+            VideoAssetEntry {
+                asset_id: 2,
+                source_key: "b.mp4".into(),
+                content_type: "video/mp4".into(),
+                duration: 8.0,
+                encoded_bytes: None,
+            },
+        );
+        let id = table.alloc_video(NodeIdx(0));
+        assert!(table.set_video_property(id, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip_a")));
+        assert!(table.set_video_property(id, PROP_VIDEO_AUDIO_POLICY, BorrowedValue::Unsigned(3)));
+        assert_eq!(table.video(id).unwrap().effective_audio_policy(), 3);
+
+        // Volume clamps [0, 1] and rate clamps [0.25, 4.0]; non-finite is ignored.
+        assert!(table.set_video_property(id, PROP_VIDEO_VOLUME, BorrowedValue::Number(0.5)));
+        assert!(table.set_video_property(id, PROP_VIDEO_VOLUME, BorrowedValue::Number(2.0)));
+        assert_eq!(table.video(id).unwrap().volume, 1.0);
+        assert!(table.set_video_property(id, PROP_VIDEO_VOLUME, BorrowedValue::Number(-0.5)));
+        assert_eq!(table.video(id).unwrap().volume, 0.0);
+        assert_eq!(table.video(id).unwrap().effective_audio_policy(), 0);
+        assert!(table.set_video_property(id, PROP_VIDEO_VOLUME, BorrowedValue::Number(0.5)));
+        assert!(!table.set_video_property(id, PROP_VIDEO_VOLUME, BorrowedValue::Number(f32::NAN)));
+        assert_eq!(table.video(id).unwrap().volume, 0.5);
+
+        assert!(table.set_video_property(id, PROP_VIDEO_PLAYBACK_RATE, BorrowedValue::Number(0.1)));
+        assert_eq!(table.video(id).unwrap().playback_rate, 0.25);
+        assert!(table.set_video_property(id, PROP_VIDEO_PLAYBACK_RATE, BorrowedValue::Number(8.0)));
+        assert_eq!(table.video(id).unwrap().playback_rate, 4.0);
+        assert!(!table.set_video_property(
+            id,
+            PROP_VIDEO_PLAYBACK_RATE,
+            BorrowedValue::Number(f32::INFINITY)
+        ));
+        assert_eq!(table.video(id).unwrap().playback_rate, 4.0);
+
+        // Muted reports ambient (0) effective audio policy while retaining volume.
+        assert!(table.set_video_property(id, PROP_VIDEO_MUTED, BorrowedValue::Bool(true)));
+        assert_eq!(table.video(id).unwrap().effective_audio_policy(), 0);
+        assert_eq!(table.video(id).unwrap().volume, 0.5);
+
+        // Unchanged position does not re-seek.
+        let _ = table.drain_decoder_actions(id);
+        assert!(table.set_video_property(id, PROP_VIDEO_POSITION, BorrowedValue::Number(1.5)));
+        assert!(!table.set_video_property(id, PROP_VIDEO_POSITION, BorrowedValue::Number(1.5)));
+        assert_eq!(table.drain_decoder_actions(id).len(), 1);
+
+        // Unpausing an ended video emits Seek(0) followed by Play.
+        let v = table.video_mut(id).unwrap();
+        v.ended = true;
+        v.paused = true;
+        v.position = 4.0;
+        v.state = VideoPlaybackState::Ended;
+        assert!(table.set_video_property(id, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false)));
+        let actions = table.drain_decoder_actions(id);
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                VideoDecoderAction::Seek { seconds, .. },
+                VideoDecoderAction::Play
+            ] if *seconds == 0.0
+        ));
+
+        // Dynamic source swap resets position to 0 and preserves active reactive props.
+        table.video_mut(id).unwrap().position = 2.0;
+        assert!(table.set_video_property(id, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("clip_b")));
+        let v = table.video(id).unwrap();
+        assert_eq!(v.asset_id, 2);
+        assert_eq!(v.position, 0.0);
+        assert_eq!(v.duration, 8.0);
+        assert!(!v.paused);
+        assert!(v.muted);
+        assert_eq!(v.volume, 0.5);
+        assert_eq!(v.playback_rate, 4.0);
+        assert_eq!(v.audio_policy, 3);
+
+        // Empty "" clears source & poster without faulting.
+        assert!(table.set_video_property(id, PROP_IMAGE_ASSET_ID, BorrowedValue::Asset("")));
+        assert_eq!(table.video(id).unwrap().asset_id, u32::MAX);
+        assert!(table.set_video_property(
+            id,
+            PROP_VIDEO_POSTER_ASSET_ID,
+            BorrowedValue::Unsigned(7)
+        ));
+        assert!(table.set_video_property(id, PROP_VIDEO_POSTER_ASSET_ID, BorrowedValue::Asset("")));
+        assert_eq!(table.video(id).unwrap().poster_asset_id, u32::MAX);
     }
 }

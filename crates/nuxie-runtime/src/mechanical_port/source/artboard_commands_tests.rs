@@ -18289,10 +18289,52 @@ fn a_video_by_command_supports_live_sets_refuses_starting_sets_and_disposes_on_d
         assert_eq!(v.property_number(key("Video", "volume")), Some(0.25));
     });
 
-    // Starting attributes and asset properties on an existing Video are refused.
+    // Live dynamic source and poster rebinding and clearing (`""`) on an
+    // existing Video (UNIV-8051) preserve active reactive props and reset position.
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "assetId"),
+            value: CommandValue::Asset("twin".into()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "posterAssetId"),
+            value: CommandValue::Asset("twin".into()),
+        },
+    ])
+    .expect("live video asset and poster rebind apply");
+    video.with_downcast::<Video, _>(|v| {
+        assert_eq!(v.asset_id(), 2);
+        assert_eq!(v.poster_asset_id, 3);
+        assert!(v.has_poster());
+        assert_eq!(v.playback.source_generation(), 1);
+        assert_eq!(v.property_bool(key("Video", "muted")), Some(true));
+        assert_eq!(v.property_bool(key("Video", "loop")), Some(true));
+        assert_eq!(v.property_bool(key("Video", "paused")), Some(true));
+        assert_eq!(v.property_number(key("Video", "volume")), Some(0.25));
+    });
+    live.apply(&[
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "assetId"),
+            value: CommandValue::Asset(String::new()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(105),
+            property: key("Video", "posterAssetId"),
+            value: CommandValue::Asset(String::new()),
+        },
+    ])
+    .expect("empty source and poster clear without faulting");
+    video.with_downcast::<Video, _>(|v| {
+        assert!(!v.has_source());
+        assert!(!v.has_explicit_poster());
+        assert_ne!(v.playback.state(), PlaybackState::Failed);
+    });
+
+    // Starting attributes on an existing Video remain refused.
     for (prop_name, value) in [
-        ("assetId", CommandValue::Asset("twin".into())),
-        ("posterAssetId", CommandValue::Asset("twin".into())),
         ("autoplay", CommandValue::Unsigned(0)),
         ("priority", CommandValue::Unsigned(2)),
         ("audioPolicy", CommandValue::Unsigned(1)),

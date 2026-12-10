@@ -48,6 +48,10 @@ pub enum NodeKind {
     BoxShadow = 35,
     BoxGradient = 36,
     TextDecoration = 37,
+    PropertyTransition = 38,
+    LiveStep = 39,
+    LiveStepUnit = 40,
+    LiveFlight = 41,
 }
 
 impl NodeKind {
@@ -59,6 +63,10 @@ impl NodeKind {
             nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
             nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
             60002 => return Some(Self::TextDecoration),
+            60005 => return Some(Self::PropertyTransition),
+            62001 => return Some(Self::LiveStep),
+            62002 => return Some(Self::LiveStepUnit),
+            62003 => return Some(Self::LiveFlight),
             _ => {}
         }
         let def = nuxie_schema::definition_by_type_key(type_key)?;

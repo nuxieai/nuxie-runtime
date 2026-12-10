@@ -22,6 +22,20 @@ NuxStatus nux_product_file_import_configured(NuxRenderer *renderer,
                                              NuxFile **out_file,
                                              NuxCapiResult **out_result);
 
+/**
+ * Register or update caller-authenticated enveloped RSTB shader bytes by name
+ * directly on `file` with trusted native Metal MSL provenance used by
+ * published product experiences.
+ *
+ * Pointer, lifetime, and status semantics are identical to
+ * nux_file_register_shader. Works identically whether called before or after
+ * nux_file_register_script.
+ */
+NuxStatus nux_product_file_register_shader(NuxFile *file,
+                                           NuxStringView name,
+                                           const uint8_t *bytes,
+                                           size_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -18,5 +18,8 @@ enum ProductExtensionConsumer {
         if let result {
             _ = nux_capi_result_free(result)
         }
+        let name = NuxStringView(data: nil, len: 0)
+        let registerStatus = nux_product_file_register_shader(nil, name, nil, 0)
+        precondition(registerStatus != NUX_STATUS_OK.rawValue)
     }
 }

@@ -66,6 +66,56 @@ impl ScriptedFile {
         program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
         log_sink: Option<nuxie_scripting::vm::ScriptingLogSink>,
     ) -> Result<Self> {
+        Self::attach_to_file_inner(
+            file,
+            extension,
+            execution_limits,
+            program_adapter,
+            log_sink,
+            HashMap::new(),
+        )
+    }
+
+    /// Attach a bounded `ScriptVm` and host extension to an existing native
+    /// `File`, pre-authorizing exact trusted native shader payloads before
+    /// synchronizing already-registered scripts and shaders into the VM.
+    ///
+    /// # Safety
+    /// Every payload yielded by `trusted_native_shader_payloads` must have been
+    /// produced by the product's trusted shader compiler/exporter and be valid
+    /// for native Metal MSL / Android Vulkan SPIR-V passthrough.
+    pub unsafe fn attach_to_file_with_trusted_native_shaders<'a>(
+        file: RuntimeFileHandle,
+        extension: Arc<dyn ScriptHostExtension>,
+        execution_limits: ScriptExecutionLimits,
+        program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
+        log_sink: Option<nuxie_scripting::vm::ScriptingLogSink>,
+        trusted_native_shader_payloads: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        let mut shader_authorities = HashMap::new();
+        for payload in trusted_native_shader_payloads {
+            if let Some(proof) = mint_shader_provenance(true, "ShaderAsset", Some(payload)) {
+                shader_authorities.insert(Arc::<[u8]>::from(payload), proof);
+            }
+        }
+        Self::attach_to_file_inner(
+            file,
+            extension,
+            execution_limits,
+            program_adapter,
+            log_sink,
+            shader_authorities,
+        )
+    }
+
+    fn attach_to_file_inner(
+        file: RuntimeFileHandle,
+        extension: Arc<dyn ScriptHostExtension>,
+        execution_limits: ScriptExecutionLimits,
+        program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
+        log_sink: Option<nuxie_scripting::vm::ScriptingLogSink>,
+        shader_authorities: HashMap<Arc<[u8]>, GpuCanvasShaderProvenance>,
+    ) -> Result<Self> {
         execution_limits
             .validate()
             .context("invalid script execution limits")?;
@@ -95,7 +145,7 @@ impl ScriptedFile {
         let host = extension.install(&vm)?;
         let installed = Rc::new(InstalledScripts {
             host,
-            shader_authorities: RefCell::new(HashMap::new()),
+            shader_authorities: RefCell::new(shader_authorities),
             vm,
             program_adapter,
         });
@@ -2600,6 +2650,61 @@ return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
             read_module_field("util_b", "val"),
             94,
             "deferred replacement util_b v2 must observe mod_d populated from mod_e -> mod_m -> mod_f"
+        );
+    }
+
+    #[cfg(any(feature = "ore-metal-authored-msl", feature = "android-authored-wgsl"))]
+    #[test]
+    fn attach_to_file_with_trusted_native_shaders_mints_provenance_for_pre_registered_shaders() {
+        fn minimal_rstb_envelope(source: &[u8]) -> Vec<u8> {
+            let mut payload = vec![0];
+            payload.extend_from_slice(&0x5253_5442u32.to_le_bytes());
+            payload.extend_from_slice(&4u16.to_le_bytes());
+            payload.extend_from_slice(&[1, 0, 2]);
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&(source.len() as u32).to_le_bytes());
+            payload.extend_from_slice(source);
+            payload
+        }
+
+        let mut factory =
+            nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
+        let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
+        let shader_a = minimal_rstb_envelope(b"shader_a");
+        let shader_b = minimal_rstb_envelope(b"shader_b");
+        file.with_file_mut(|inner| {
+            // SAFETY: test-owned synthetic RSTB envelopes.
+            unsafe {
+                inner
+                    .register_shader_with_host_authorization("a.wgsl", &shader_a)
+                    .expect("register shader a");
+                inner
+                    .register_shader_with_host_authorization("b.wgsl", &shader_b)
+                    .expect("register shader b");
+            }
+        });
+
+        // SAFETY: test asserts synthetic provenance for `shader_a` only.
+        let scripted = unsafe {
+            ScriptedFile::attach_to_file_with_trusted_native_shaders(
+                file.clone(),
+                Arc::new(NoopScriptHostExtension),
+                ScriptExecutionLimits::new(),
+                None,
+                None,
+                [shader_a.as_slice()],
+            )
+        }
+        .expect("attach with trusted native shader");
+
+        let authorities = scripted.installed.shader_authorities.borrow();
+        assert!(
+            authorities.contains_key(shader_a.as_slice()),
+            "pre-authorized shader payload must receive provenance before sync"
+        );
+        assert!(
+            !authorities.contains_key(shader_b.as_slice()),
+            "non-authorized shader payload must remain without provenance"
         );
     }
 }

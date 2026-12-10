@@ -3292,9 +3292,10 @@ NuxStatus nux_file_register_image(struct NuxFile *file,
 /**
  * Register or update caller-authenticated enveloped Luau script bytecode by
  * name directly on `file`. Lazily attaches a bounded scripting VM with no host
- * command module and no native shader provenance if `file` does not already
- * have one. Register scripts before creating artboard instances or players
- * from `file` so the scripting VM is attached to those instances.
+ * command module if `file` does not already have one, preserving any trusted
+ * native shader provenance registered beforehand. Register scripts before
+ * creating artboard instances or players from `file` so the scripting VM is
+ * attached to those instances.
  *
  * This function performs no package/signature authentication; choosing this
  * explicit registration path is the caller's trust assertion for `bytes`.
@@ -3316,6 +3317,29 @@ NuxStatus nux_file_register_shader(struct NuxFile *file,
                                    struct NuxStringView name,
                                    const uint8_t *bytes,
                                    size_t len);
+
+#if ((defined(NUX_CAPI_ANDROID_VULKAN) && defined(NUX_CAPI_ANDROID_AUTHORED_WGSL)) && defined(NUX_CAPI_ANDROID_AUTHORED_WGSL))
+/**
+ * Register or update caller-authenticated enveloped RSTB shader bytes by name
+ * directly on `file` with trusted WGSL-exporter provenance for native Android
+ * Vulkan SPIR-V execution.
+ *
+ * This function performs no package or signature verification. The Android
+ * caller must verify the signed release envelope before selecting this
+ * entrypoint, and must establish that the shader payload came from the trusted
+ * exporter. Works identically whether called before or after
+ * [`super::nux_file_register_script`].
+ *
+ * # Safety
+ *
+ * The pointers and lengths must satisfy the same contract as
+ * [`super::nux_file_register_shader`].
+ */
+NuxStatus nux_file_register_shader_with_trusted_wgsl(struct NuxFile *file,
+                                                     struct NuxStringView name,
+                                                     const uint8_t *bytes,
+                                                     size_t len);
+#endif
 
 /**
  * Register or update a video asset by name directly on `file`.

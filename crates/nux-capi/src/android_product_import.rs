@@ -5,7 +5,9 @@
 //! remain product-neutral and cannot assert trusted-exporter provenance.
 
 #[cfg(feature = "android-authored-wgsl")]
-use super::{NuxAndroidVulkanRenderer, NuxCapiResult, NuxFile, NuxFileImportConfig, NuxStatus};
+use super::{
+    NuxAndroidVulkanRenderer, NuxCapiResult, NuxFile, NuxFileImportConfig, NuxStatus, NuxStringView,
+};
 
 /// Import caller-authenticated product bytes after enabling the authored-data
 /// converter format and trusted WGSL-exporter authority.
@@ -41,6 +43,33 @@ pub unsafe extern "C" fn nux_file_import_android_vulkan_with_trusted_wgsl(
             Some(nuxie_project_data_scripting::ProjectDataScriptProgramAdapter::shared()),
         )
     }
+}
+
+/// Register or update caller-authenticated enveloped RSTB shader bytes by name
+/// directly on `file` with trusted WGSL-exporter provenance for native Android
+/// Vulkan SPIR-V execution.
+///
+/// This function performs no package or signature verification. The Android
+/// caller must verify the signed release envelope before selecting this
+/// entrypoint, and must establish that the shader payload came from the trusted
+/// exporter. Works identically whether called before or after
+/// [`super::nux_file_register_script`].
+///
+/// # Safety
+///
+/// The pointers and lengths must satisfy the same contract as
+/// [`super::nux_file_register_shader`].
+#[unsafe(no_mangle)]
+#[cfg(feature = "android-authored-wgsl")]
+pub unsafe extern "C" fn nux_file_register_shader_with_trusted_wgsl(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+) -> NuxStatus {
+    super::ffi_guard(NuxStatus::RuntimeError, || unsafe {
+        super::register_shader_with_authority_unguarded(file, name, bytes, len, true)
+    })
 }
 
 #[cfg(all(test, feature = "android-authored-wgsl"))]
@@ -426,5 +455,331 @@ end
             "the exact artboard constructor must initialize the trusted scripted drawable"
         );
         assert_eq!(product_shader_count, 1);
+    }
+
+    #[derive(Clone, Copy)]
+    enum EmptySurfaceShaderMode {
+        TrustedBeforeScript,
+        TrustedAfterScript,
+        PortableBeforeScript,
+        PortableAfterScript,
+        TrustedOverwrittenByPortableBeforeScript,
+        TrustedBeforeFailedScriptThenValidScript,
+    }
+
+    struct MountOnceDriver {
+        commands: Option<Vec<u8>>,
+        applied_status: Option<NuxStatus>,
+        applied_refusal: Option<u32>,
+        applied_reason: String,
+    }
+
+    unsafe extern "C" fn mount_once_drive(
+        context: *mut std::ffi::c_void,
+        round: *const crate::NuxPlayerDriverRound,
+        writer: *mut crate::NuxSceneWriter,
+    ) -> NuxStatus {
+        let driver = unsafe { &mut *context.cast::<MountOnceDriver>() };
+        if unsafe { (*round).index } != 0 {
+            return NuxStatus::Ok;
+        }
+        let Some(bytes) = driver.commands.take() else {
+            return NuxStatus::Ok;
+        };
+        let target = crate::NuxSceneObject {
+            struct_size: u32::try_from(std::mem::size_of::<crate::NuxSceneObject>())
+                .expect("NuxSceneObject size fits in u32"),
+            local_id: 0,
+            path: ptr::null(),
+            path_len: 0,
+            row_keys: ptr::null(),
+            row_key_count: 0,
+            object_kind: crate::NUX_SCENE_COMMAND_OBJECT_LOADED,
+            created_id: 0,
+        };
+        let mut outcome = crate::NuxSceneCommandOutcome {
+            struct_size: u32::try_from(std::mem::size_of::<crate::NuxSceneCommandOutcome>())
+                .expect("NuxSceneCommandOutcome size fits in u32"),
+            refusal: u32::MAX,
+            problem: 0,
+            has_command_index: false,
+            command_index: 0,
+            has_byte_offset: false,
+            byte_offset: 0,
+            reason: NuxStringView::default(),
+            revision: 0,
+            rebuilt: false,
+            created: ptr::null(),
+            created_count: 0,
+            dropped: ptr::null(),
+            dropped_count: 0,
+            moved: ptr::null(),
+            moved_count: 0,
+            played: ptr::null(),
+            played_count: 0,
+            ended: ptr::null(),
+            ended_count: 0,
+        };
+        let status = unsafe {
+            crate::nux_scene_writer_apply_commands(
+                writer,
+                &target,
+                bytes.as_ptr(),
+                bytes.len(),
+                &raw mut outcome,
+            )
+        };
+        driver.applied_status = Some(status);
+        driver.applied_refusal = Some(outcome.refusal);
+        if !outcome.reason.data.is_null() && outcome.reason.len > 0 {
+            let slice = unsafe {
+                std::slice::from_raw_parts(outcome.reason.data.cast::<u8>(), outcome.reason.len)
+            };
+            driver.applied_reason = String::from_utf8_lossy(slice).into_owned();
+        }
+        NuxStatus::Ok
+    }
+
+    fn run_empty_surface_shader_probe(mode: EmptySurfaceShaderMode) -> (bool, usize) {
+        use nuxie_runtime::page_player::command_buffer::encode_commands;
+        use nuxie_runtime::page_player::{Command, CommandValue, ObjectRef};
+
+        let shader = shader_payload();
+        let mut script = vec![0];
+        script.extend(compile_luau(SCRIPT));
+        let broken_script = [0u8, 0xff, 0xfe, 0xfd];
+
+        let shader_count = Rc::new(Cell::new(0));
+        let mut factory = PersistentFactory::new(ShaderProbeFactory {
+            inner: RecordingFactory::new(),
+            shader_count: Rc::clone(&shader_count),
+            gpu: runtime_test_support::recording_gpu::RecordingGpu::new(),
+        });
+        let raw_file = crate::create_empty_file_with_factory(
+            32.0,
+            24.0,
+            &mut factory,
+            crate::RendererDomainBinding::Callbacks {
+                table: Arc::new(crate::NuxRenderCallbacks::default()),
+                factory: PersistentFactory::new(crate::CallbackFactory::new(
+                    crate::NuxRenderCallbacks::default(),
+                )),
+            },
+        )
+        .expect("empty surface file");
+        let handle = Box::into_raw(Box::new(raw_file));
+        crate::register_handle(handle, crate::HandleKind::File, std::thread::current().id());
+
+        let register_trusted = |file: *mut NuxFile| unsafe {
+            assert_eq!(
+                nux_file_register_shader_with_trusted_wgsl(
+                    file,
+                    string_view("scene"),
+                    shader.as_ptr(),
+                    shader.len(),
+                ),
+                NuxStatus::Ok
+            );
+        };
+        let register_portable = |file: *mut NuxFile| unsafe {
+            assert_eq!(
+                crate::nux_file_register_shader(
+                    file,
+                    string_view("scene"),
+                    shader.as_ptr(),
+                    shader.len(),
+                ),
+                NuxStatus::Ok
+            );
+        };
+        let register_script = |file: *mut NuxFile| unsafe {
+            assert_eq!(
+                crate::nux_file_register_script(
+                    file,
+                    string_view("ShaderProbe"),
+                    script.as_ptr(),
+                    script.len(),
+                ),
+                NuxStatus::Ok
+            );
+        };
+
+        match mode {
+            EmptySurfaceShaderMode::TrustedBeforeScript => {
+                register_trusted(handle);
+                register_script(handle);
+            }
+            EmptySurfaceShaderMode::TrustedAfterScript => {
+                register_script(handle);
+                register_trusted(handle);
+            }
+            EmptySurfaceShaderMode::PortableBeforeScript => {
+                register_portable(handle);
+                register_script(handle);
+            }
+            EmptySurfaceShaderMode::PortableAfterScript => {
+                register_script(handle);
+                register_portable(handle);
+            }
+            EmptySurfaceShaderMode::TrustedOverwrittenByPortableBeforeScript => {
+                register_trusted(handle);
+                register_portable(handle);
+                register_script(handle);
+            }
+            EmptySurfaceShaderMode::TrustedBeforeFailedScriptThenValidScript => {
+                register_trusted(handle);
+                assert_eq!(
+                    unsafe {
+                        crate::nux_file_register_script(
+                            handle,
+                            string_view("BrokenProbe"),
+                            broken_script.as_ptr(),
+                            broken_script.len(),
+                        )
+                    },
+                    NuxStatus::ImportError
+                );
+                register_script(handle);
+            }
+        }
+
+        let mut artboard = ptr::null_mut();
+        assert_eq!(
+            unsafe { crate::nux_artboard_instance_new(handle, 0, &raw mut artboard) },
+            NuxStatus::Ok
+        );
+        let mut player = ptr::null_mut();
+        assert_eq!(
+            unsafe { crate::nux_player_new_default(artboard, &raw mut player) },
+            NuxStatus::Ok
+        );
+
+        let kind = |name: &str| definition_by_name(name).expect("schema type").type_key.int;
+        let commands = [
+            Command::Create {
+                id: 1,
+                kind: kind("LayoutComponent"),
+                parent: Some(ObjectRef::Loaded(0)),
+                after: None,
+            },
+            Command::Create {
+                id: 2,
+                kind: kind("LayoutComponentStyle"),
+                parent: Some(ObjectRef::Id(1)),
+                after: None,
+            },
+            Command::Set {
+                object: ObjectRef::Id(1),
+                property: property_key("LayoutComponent", "styleId"),
+                value: CommandValue::Id(ObjectRef::Id(2)),
+            },
+            Command::Create {
+                id: 10,
+                kind: kind("ScriptedDrawable"),
+                parent: Some(ObjectRef::Id(1)),
+                after: Some(ObjectRef::Id(2)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(10),
+                property: property_key("ScriptedDrawable", "scriptAssetId"),
+                value: CommandValue::Asset("ShaderProbe".to_owned()),
+            },
+        ];
+        let mut driver = MountOnceDriver {
+            commands: Some(encode_commands(&commands).expect("encode ScriptedDrawable mount")),
+            applied_status: None,
+            applied_refusal: None,
+            applied_reason: String::new(),
+        };
+        let table = crate::NuxPlayerDriver {
+            struct_size: u32::try_from(std::mem::size_of::<crate::NuxPlayerDriver>())
+                .expect("NuxPlayerDriver size fits in u32"),
+            context: (&raw mut driver).cast(),
+            drive: Some(mount_once_drive),
+            release: None,
+        };
+        assert_eq!(
+            unsafe { crate::nux_player_driver_set(player, &table) },
+            NuxStatus::Ok
+        );
+        let input = crate::NuxPlayerStep {
+            elapsed_seconds: 0.0,
+            ..crate::NuxPlayerStep::default()
+        };
+        let mut step_result = ptr::null_mut();
+        assert_eq!(
+            unsafe { crate::nux_player_step(player, &input, &raw mut step_result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            unsafe { crate::nux_player_step_result_free(step_result) },
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            driver.applied_status,
+            Some(NuxStatus::Ok),
+            "command batch failed: refusal={:?} reason={}",
+            driver.applied_refusal,
+            driver.applied_reason
+        );
+        assert_eq!(
+            driver.applied_refusal,
+            Some(crate::NUX_SCENE_COMMAND_REFUSAL_NONE),
+            "command batch refused: {}",
+            driver.applied_reason
+        );
+        assert_eq!(
+            unsafe { crate::nux_player_driver_clear(player) },
+            NuxStatus::Ok
+        );
+
+        let initialized = {
+            let ab = unsafe { &*artboard };
+            let instance = ab.occurrence.instance.borrow();
+            (0..instance.object_count())
+                .filter_map(|index| instance.object_handle(index))
+                .filter_map(|object| {
+                    object.with_downcast::<ScriptedDrawable, _>(|drawable| {
+                        drawable.scripted.self_ref() != 0
+                    })
+                })
+                .any(|initialized| initialized)
+        };
+        assert_eq!(unsafe { crate::nux_player_free(player) }, NuxStatus::Ok);
+        assert_eq!(
+            unsafe { crate::nux_artboard_instance_free(artboard) },
+            NuxStatus::Ok
+        );
+        assert_eq!(unsafe { crate::nux_file_free(handle) }, NuxStatus::Ok);
+        (initialized, shader_count.get())
+    }
+
+    #[test]
+    fn empty_surface_only_trusted_wgsl_registration_builds_the_pinned_gpu_canvas_pipeline() {
+        for mode in [
+            EmptySurfaceShaderMode::TrustedBeforeScript,
+            EmptySurfaceShaderMode::TrustedAfterScript,
+            EmptySurfaceShaderMode::TrustedBeforeFailedScriptThenValidScript,
+        ] {
+            let (initialized, shader_count) = run_empty_surface_shader_probe(mode);
+            assert!(
+                initialized,
+                "trusted empty-surface WGSL shader registration must initialize ScriptedDrawable"
+            );
+            assert_eq!(shader_count, 1);
+        }
+
+        for mode in [
+            EmptySurfaceShaderMode::PortableBeforeScript,
+            EmptySurfaceShaderMode::PortableAfterScript,
+            EmptySurfaceShaderMode::TrustedOverwrittenByPortableBeforeScript,
+        ] {
+            let (initialized, shader_count) = run_empty_surface_shader_probe(mode);
+            assert!(
+                !initialized,
+                "portable shader registration must not mint Android Vulkan SPIR-V provenance"
+            );
+            assert_eq!(shader_count, 0);
+        }
     }
 }

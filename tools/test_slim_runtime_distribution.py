@@ -96,6 +96,7 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         header = (extension_root / "include/nux_product_extension.h").read_text()
         self.assertIn('#include "nux_capi_apple.h"', header)
         self.assertIn("nux_product_file_import_configured", header)
+        self.assertIn("nux_product_file_register_shader", header)
         for smoke in ("capi_lifetime.swift", "capi_metal_smoke.swift"):
             source = (REPO_ROOT / "crates/nux-capi/smoke" / smoke).read_text()
             self.assertIn("import NuxieRuntimeC", source)
@@ -108,7 +109,8 @@ class SlimRuntimeSourceTests(unittest.TestCase):
         )
         self.assertEqual(
             (extension_root / manifests[0]).read_text(),
-            "nux_product_file_import_configured\n",
+            "nux_product_file_import_configured\n"
+            "nux_product_file_register_shader\n",
         )
 
         verifier = (REPO_ROOT / "tools/verify-nux-capi-xcframeworks.sh").read_text()

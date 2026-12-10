@@ -54,7 +54,9 @@ mod android_product_import;
     feature = "scripting",
     feature = "android-authored-wgsl"
 ))]
-pub use android_product_import::nux_file_import_android_vulkan_with_trusted_wgsl;
+pub use android_product_import::{
+    nux_file_import_android_vulkan_with_trusted_wgsl, nux_file_register_shader_with_trusted_wgsl,
+};
 
 #[cfg(any(
     all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
@@ -256,6 +258,8 @@ pub struct NuxFile {
     view_model_catalog: Arc<NuxViewModelCatalog>,
     #[cfg(feature = "scripting")]
     scripted: Option<Rc<nuxie::ScriptedFile>>,
+    #[cfg(feature = "scripting")]
+    pending_native_shader_payloads: HashMap<u32, Arc<[u8]>>,
     owner_thread: ThreadId,
     data_binding_provenance: Arc<()>,
     renderer_domain: RendererDomainBinding,
@@ -2189,6 +2193,8 @@ fn import_callback_file(
         view_model_catalog,
         #[cfg(feature = "scripting")]
         scripted: None,
+        #[cfg(feature = "scripting")]
+        pending_native_shader_payloads: HashMap::new(),
         owner_thread: thread::current().id(),
         data_binding_provenance: Arc::new(()),
         renderer_domain: RendererDomainBinding::Callbacks { table, factory },
@@ -2267,6 +2273,8 @@ pub(crate) fn create_empty_file_with_factory(
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
         scripted: None,
+        #[cfg(feature = "scripting")]
+        pending_native_shader_payloads: HashMap::new(),
         owner_thread: thread::current().id(),
         data_binding_provenance: Arc::new(()),
         renderer_domain,
@@ -2296,6 +2304,8 @@ fn create_empty_callback_file(
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
         #[cfg(feature = "scripting")]
         scripted: None,
+        #[cfg(feature = "scripting")]
+        pending_native_shader_payloads: HashMap::new(),
         owner_thread: thread::current().id(),
         data_binding_provenance: Arc::new(()),
         renderer_domain: RendererDomainBinding::Callbacks { table, factory },
@@ -2518,9 +2528,10 @@ pub unsafe extern "C" fn nux_file_register_video(
 
 /// Register or update caller-authenticated enveloped Luau script bytecode by
 /// name directly on `file`. Lazily attaches a bounded scripting VM with no host
-/// command module and no native shader provenance if `file` does not already
-/// have one. Register scripts before creating artboard instances or players
-/// from `file` so the scripting VM is attached to those instances.
+/// command module if `file` does not already have one, preserving any trusted
+/// native shader provenance registered beforehand. Register scripts before
+/// creating artboard instances or players from `file` so the scripting VM is
+/// attached to those instances.
 ///
 /// This function performs no package/signature authentication; choosing this
 /// explicit registration path is the caller's trust assertion for `bytes`.
@@ -2579,15 +2590,60 @@ pub unsafe extern "C" fn nux_file_register_script(
                             }
                         })
                         .map_err(map_asset_register_error)?;
-                    match nuxie::ScriptedFile::attach_to_file(
-                        file.file.clone(),
-                        Arc::new(nuxie::NoopScriptHostExtension),
-                        ScriptExecutionLimits::new(),
-                        None,
-                        None,
-                    ) {
+                    let attach_result = {
+                        #[cfg(any(
+                            feature = "apple-authored-msl",
+                            feature = "android-authored-wgsl"
+                        ))]
+                        {
+                            if file.pending_native_shader_payloads.is_empty() {
+                                nuxie::ScriptedFile::attach_to_file(
+                                    file.file.clone(),
+                                    Arc::new(nuxie::NoopScriptHostExtension),
+                                    ScriptExecutionLimits::new(),
+                                    None,
+                                    None,
+                                )
+                            } else {
+                                // SAFETY: every payload in `pending_native_shader_payloads`
+                                // was recorded by an explicit trusted native-shader
+                                // registration entrypoint on this file.
+                                unsafe {
+                                    nuxie::ScriptedFile::attach_to_file_with_trusted_native_shaders(
+                                        file.file.clone(),
+                                        Arc::new(nuxie::NoopScriptHostExtension),
+                                        ScriptExecutionLimits::new(),
+                                        None,
+                                        None,
+                                        file.pending_native_shader_payloads
+                                            .values()
+                                            .map(AsRef::as_ref),
+                                    )
+                                }
+                            }
+                        }
+                        #[cfg(not(any(
+                            feature = "apple-authored-msl",
+                            feature = "android-authored-wgsl"
+                        )))]
+                        {
+                            nuxie::ScriptedFile::attach_to_file(
+                                file.file.clone(),
+                                Arc::new(nuxie::NoopScriptHostExtension),
+                                ScriptExecutionLimits::new(),
+                                None,
+                                None,
+                            )
+                        }
+                    };
+                    match attach_result {
                         Ok(scripted) => {
                             file.scripted = Some(Rc::new(scripted));
+                            #[cfg(any(
+                                feature = "apple-authored-msl",
+                                feature = "android-authored-wgsl"
+                            ))]
+                            file.pending_native_shader_payloads.clear();
                             (index, is_new)
                         }
                         Err(_) => {
@@ -2619,6 +2675,85 @@ pub unsafe extern "C" fn nux_file_register_script(
     })
 }
 
+pub(crate) unsafe fn register_shader_with_authority_unguarded(
+    file: *mut NuxFile,
+    name: NuxStringView,
+    bytes: *const u8,
+    len: usize,
+    authorize_native_shader: bool,
+) -> NuxStatus {
+    let _file_call = enter_status_handle!(file, HandleKind::File);
+    let Some(file) = (unsafe { file.as_mut() }) else {
+        return NuxStatus::NullArgument;
+    };
+    if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
+        return status;
+    }
+    let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
+        Ok(bytes) => bytes,
+        Err(status) => return status,
+    };
+    match with_utf8_view(name, |name| {
+        #[cfg(not(all(
+            feature = "scripting",
+            any(feature = "apple-authored-msl", feature = "android-authored-wgsl")
+        )))]
+        if authorize_native_shader {
+            let _ = (file, name, bytes);
+            return Err(NuxStatus::ImportError);
+        }
+        let (index, is_new) = file
+            .file
+            .with_file_mut(|inner| {
+                // SAFETY: choosing this explicit shader registration entrypoint
+                // is the caller's trust assertion for these exact enveloped RSTB
+                // bytes; native Metal/Vulkan provenance is gated separately by
+                // `authorize_native_shader`.
+                unsafe { inner.register_shader_with_host_authorization(name, bytes) }
+            })
+            .map_err(map_asset_register_error)?;
+        if is_new {
+            file.metadata.assets.push(FileAssetMetadata {
+                ordinal: index as usize,
+                kind: NUX_FILE_ASSET_KIND_SHADER,
+                authored_id: Some(index),
+                name: name.as_bytes().to_vec().into_boxed_slice(),
+                file_extension: b"rstb".to_vec().into_boxed_slice(),
+                is_embedded: true,
+                has_contents_record: true,
+                required_provider_flags: 0,
+            });
+        }
+        #[cfg(all(
+            feature = "scripting",
+            any(feature = "apple-authored-msl", feature = "android-authored-wgsl")
+        ))]
+        if authorize_native_shader {
+            if let Some(scripted) = file.scripted.as_ref() {
+                // SAFETY: caller selected an explicit trusted native-shader
+                // registration entrypoint asserting exporter provenance for
+                // these exact bytes.
+                unsafe { scripted.authorize_native_shader_bytes(bytes) };
+                scripted.sync_shader_asset(index);
+            } else {
+                file.pending_native_shader_payloads
+                    .insert(index, Arc::from(bytes));
+            }
+            return Ok(());
+        } else {
+            file.pending_native_shader_payloads.remove(&index);
+        }
+        #[cfg(feature = "scripting")]
+        if let Some(scripted) = file.scripted.as_ref() {
+            scripted.sync_shader_asset(index);
+        }
+        Ok(())
+    }) {
+        Ok(Ok(())) => NuxStatus::Ok,
+        Ok(Err(status)) | Err(status) => status,
+    }
+}
+
 /// Register or update caller-authenticated enveloped RSTB shader bytes by name
 /// directly on `file`. Portable shader profiles (WebGPU/WebGL2) decode safely
 /// without native shader provenance; this entrypoint never mints trusted native
@@ -2630,49 +2765,8 @@ pub unsafe extern "C" fn nux_file_register_shader(
     bytes: *const u8,
     len: usize,
 ) -> NuxStatus {
-    ffi_guard(NuxStatus::RuntimeError, || {
-        let _file_call = enter_status_handle!(file, HandleKind::File);
-        let Some(file) = (unsafe { file.as_mut() }) else {
-            return NuxStatus::NullArgument;
-        };
-        if let Err(status) = check_renderer_domain_current(&file.renderer_domain) {
-            return status;
-        }
-        let bytes = match unsafe { borrowed_byte_slice(bytes, len) } {
-            Ok(bytes) => bytes,
-            Err(status) => return status,
-        };
-        match with_utf8_view(name, |name| {
-            let (index, is_new) = file
-                .file
-                .with_file_mut(|inner| {
-                    // SAFETY: choosing this explicit shader registration entrypoint
-                    // is the caller's trust assertion for these exact enveloped RSTB
-                    // bytes; native Metal/Vulkan provenance is not minted here.
-                    unsafe { inner.register_shader_with_host_authorization(name, bytes) }
-                })
-                .map_err(map_asset_register_error)?;
-            if is_new {
-                file.metadata.assets.push(FileAssetMetadata {
-                    ordinal: index as usize,
-                    kind: NUX_FILE_ASSET_KIND_SHADER,
-                    authored_id: Some(index),
-                    name: name.as_bytes().to_vec().into_boxed_slice(),
-                    file_extension: b"rstb".to_vec().into_boxed_slice(),
-                    is_embedded: true,
-                    has_contents_record: true,
-                    required_provider_flags: 0,
-                });
-            }
-            #[cfg(feature = "scripting")]
-            if let Some(scripted) = file.scripted.as_ref() {
-                scripted.sync_shader_asset(index);
-            }
-            Ok(())
-        }) {
-            Ok(Ok(())) => NuxStatus::Ok,
-            Ok(Err(status)) | Err(status) => status,
-        }
+    ffi_guard(NuxStatus::RuntimeError, || unsafe {
+        register_shader_with_authority_unguarded(file, name, bytes, len, false)
     })
 }
 
@@ -3247,6 +3341,8 @@ pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
                     view_model_catalog,
                     #[cfg(feature = "scripting")]
                     scripted: imported.scripted.map(Rc::new),
+                    #[cfg(feature = "scripting")]
+                    pending_native_shader_payloads: HashMap::new(),
                     owner_thread: thread::current().id(),
                     data_binding_provenance: Arc::new(()),
                     renderer_domain: RendererDomainBinding::Callbacks { table, factory },

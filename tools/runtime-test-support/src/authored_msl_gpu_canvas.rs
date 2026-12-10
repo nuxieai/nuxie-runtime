@@ -34,7 +34,7 @@ fragment float4 fragment_main(
 "#;
 
 pub const BINDING_MAP: &[u8] = &[
-    3, 1, 14, 0, 2, 0, 0, 0, 9, 0, 0, 0, // v3 header, two rows, no baked ids.
+    3, 2, 14, 0, 2, 0, 0, 0, 9, 0, 0, 0, // v3/allocator-v2 header, two rows, no baked ids.
     0, 0, 0, 2, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 2, 1, 0, // group 0, binding 0.
     2, 3, 0, 2, 2, 0xff, 0xff, 1, 0, 0xff, 0xff, 2, 1, 0, // group 2, binding 3.
 ];
@@ -260,7 +260,7 @@ fn supplemental_reflection(source: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn shader_payload() -> Vec<u8> {
+pub fn shader_payload() -> Vec<u8> {
     let source = source_container();
     let reflection = supplemental_reflection(&source);
     let variants = [(2_u8, source), (10, BINDING_MAP.to_vec())];
@@ -281,7 +281,7 @@ fn shader_payload() -> Vec<u8> {
         put_u32(&mut payload, offset);
         put_u32(&mut payload, u32::try_from(size).expect("small fixture"));
     }
-    payload.push(2);
+    payload.push(128); // SUPPLEMENTAL_REFLECTION_SECTION
     put_u16(
         &mut payload,
         u16::try_from(reflection.len()).expect("small fixture reflection"),
@@ -293,9 +293,14 @@ fn shader_payload() -> Vec<u8> {
     payload
 }
 
+pub fn script_payload() -> Vec<u8> {
+    let mut payload = vec![0];
+    payload.extend(compile_luau(SCRIPT));
+    payload
+}
+
 pub fn imported_file() -> Vec<u8> {
-    let mut script_payload = vec![0];
-    script_payload.extend(compile_luau(SCRIPT));
+    let script_payload = script_payload();
     let mut bytes = b"RIVE".to_vec();
     push_var_uint(&mut bytes, 7);
     push_var_uint(&mut bytes, 0);

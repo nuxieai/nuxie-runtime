@@ -712,6 +712,10 @@ def _dir_identities(path):
     return identities
 
 
+def _parts_is_prefix(prefix_parts, full_parts):
+    return len(prefix_parts) <= len(full_parts) and full_parts[: len(prefix_parts)] == prefix_parts
+
+
 def overlaps_homelab_receipts(candidate_root, *, repo_root, receipt_dir=None):
     """Return True if candidate_root overlaps repo_root/.nuxie or homelab receipts (including case aliases)."""
     repo_root = Path(repo_root)
@@ -722,7 +726,8 @@ def overlaps_homelab_receipts(candidate_root, *, repo_root, receipt_dir=None):
     if receipt_dir is not None:
         protected_dirs.append(Path(receipt_dir))
 
-    # Lexical check covers paths that do not exist yet.
+    # Lexical check covers paths that do not exist yet (case-folded on macOS for APFS/HFS+ aliases).
+    case_insensitive_host = sys.platform == "darwin"
     for protected in protected_dirs:
         protected_resolved = protected.resolve()
         if (
@@ -730,8 +735,13 @@ def overlaps_homelab_receipts(candidate_root, *, repo_root, receipt_dir=None):
             or candidate_resolved.is_relative_to(protected_resolved)
         ):
             return True
+        if case_insensitive_host:
+            cand_parts = tuple(part.lower() for part in candidate_resolved.parts)
+            prot_parts = tuple(part.lower() for part in protected_resolved.parts)
+            if _parts_is_prefix(prot_parts, cand_parts) or _parts_is_prefix(cand_parts, prot_parts):
+                return True
 
-    # Filesystem identity check (st_dev, st_ino) catches case-insensitive APFS aliases and symlinks/mounts.
+    # Filesystem identity check (st_dev, st_ino) catches case-insensitive mounts, APFS aliases, and symlinks/mounts.
     candidate_id = _dir_identity(candidate_resolved)
     candidate_ancestors = _dir_identities(candidate_resolved)
     protected_ancestors = _dir_identities(repo_root)
@@ -793,46 +803,29 @@ def _materialize_prebuilt_from_zip(archive_path, prebuilt_root):
             os.chmod(destination, 0o644)
 
 
-_DEFER_SIGNAL_DEPTH = 0
-_DEFER_SIGNAL_PENDING = []
-_DEFER_SIGNAL_PREVIOUS = {}
-
-
 @contextlib.contextmanager
 def _defer_termination_signals():
-    """Defer SIGTERM/SIGINT across atomic promotion and staging cleanup (reentrant on main thread)."""
-    global _DEFER_SIGNAL_DEPTH
+    """Defer SIGTERM/SIGINT across live-asset backup, promotion, rollback, and cleanup."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    if _DEFER_SIGNAL_DEPTH > 0:
-        _DEFER_SIGNAL_DEPTH += 1
-        try:
-            yield
-        finally:
-            _DEFER_SIGNAL_DEPTH -= 1
-        return
-
-    _DEFER_SIGNAL_PENDING.clear()
-    _DEFER_SIGNAL_PREVIOUS.clear()
+    pending = []
+    previous = {}
 
     def _record(signum, _frame):
-        _DEFER_SIGNAL_PENDING.append(signum)
+        pending.append(signum)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        _DEFER_SIGNAL_PREVIOUS[sig] = signal.getsignal(sig)
+        previous[sig] = signal.getsignal(sig)
         signal.signal(sig, _record)
-    _DEFER_SIGNAL_DEPTH = 1
     try:
         yield
     finally:
-        _DEFER_SIGNAL_DEPTH = 0
-        pending = list(_DEFER_SIGNAL_PENDING)
-        _DEFER_SIGNAL_PENDING.clear()
-        for sig, handler in list(_DEFER_SIGNAL_PREVIOUS.items()):
+        for sig, handler in previous.items():
             signal.signal(sig, handler)
-        _DEFER_SIGNAL_PREVIOUS.clear()
-        for sig in pending:
+        deferred = list(pending)
+        pending.clear()
+        for sig in deferred:
             os.kill(os.getpid(), sig)
 
 
@@ -864,6 +857,7 @@ def _publish_android_distribution_transaction(
     expected_hashes,
     report_path=None,
     report_sha256=None,
+    after_publish_cleanup=None,
 ):
     """Stage all 4 assets + build/{prebuilt,BUILD_INPUTS.json[,cross-host-report.json]} and promote atomically."""
     if (report_path is None) != (report_sha256 is None):
@@ -1011,7 +1005,11 @@ def _publish_android_distribution_transaction(
                         ) from publish_error
                     raise
                 finally:
-                    _cleanup()
+                    try:
+                        _cleanup()
+                    finally:
+                        if after_publish_cleanup is not None:
+                            after_publish_cleanup()
         finally:
             _cleanup()
 
@@ -1080,19 +1078,21 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                         f"local-first Android distribution artifact must be an ordinary file: {staged_artifact}"
                     )
                 local_hashes[name] = digest(staged_artifact)
-            with _defer_termination_signals():
-                try:
-                    _publish_android_distribution_transaction(
-                        output_root=output_root,
-                        products_dir=local_staging_root,
-                        expected_hashes=local_hashes,
-                        report_path=None,
-                        report_sha256=None,
-                    )
-                finally:
-                    if local_staging_root is not None and local_staging_root.exists():
-                        shutil.rmtree(local_staging_root, ignore_errors=True)
-                        local_staging_root = None
+            def _cleanup_local_staging():
+                nonlocal local_staging_root
+                target = local_staging_root
+                local_staging_root = None
+                if target is not None and target.exists():
+                    shutil.rmtree(target)
+
+            _publish_android_distribution_transaction(
+                output_root=output_root,
+                products_dir=local_staging_root,
+                expected_hashes=local_hashes,
+                report_path=None,
+                report_sha256=None,
+                after_publish_cleanup=_cleanup_local_staging,
+            )
             print(
                 f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
                 f"Metadata: {output_root / 'NuxieRuntimeAndroid.json'}\n"
@@ -1243,22 +1243,24 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
                 detail = (notes_result.stderr or notes_result.stdout).strip()
                 raise ValueError(f"caller-side Android release-notes rendering failed:\n{detail}")
 
-            with _defer_termination_signals():
-                try:
-                    _publish_android_distribution_transaction(
-                        output_root=output_root,
-                        products_dir=verify_products,
-                        expected_hashes=expected_hashes,
-                        report_path=report_path,
-                        report_sha256=report_sha256,
-                    )
-                finally:
-                    if verify_tmp is not None and verify_tmp.exists():
-                        shutil.rmtree(verify_tmp, ignore_errors=True)
-                        verify_tmp = None
+            def _cleanup_verify_tmp():
+                nonlocal verify_tmp
+                target = verify_tmp
+                verify_tmp = None
+                if target is not None and target.exists():
+                    shutil.rmtree(target)
+
+            _publish_android_distribution_transaction(
+                output_root=output_root,
+                products_dir=verify_products,
+                expected_hashes=expected_hashes,
+                report_path=report_path,
+                report_sha256=report_sha256,
+                after_publish_cleanup=_cleanup_verify_tmp,
+            )
         finally:
             if verify_tmp is not None and verify_tmp.exists():
-                shutil.rmtree(verify_tmp, ignore_errors=True)
+                shutil.rmtree(verify_tmp)
 
         print(
             f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"
@@ -1269,7 +1271,7 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
         return 0
     finally:
         if local_staging_root is not None and local_staging_root.exists():
-            shutil.rmtree(local_staging_root, ignore_errors=True)
+            shutil.rmtree(local_staging_root)
 
 
 def main():

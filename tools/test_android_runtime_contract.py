@@ -876,14 +876,16 @@ class CrossHostAndNestedVerificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ContractError, "must be separate from trusted homelab receipts"):
                     validate_cross_host_report(report_path, repo_root=repo, artifact_root=upper_homelab)
 
-            # Portable (st_dev, st_ino) identity overlap check (works on both case-sensitive Linux & APFS).
+            # Portable (st_dev, st_ino) identity overlap check (works on both case-sensitive Linux & APFS,
+            # without calling Path.resolve() inside the patched os.stat hook which recurses on Python 3.12).
             alias_dir = root / "aliased-homelab"
             alias_dir.mkdir()
+            expected_alias_str = os.path.normpath(str(alias_dir.resolve()))
             homelab_stat = os.stat(repo / ".nuxie/homelab")
             real_stat = os.stat
 
             def fake_stat(path, *args, **kwargs):
-                if pathlib.Path(path).resolve() == alias_dir.resolve():
+                if os.path.normpath(os.fspath(path)) == expected_alias_str:
                     return homelab_stat
                 return real_stat(path, *args, **kwargs)
 

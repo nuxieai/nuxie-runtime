@@ -20,7 +20,7 @@ pub mod text;
 pub mod transform;
 pub mod tree;
 
-pub use draw_order::{DrawOp, DrawOrder, DrawStats};
+pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats};
 pub use id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
     PathId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId, TextInputId,
@@ -46,7 +46,10 @@ pub use scene::{
 };
 pub use scroll::{DragEntry, ScrollAdvanceStats, ScrollDirection, ScrollEntry, ScrollTable};
 pub use semantics::{SemanticEntry, SemanticNodeSnapshot, SemanticsTable};
-pub use shape::{PaintKind, PaintOwner, PathKind, ShapeRebuildStats, ShapeTable, VertexKind};
+pub use shape::{
+    DashSpec, FeatherSpec, GradientSpec, PaintKind, PaintOwner, PathKind, ShapeRebuildStats,
+    ShapeTable, TrimSpec, VertexKind,
+};
 pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;
 pub use tree::{ChildIter, DirtyBits, NodeFlags, NodeKind, TreeTable};

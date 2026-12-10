@@ -198,6 +198,41 @@ impl LayoutTable {
         self.css_slot_value(id, keys::VISIBILITY) > 0.5
     }
 
+    /// Explicit CSS `z-index` when `zIndexKind != 0` (`None` means `auto`).
+    #[inline]
+    pub fn z_index(&self, id: BoxId) -> Option<i32> {
+        let kind = self.css_slot_value(id, keys::Z_INDEX_KIND) as u8;
+        if kind == 0 {
+            None
+        } else {
+            Some(self.css_slot_value(id, keys::Z_INDEX).round() as i32)
+        }
+    }
+
+    /// CSS `fadeOutside` mode (`0=in-screen, 1=outside-faded, 2=outside-own, 3=above-list`).
+    #[inline]
+    pub fn fade_outside(&self, id: BoxId) -> u8 {
+        self.css_slot_value(id, keys::FADE_OUTSIDE) as u8
+    }
+
+    /// CSS `aboveRank` tie-breaker for `fadeOutside == 3` elements.
+    #[inline]
+    pub fn above_rank(&self, id: BoxId) -> f32 {
+        self.css_slot_value(id, keys::ABOVE_RANK)
+    }
+
+    /// Build a rounded border-box `RawPath` expanded outward by `spread` (for `BoxShadow`).
+    pub fn build_box_path_with_spread(&self, id: BoxId, spread: f32, out: &mut RawPath) {
+        let rect = self.solved_rect(id);
+        let radii = self.box_radii(id);
+        out.rewind();
+        add_rounded_rect(
+            out,
+            Aabb::new(-spread, -spread, rect.width + spread, rect.height + spread),
+            radii,
+        );
+    }
+
     /// Allocate a 1:1 Taffy node for `node` with `role`, reusing freed slots.
     pub fn alloc_box(&mut self, node: NodeIdx, role: CssRole) -> BoxId {
         let tid = self

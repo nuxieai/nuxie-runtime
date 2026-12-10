@@ -1014,3 +1014,62 @@ fn differential_stage4_rig_bone_chain_and_points_path_parity() {
     assert_eq!(d_drawn.len(), 1);
     assert_eq!(d_drawn, l_drawn);
 }
+
+#[test]
+fn differential_parity1_gradient_feather_and_z_index() {
+    use nux_engine::shape::{
+        PROP_FEATHER_STRENGTH, PROP_GRADIENT_END_X, PROP_GRADIENT_END_Y, PROP_GRADIENT_START_X,
+        PROP_GRADIENT_START_Y, PROP_GRADIENT_STOP_COLOR, PROP_GRADIENT_STOP_POSITION,
+        PROP_PATH_HEIGHT, PROP_PATH_WIDTH, TYPE_FEATHER, TYPE_FILL, TYPE_GRADIENT_STOP,
+        TYPE_LINEAR_GRADIENT, TYPE_RECTANGLE,
+    };
+
+    let mut legacy = LegacyHarness::with_size(200.0, 200.0, false);
+    let mut dod = Scene::with_size(200.0, 200.0);
+
+    let mut b = NxcbBuilder::new();
+    b.create(1, TYPE_LAYOUT_COMPONENT, Some(ROOT_DOD), None)
+        .create(2, TYPE_LAYOUT_STYLE, Some(DodRef::Id(1)), None)
+        .set_id(DodRef::Id(1), PROP_LAYOUT_STYLE_ID, DodRef::Id(2))
+        .create(3, TYPE_SHAPE, Some(DodRef::Id(1)), None)
+        .create(4, TYPE_RECTANGLE, Some(DodRef::Id(3)), None)
+        .set_number(DodRef::Id(4), PROP_PATH_WIDTH, 80.0)
+        .set_number(DodRef::Id(4), PROP_PATH_HEIGHT, 40.0)
+        .create(5, TYPE_FILL, Some(DodRef::Id(3)), None)
+        .create(6, TYPE_LINEAR_GRADIENT, Some(DodRef::Id(5)), None)
+        .set_number(DodRef::Id(6), PROP_GRADIENT_START_X, 0.0)
+        .set_number(DodRef::Id(6), PROP_GRADIENT_START_Y, 0.0)
+        .set_number(DodRef::Id(6), PROP_GRADIENT_END_X, 80.0)
+        .set_number(DodRef::Id(6), PROP_GRADIENT_END_Y, 0.0)
+        .create(7, TYPE_GRADIENT_STOP, Some(DodRef::Id(6)), None)
+        .set_number(DodRef::Id(7), PROP_GRADIENT_STOP_POSITION, 0.0)
+        .set_color(DodRef::Id(7), PROP_GRADIENT_STOP_COLOR, 0xffff_0000)
+        .create(
+            8,
+            TYPE_GRADIENT_STOP,
+            Some(DodRef::Id(6)),
+            Some(DodRef::Id(7)),
+        )
+        .set_number(DodRef::Id(8), PROP_GRADIENT_STOP_POSITION, 1.0)
+        .set_color(DodRef::Id(8), PROP_GRADIENT_STOP_COLOR, 0xff00_00ff)
+        .create(9, TYPE_FEATHER, Some(DodRef::Id(5)), None)
+        .set_number(DodRef::Id(9), PROP_FEATHER_STRENGTH, 6.0);
+
+    let buf = b.finish();
+    legacy.apply_nxcb(&buf).expect("legacy parity1");
+    dod.apply_command_buffer(&buf).expect("dod parity1");
+    legacy.advance(0.0);
+    dod.advance(0.0);
+
+    let l_draw = legacy.draw_stream();
+    let mut factory = RecordingFactory::new();
+    let mut renderer = factory.make_renderer();
+    dod.draw(&mut renderer, &mut factory);
+    let d_draw = factory.canonical_recording().stream().to_owned();
+
+    assert!(l_draw.contains("feather=6") && d_draw.contains("feather=6"));
+    assert!(
+        l_draw.contains("shader=") && d_draw.contains("shader="),
+        "both engines must emit gradient shader:\ndod={d_draw}\nlegacy={l_draw}"
+    );
+}

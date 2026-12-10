@@ -919,6 +919,7 @@ impl Artboard {
             &creates,
             &motions,
             &tree,
+            whole,
         ) {
             Ok(ops) => ops,
             Err(error) => {
@@ -951,6 +952,7 @@ impl Artboard {
         creates: &[NewObject],
         motions: &artboard_motions::MotionPlan,
         tree: &TreeAfter,
+        whole: bool,
     ) -> Result<Vec<PlannedFlightOp>, BatchError> {
         if !commands
             .iter()
@@ -1122,6 +1124,9 @@ impl Artboard {
                             return Err(invalid("flight target is not flyable"));
                         }
                         for p in [element_place, Place::of(&from), Place::of(&to)] {
+                            if whole && !tree.layout_reaches(&p) {
+                                return Err(invalid("flight target is outside layout"));
+                            }
                             if !used_places.contains(&p) {
                                 used_places.push(p);
                             }

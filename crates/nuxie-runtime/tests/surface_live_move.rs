@@ -1611,3 +1611,354 @@ fn lifted_bounds_matches_exact_layout_box_for_aspect_fit_image() {
         assert_near(bounds.max_y, exp_max_y, 1.0, &format!("scale max_y t={t}"));
     }
 }
+
+/// 11. `check_flights` validates layout reachability on the planned tree before
+/// committing: a Layout-mode flight targeting an `Image` with a
+/// `LayoutParticipant` placed under a `Shape` (which layout does not traverse)
+/// is refused atomically with `InvalidFlight`, leaving the scene and any
+/// currently-active flight completely untouched.
+#[test]
+fn begin_flights_under_shape_outside_layout_is_refused_atomically() {
+    let mut fx = SurfaceHarness::new_with_images(400.0, 400.0, &[("photo", 200.0, 100.0)]);
+
+    // Start a valid active flight first so we can verify a refused redirect does not clear it.
+    let mut active = abs_box_commands(
+        100,
+        ObjectRef::Loaded(0),
+        None,
+        10.0,
+        20.0,
+        80.0,
+        40.0,
+        None,
+    );
+    active.extend(abs_box_commands(
+        200,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(100)),
+        180.0,
+        140.0,
+        80.0,
+        40.0,
+        None,
+    ));
+    active.extend(live_flight_commands(300, 1, 1));
+    active.push(Command::Set {
+        object: ObjectRef::Id(300),
+        property: RECORD_PROGRESS,
+        value: CommandValue::Number(0.5),
+    });
+    active.push(Command::BeginFlights {
+        flights: vec![SurfaceFlight {
+            record: ObjectRef::Id(300),
+            element: ObjectRef::Id(200),
+            from: ObjectRef::Id(100),
+            to: ObjectRef::Id(200),
+            anchor: ObjectRef::Id(200),
+            from_row_root: None,
+            to_row_root: None,
+        }],
+    });
+    fx.apply_and_step(active, 0.0);
+
+    let root = fx.board.native_handle();
+    let box_200 = fx.object(200);
+    let moves = LiveMoves::default();
+    assert!(
+        moves.lifted_bounds(&root, &box_200).is_some(),
+        "initial active flight must be lifted"
+    );
+    let before_objects = fx
+        .board
+        .native_handle()
+        .with_artboard(|b| b.objects().len());
+
+    // Submit a batch creating a Shape under a container box and an Image + LayoutParticipant
+    // under that Shape (outside layout traversal), then redirecting BeginFlights to it.
+    let mut bad = abs_box_commands(
+        350,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(200)),
+        0.0,
+        0.0,
+        200.0,
+        200.0,
+        None,
+    );
+    bad.extend([
+        Command::Create {
+            id: 400,
+            kind: kind("Shape"),
+            parent: Some(ObjectRef::Id(350)),
+            after: Some(ObjectRef::Id(352)),
+        },
+        Command::Create {
+            id: 410,
+            kind: kind("Image"),
+            parent: Some(ObjectRef::Id(400)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(410),
+            property: prop("Image", "assetId"),
+            value: CommandValue::Asset("photo".into()),
+        },
+        Command::Create {
+            id: 411,
+            kind: kind("LayoutParticipant"),
+            parent: Some(ObjectRef::Id(410)),
+            after: None,
+        },
+        Command::Create {
+            id: 412,
+            kind: kind("LayoutCssStyle"),
+            parent: Some(ObjectRef::Id(410)),
+            after: Some(ObjectRef::Id(411)),
+        },
+        Command::Set {
+            object: ObjectRef::Id(412),
+            property: prop("LayoutCssStyle", "widthKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(412),
+            property: prop("LayoutCssStyle", "width"),
+            value: CommandValue::Number(80.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(412),
+            property: prop("LayoutCssStyle", "heightKind"),
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(412),
+            property: prop("LayoutCssStyle", "height"),
+            value: CommandValue::Number(40.0),
+        },
+    ]);
+    bad.extend(live_flight_commands(420, 2, 1));
+    bad.push(Command::BeginFlights {
+        flights: vec![SurfaceFlight {
+            record: ObjectRef::Id(420),
+            element: ObjectRef::Id(410),
+            from: ObjectRef::Id(100),
+            to: ObjectRef::Id(410),
+            anchor: ObjectRef::Id(410),
+            from_row_root: None,
+            to_row_root: None,
+        }],
+    });
+
+    let err = fx.apply_expect_refusal(bad);
+    assert!(
+        matches!(
+            err,
+            CommandRefusal::Batch(ref batch)
+                if matches!(batch.problem, BatchProblem::InvalidFlight(_))
+        ),
+        "expected InvalidFlight refusal for Image under Shape, got {err:?}"
+    );
+    let after_objects = fx
+        .board
+        .native_handle()
+        .with_artboard(|b| b.objects().len());
+    assert_eq!(
+        after_objects, before_objects,
+        "refused out-of-layout BeginFlights batch must not mutate the scene"
+    );
+    assert!(
+        moves.lifted_bounds(&root, &box_200).is_some(),
+        "refused BeginFlights redirect must not clear the previously active flight"
+    );
+}
+
+/// 12. `LiveMoves::lifted_bounds` applies the lift transform directly to
+/// `Flying::box_matrix(When::Live)` without inverting the element's content
+/// transform, so a Layout-mode `Image` with singular `scaleX = 0` on a nonzero
+/// layout box still reports exact layout-box bounds at `t = 0`, `0.5`, and `1`.
+#[test]
+fn lifted_bounds_handles_singular_scale_zero_on_layout_mode_image() {
+    let mut fx = SurfaceHarness::new_with_images(400.0, 400.0, &[("photo", 200.0, 100.0)]);
+
+    let make_hosted_image = |base: u64,
+                             parent: ObjectRef,
+                             after: Option<ObjectRef>,
+                             left: f32,
+                             top: f32,
+                             width: f32,
+                             height: f32,
+                             scale_x: f32| {
+        vec![
+            Command::Create {
+                id: base,
+                kind: kind("Image"),
+                parent: Some(parent),
+                after,
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("Image", "assetId"),
+                value: CommandValue::Asset("photo".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("Image", "originX"),
+                value: CommandValue::Number(0.5),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("Image", "originY"),
+                value: CommandValue::Number(0.5),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("TransformComponent", "scaleX"),
+                value: CommandValue::Number(scale_x),
+            },
+            Command::Create {
+                id: base + 1,
+                kind: kind("LayoutParticipant"),
+                parent: Some(ObjectRef::Id(base)),
+                after: None,
+            },
+            Command::Create {
+                id: base + 2,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(base)),
+                after: Some(ObjectRef::Id(base + 1)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "position"),
+                value: CommandValue::Unsigned(2),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetLeftKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetLeft"),
+                value: CommandValue::Number(left),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetTopKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetTop"),
+                value: CommandValue::Number(top),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "width"),
+                value: CommandValue::Number(width),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "height"),
+                value: CommandValue::Number(height),
+            },
+        ]
+    };
+
+    let mut setup = abs_box_commands(10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 400.0, None);
+    setup.extend(make_hosted_image(
+        100,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        20.0,
+        30.0,
+        80.0,
+        80.0,
+        1.0,
+    ));
+    // Singular content transform (`scaleX = 0.0`) on a nonzero layout box (160x120).
+    setup.extend(make_hosted_image(
+        200,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(100)),
+        180.0,
+        150.0,
+        160.0,
+        120.0,
+        0.0,
+    ));
+    setup.extend(live_flight_commands(300, 1, 1)); // SizeMode::Layout
+    setup.push(Command::Set {
+        object: ObjectRef::Id(300),
+        property: RECORD_PROGRESS,
+        value: CommandValue::Number(0.0),
+    });
+    setup.push(Command::BeginFlights {
+        flights: vec![SurfaceFlight {
+            record: ObjectRef::Id(300),
+            element: ObjectRef::Id(200),
+            from: ObjectRef::Id(100),
+            to: ObjectRef::Id(200),
+            anchor: ObjectRef::Id(200),
+            from_row_root: None,
+            to_row_root: None,
+        }],
+    });
+    fx.apply_and_step(setup, 0.0);
+
+    let root = fx.board.native_handle();
+    let to_img = fx.object(200);
+    let moves = LiveMoves::default();
+
+    for (t, exp_min_x, exp_min_y, exp_max_x, exp_max_y) in [
+        (0.0f32, 20.0f32, 30.0f32, 100.0f32, 110.0f32),
+        (0.5, 100.0, 90.0, 220.0, 190.0),
+        (1.0, 180.0, 150.0, 340.0, 270.0),
+    ] {
+        fx.apply_and_step(
+            vec![Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_PROGRESS,
+                value: CommandValue::Number(t),
+            }],
+            0.0,
+        );
+        let bounds = moves
+            .lifted_bounds(&root, &to_img)
+            .expect("lifted_bounds must succeed even with singular scaleX = 0");
+        assert_near(
+            bounds.min_x,
+            exp_min_x,
+            1.0,
+            &format!("singular min_x t={t}"),
+        );
+        assert_near(
+            bounds.min_y,
+            exp_min_y,
+            1.0,
+            &format!("singular min_y t={t}"),
+        );
+        assert_near(
+            bounds.max_x,
+            exp_max_x,
+            1.0,
+            &format!("singular max_x t={t}"),
+        );
+        assert_near(
+            bounds.max_y,
+            exp_max_y,
+            1.0,
+            &format!("singular max_y t={t}"),
+        );
+    }
+}

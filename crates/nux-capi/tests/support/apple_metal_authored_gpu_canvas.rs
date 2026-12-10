@@ -264,13 +264,19 @@ enum EmptySurfaceRegistration {
     PortableShaderBeforeScript,
     PortableShaderAfterScript,
     TrustedOverwrittenByPortableBeforeScript,
+    TrustedOverwrittenByPortableSameBytesAfterScript,
+    TrustedSiblingPreservedAfterPortableSameBytesOverwrite,
+    TrustedPreservedAfterFailedPortableReplacement,
 }
 
 impl EmptySurfaceRegistration {
     fn expects_native_draw(self) -> bool {
         matches!(
             self,
-            Self::TrustedShaderBeforeScript | Self::TrustedShaderAfterScript
+            Self::TrustedShaderBeforeScript
+                | Self::TrustedShaderAfterScript
+                | Self::TrustedSiblingPreservedAfterPortableSameBytesOverwrite
+                | Self::TrustedPreservedAfterFailedPortableReplacement
         )
     }
 }
@@ -295,23 +301,25 @@ fn empty_surface_player(
     unsafe { assert_result(result, NuxStatus::Ok) };
     assert_eq!(status, NuxStatus::Ok);
 
-    let register_trusted = |file: *mut NuxFile| unsafe {
+    let register_trusted_named = |file: *mut NuxFile, name: &str| unsafe {
         assert_eq!(
             nux_file_register_shader_with_trusted_native_shaders(
                 file,
-                string_view("scene"),
+                string_view(name),
                 shader.as_ptr(),
                 shader.len(),
             ),
             NuxStatus::Ok
         );
     };
-    let register_portable = |file: *mut NuxFile| unsafe {
+    let register_portable_named = |file: *mut NuxFile, name: &str| unsafe {
         assert_eq!(
-            nux_file_register_shader(file, string_view("scene"), shader.as_ptr(), shader.len(),),
+            nux_file_register_shader(file, string_view(name), shader.as_ptr(), shader.len()),
             NuxStatus::Ok
         );
     };
+    let register_trusted = |file: *mut NuxFile| register_trusted_named(file, "scene");
+    let register_portable = |file: *mut NuxFile| register_portable_named(file, "scene");
     let register_script = |file: *mut NuxFile| unsafe {
         assert_eq!(
             nux_file_register_script(
@@ -323,6 +331,7 @@ fn empty_surface_player(
             NuxStatus::Ok
         );
     };
+    let bad_rstb = [0u8, b'N', b'O', b'P', b'E'];
 
     match mode {
         EmptySurfaceRegistration::TrustedShaderBeforeScript => {
@@ -345,6 +354,32 @@ fn empty_surface_player(
             register_trusted(file);
             register_portable(file);
             register_script(file);
+        }
+        EmptySurfaceRegistration::TrustedOverwrittenByPortableSameBytesAfterScript => {
+            register_trusted(file);
+            register_script(file);
+            register_portable(file);
+        }
+        EmptySurfaceRegistration::TrustedSiblingPreservedAfterPortableSameBytesOverwrite => {
+            register_trusted_named(file, "other");
+            register_trusted_named(file, "scene");
+            register_script(file);
+            register_portable_named(file, "other");
+        }
+        EmptySurfaceRegistration::TrustedPreservedAfterFailedPortableReplacement => {
+            register_trusted(file);
+            register_script(file);
+            assert_eq!(
+                unsafe {
+                    nux_file_register_shader(
+                        file,
+                        string_view("scene"),
+                        bad_rstb.as_ptr(),
+                        bad_rstb.len(),
+                    )
+                },
+                NuxStatus::ImportError
+            );
         }
     }
 
@@ -509,5 +544,26 @@ fn empty_surface_portable_shader_cannot_render_native_gpu_canvas() {
 fn empty_surface_portable_overwrite_clears_pending_native_shader_provenance() {
     render_empty_surface_two_frames(
         EmptySurfaceRegistration::TrustedOverwrittenByPortableBeforeScript,
+    );
+}
+
+#[test]
+fn empty_surface_portable_overwrite_after_script_clears_native_shader_provenance() {
+    render_empty_surface_two_frames(
+        EmptySurfaceRegistration::TrustedOverwrittenByPortableSameBytesAfterScript,
+    );
+}
+
+#[test]
+fn empty_surface_portable_overwrite_of_sibling_preserves_other_trusted_shader() {
+    render_empty_surface_two_frames(
+        EmptySurfaceRegistration::TrustedSiblingPreservedAfterPortableSameBytesOverwrite,
+    );
+}
+
+#[test]
+fn empty_surface_failed_portable_replacement_preserves_trusted_shader_provenance() {
+    render_empty_surface_two_frames(
+        EmptySurfaceRegistration::TrustedPreservedAfterFailedPortableReplacement,
     );
 }

@@ -2616,8 +2616,8 @@ pub unsafe extern "C" fn nux_file_register_script(
                                         None,
                                         None,
                                         file.pending_native_shader_payloads
-                                            .values()
-                                            .map(AsRef::as_ref),
+                                            .iter()
+                                            .map(|(&slot, payload)| (slot, payload.as_ref())),
                                     )
                                 }
                             }
@@ -2733,7 +2733,7 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
                 // SAFETY: caller selected an explicit trusted native-shader
                 // registration entrypoint asserting exporter provenance for
                 // these exact bytes.
-                unsafe { scripted.authorize_native_shader_bytes(bytes) };
+                unsafe { scripted.authorize_native_shader_asset(index, bytes) };
                 scripted.sync_shader_asset(index);
             } else {
                 file.pending_native_shader_payloads
@@ -2745,6 +2745,7 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
         }
         #[cfg(feature = "scripting")]
         if let Some(scripted) = file.scripted.as_ref() {
+            scripted.revoke_native_shader_asset(index);
             scripted.sync_shader_asset(index);
         }
         Ok(())

@@ -77,25 +77,32 @@ impl ScriptedFile {
     }
 
     /// Attach a bounded `ScriptVm` and host extension to an existing native
-    /// `File`, pre-authorizing exact trusted native shader payloads before
-    /// synchronizing already-registered scripts and shaders into the VM.
+    /// `File`, pre-authorizing exact trusted native shader registrations by
+    /// `(asset_index, payload)` before synchronizing already-registered scripts
+    /// and shaders into the VM.
     ///
     /// # Safety
-    /// Every payload yielded by `trusted_native_shader_payloads` must have been
-    /// produced by the product's trusted shader compiler/exporter and be valid
-    /// for native Metal MSL / Android Vulkan SPIR-V passthrough.
+    /// Every `(index, payload)` yielded by `trusted_native_shaders` must have
+    /// been produced by the product's trusted shader compiler/exporter and be
+    /// valid for native Metal MSL / Android Vulkan SPIR-V passthrough.
     pub unsafe fn attach_to_file_with_trusted_native_shaders<'a>(
         file: RuntimeFileHandle,
         extension: Arc<dyn ScriptHostExtension>,
         execution_limits: ScriptExecutionLimits,
         program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
         log_sink: Option<nuxie_scripting::vm::ScriptingLogSink>,
-        trusted_native_shader_payloads: impl IntoIterator<Item = &'a [u8]>,
+        trusted_native_shaders: impl IntoIterator<Item = (u32, &'a [u8])>,
     ) -> Result<Self> {
         let mut shader_authorities = HashMap::new();
-        for payload in trusted_native_shader_payloads {
+        for (index, payload) in trusted_native_shaders {
+            let Some(handle) = usize::try_from(index)
+                .ok()
+                .and_then(|slot| file.with_file(|inner| inner.assets().get(slot).cloned()))
+            else {
+                continue;
+            };
             if let Some(proof) = mint_shader_provenance(true, "ShaderAsset", Some(payload)) {
-                shader_authorities.insert(Arc::<[u8]>::from(payload), proof);
+                shader_authorities.insert(handle, (Arc::<[u8]>::from(payload), proof));
             }
         }
         Self::attach_to_file_inner(
@@ -114,7 +121,7 @@ impl ScriptedFile {
         execution_limits: ScriptExecutionLimits,
         program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
         log_sink: Option<nuxie_scripting::vm::ScriptingLogSink>,
-        shader_authorities: HashMap<Arc<[u8]>, GpuCanvasShaderProvenance>,
+        shader_authorities: HashMap<CoreHandle, (Arc<[u8]>, GpuCanvasShaderProvenance)>,
     ) -> Result<Self> {
         execution_limits
             .validate()
@@ -203,12 +210,53 @@ impl ScriptedFile {
     pub unsafe fn authorize_native_shader_bytes(&self, payload: &[u8]) {
         if let Some(proof) = mint_shader_provenance(true, "ShaderAsset", Some(payload)) {
             let owned: Arc<[u8]> = Arc::from(payload);
+            self.installed.vm.add_native_shader_authority(owned, proof);
+        }
+    }
+
+    /// Mint native shader compiler provenance for the exact `ShaderAsset`
+    /// registration at `index` and exact `payload` bytes on this file's VM.
+    ///
+    /// # Safety
+    /// The caller must have established that `payload` was produced by the
+    /// product's trusted shader compiler/exporter and is valid for native
+    /// Metal MSL / Android Vulkan SPIR-V passthrough.
+    pub unsafe fn authorize_native_shader_asset(&self, index: u32, payload: &[u8]) {
+        let Some(handle) = usize::try_from(index).ok().and_then(|slot| {
+            self.file
+                .with_file(|inner| inner.assets().get(slot).cloned())
+        }) else {
+            return;
+        };
+        if let Some(proof) = mint_shader_provenance(true, "ShaderAsset", Some(payload)) {
+            let owned: Arc<[u8]> = Arc::from(payload);
             self.installed
                 .shader_authorities
                 .borrow_mut()
-                .insert(owned.clone(), proof.clone());
-            self.installed.vm.add_native_shader_authority(owned, proof);
+                .insert(handle.clone(), (owned.clone(), proof.clone()));
+            self.installed
+                .vm
+                .set_native_shader_asset_authority(handle, owned, proof);
         }
+    }
+
+    /// Revoke any registration-scoped native shader provenance for the
+    /// `ShaderAsset` at `index`, without affecting other shader registrations
+    /// that happen to carry identical bytes.
+    pub fn revoke_native_shader_asset(&self, index: u32) {
+        let Some(handle) = usize::try_from(index).ok().and_then(|slot| {
+            self.file
+                .with_file(|inner| inner.assets().get(slot).cloned())
+        }) else {
+            return;
+        };
+        self.installed
+            .shader_authorities
+            .borrow_mut()
+            .remove(&handle);
+        self.installed
+            .vm
+            .revoke_native_shader_asset_authority(&handle);
     }
 
     fn sync_single_script_with_rollback(
@@ -307,6 +355,7 @@ impl ScriptedFile {
         let (index, is_new) = self
             .file
             .with_file_mut(|inner| inner.register_shader(name, bytes))?;
+        self.revoke_native_shader_asset(index);
         self.sync_shader_asset(index);
         Ok((index, is_new))
     }
@@ -331,7 +380,9 @@ impl ScriptedFile {
         })?;
         if authorize_native_shader {
             // SAFETY: caller asserted trusted native shader compiler provenance.
-            unsafe { self.authorize_native_shader_bytes(bytes) };
+            unsafe { self.authorize_native_shader_asset(index, bytes) };
+        } else {
+            self.revoke_native_shader_asset(index);
         }
         self.sync_shader_asset(index);
         Ok((index, is_new))
@@ -443,7 +494,7 @@ pub fn import_unsigned_scripted(
 struct InstalledScripts {
     // The host can own Lua values; release it before the concrete VM.
     host: Box<dyn ScriptHostExtensionInstance>,
-    shader_authorities: RefCell<HashMap<Arc<[u8]>, GpuCanvasShaderProvenance>>,
+    shader_authorities: RefCell<HashMap<CoreHandle, (Arc<[u8]>, GpuCanvasShaderProvenance)>>,
     vm: Rc<ScriptVm>,
     program_adapter: Option<Arc<dyn nuxie_runtime::ScriptProgramAdapter>>,
 }
@@ -490,7 +541,7 @@ impl FileAssetLoader for AdmittedCodeAssetLoader {
                     self.installed
                         .shader_authorities
                         .borrow_mut()
-                        .insert(Arc::from(bytes), proof);
+                        .insert(asset, (Arc::from(bytes), proof));
                 }
             }
             return true;
@@ -518,7 +569,7 @@ impl ScriptingVm for InstalledScripts {
         file: RuntimeFileWeakHandle,
     ) -> std::result::Result<(), ScriptError> {
         self.vm
-            .set_native_shader_authorities(self.shader_authorities.borrow().clone());
+            .set_native_shader_asset_authorities(self.shader_authorities.borrow().clone());
         ScriptingVm::install_native_file_assets(&*self.vm, file)
     }
     fn initialize_data_global(
@@ -2670,21 +2721,24 @@ return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
         let mut factory =
             nuxie_render_api::PersistentFactory::new(nuxie_render_api::RecordingFactory::new());
         let file = crate::new_empty_native(&mut factory, 64.0, 64.0, None).expect("empty file");
-        let shader_a = minimal_rstb_envelope(b"shader_a");
-        let shader_b = minimal_rstb_envelope(b"shader_b");
-        file.with_file_mut(|inner| {
+        let shader_bytes = minimal_rstb_envelope(b"shader_shared");
+        let (index_a, index_b) = file.with_file_mut(|inner| {
             // SAFETY: test-owned synthetic RSTB envelopes.
             unsafe {
-                inner
-                    .register_shader_with_host_authorization("a.wgsl", &shader_a)
+                let (index_a, _) = inner
+                    .register_shader_with_host_authorization("a.wgsl", &shader_bytes)
                     .expect("register shader a");
-                inner
-                    .register_shader_with_host_authorization("b.wgsl", &shader_b)
+                let (index_b, _) = inner
+                    .register_shader_with_host_authorization("b.wgsl", &shader_bytes)
                     .expect("register shader b");
+                (index_a, index_b)
             }
         });
+        let handle_a = file.with_file(|inner| inner.assets()[index_a as usize].clone());
+        let handle_b = file.with_file(|inner| inner.assets()[index_b as usize].clone());
 
-        // SAFETY: test asserts synthetic provenance for `shader_a` only.
+        // SAFETY: test asserts synthetic provenance for `index_a` only, even
+        // though `index_b` carries identical bytes.
         let scripted = unsafe {
             ScriptedFile::attach_to_file_with_trusted_native_shaders(
                 file.clone(),
@@ -2692,19 +2746,35 @@ return { val = (ok_f and f.val or 0) + (ok_m and m.val or 0) }
                 ScriptExecutionLimits::new(),
                 None,
                 None,
-                [shader_a.as_slice()],
+                [(index_a, shader_bytes.as_slice())],
             )
         }
         .expect("attach with trusted native shader");
 
+        {
+            let authorities = scripted.installed.shader_authorities.borrow();
+            assert!(
+                authorities.contains_key(&handle_a),
+                "pre-authorized shader handle must receive provenance before sync"
+            );
+            assert!(
+                !authorities.contains_key(&handle_b),
+                "sibling shader sharing identical bytes must not inherit provenance"
+            );
+        }
+
+        // Authorizing `index_b` and then revoking `index_a` must revoke only `handle_a`.
+        // SAFETY: test asserts synthetic provenance for `index_b`.
+        unsafe { scripted.authorize_native_shader_asset(index_b, &shader_bytes) };
+        scripted.revoke_native_shader_asset(index_a);
         let authorities = scripted.installed.shader_authorities.borrow();
         assert!(
-            authorities.contains_key(shader_a.as_slice()),
-            "pre-authorized shader payload must receive provenance before sync"
+            !authorities.contains_key(&handle_a),
+            "revoking index_a must clear handle_a provenance"
         );
         assert!(
-            !authorities.contains_key(shader_b.as_slice()),
-            "non-authorized shader payload must remain without provenance"
+            authorities.contains_key(&handle_b),
+            "revoking index_a must preserve sibling handle_b provenance"
         );
     }
 }

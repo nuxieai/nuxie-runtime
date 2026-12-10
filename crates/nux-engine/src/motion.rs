@@ -2001,6 +2001,71 @@ impl MotionTable {
         false
     }
 
+    /// Set a named state machine bool/number input across active state machines
+    /// (matching `NuxPlayerInputChange`). Returns `true` if any input matched.
+    pub fn set_input_by_name(&mut self, name: &str, value: BorrowedValue<'_>) -> bool {
+        let mut matched = false;
+        for m in &mut self.playing {
+            if !m.alive {
+                continue;
+            }
+            let PlayingKind::StateMachine {
+                def_idx, inputs, ..
+            } = &mut m.kind
+            else {
+                continue;
+            };
+            let Some(input_idx) = self
+                .state_machines
+                .get(*def_idx)
+                .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            else {
+                continue;
+            };
+            match (inputs.get_mut(input_idx), value) {
+                (Some(SmInputValue::Bool(b)), BorrowedValue::Bool(v)) => {
+                    *b = v;
+                    matched = true;
+                }
+                (Some(SmInputValue::Number(n)), BorrowedValue::Number(v)) => {
+                    *n = v;
+                    matched = true;
+                }
+                _ => {}
+            }
+        }
+        matched
+    }
+
+    /// Fire a named state machine trigger across active state machines.
+    /// Returns `true` if any trigger matched.
+    pub fn fire_trigger_by_name(&mut self, name: &str) -> bool {
+        let mut matched = false;
+        for m in &mut self.playing {
+            if !m.alive {
+                continue;
+            }
+            let PlayingKind::StateMachine {
+                def_idx, inputs, ..
+            } = &mut m.kind
+            else {
+                continue;
+            };
+            let Some(input_idx) = self
+                .state_machines
+                .get(*def_idx)
+                .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            else {
+                continue;
+            };
+            if let Some(SmInputValue::Trigger(fired)) = inputs.get_mut(input_idx) {
+                *fired = true;
+                matched = true;
+            }
+        }
+        matched
+    }
+
     /// Start a standalone damped-spring property transition (Magic Move flight).
     pub fn start_spring_transition(&mut self, transition: SpringTransition) {
         if let Some(existing) = self

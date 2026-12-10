@@ -181,6 +181,11 @@ impl LayoutTable {
     }
 
     #[inline]
+    pub fn mark_layout_dirty(&mut self) {
+        self.layout_dirty = true;
+    }
+
+    #[inline]
     pub fn solved_rect(&self, id: BoxId) -> LayoutRect {
         self.solved_rect
             .get(id.as_usize())

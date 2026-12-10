@@ -366,6 +366,12 @@ impl Scene {
         self.mark_all_text_leaves_dirty();
     }
 
+    /// Register a decoded font by both `asset_id` and `name` in [`TextTable`].
+    pub fn register_named_font(&mut self, asset_id: u32, name: impl Into<String>, font: FontRef) {
+        self.texts.register_named_font(asset_id, name, font);
+        self.mark_all_text_leaves_dirty();
+    }
+
     /// Set the default fallback font used when a `TextStyle`'s `font_asset_id` is unset.
     pub fn set_default_font(&mut self, font: FontRef) {
         self.texts.set_default_font(font);
@@ -377,14 +383,86 @@ impl Scene {
         self.media.register_image(asset_id, image);
     }
 
+    /// Register a decoded GPU `RenderImage` by both `asset_id` and `name` in
+    /// [`MediaTable`] (and as a named poster candidate in [`VideoTable`]).
+    pub fn register_named_image(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        image: Rc<dyn RenderImage>,
+    ) {
+        let name = name.into();
+        self.media
+            .register_named_image(asset_id, name.clone(), Rc::clone(&image));
+        self.videos.register_named_poster(asset_id, name, image);
+    }
+
     /// Register a `VideoAsset` metadata/bytes entry in [`VideoTable`].
     pub fn register_video_asset(&mut self, asset: VideoAssetEntry) {
         self.videos.register_asset(asset);
     }
 
+    /// Register a `VideoAsset` under an explicit `name` in [`VideoTable`].
+    pub fn register_named_video_asset(&mut self, name: impl Into<String>, asset: VideoAssetEntry) {
+        self.videos.register_named_asset(name, asset);
+    }
+
     /// Register a decoded poster image for `poster_asset_id` in [`VideoTable`].
     pub fn register_video_poster(&mut self, poster_asset_id: u32, image: Rc<dyn RenderImage>) {
         self.videos.register_poster(poster_asset_id, image);
+    }
+
+    /// Update the root artboard viewport dimensions `(width, height)` and mark layout dirty.
+    pub fn set_viewport_size(&mut self, width: f32, height: f32) {
+        let w = width.max(0.0);
+        let h = height.max(0.0);
+        let mut changed = false;
+        if let Some(slot) = self.transforms.width.get_mut(NodeIdx::ROOT.as_usize())
+            && slot.to_bits() != w.to_bits()
+        {
+            *slot = w;
+            changed = true;
+        }
+        if let Some(slot) = self.transforms.height.get_mut(NodeIdx::ROOT.as_usize())
+            && slot.to_bits() != h.to_bits()
+        {
+            *slot = h;
+            changed = true;
+        }
+        if changed {
+            self.tree.mark_dirty(NodeIdx::ROOT, DirtyBits::LAYOUT_STYLE);
+            self.layout.mark_layout_dirty();
+        }
+    }
+
+    /// Current root artboard viewport `(width, height)`.
+    pub fn viewport_size(&self) -> (f32, f32) {
+        let w = self
+            .transforms
+            .width
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        let h = self
+            .transforms
+            .height
+            .get(NodeIdx::ROOT.as_usize())
+            .copied()
+            .unwrap_or(0.0);
+        (w, h)
+    }
+
+    /// Solved content height of the root artboard box (falls back to viewport height).
+    pub fn content_height(&self) -> f32 {
+        let rect = self.layout.solved_content_rect(BoxId::ROOT);
+        if rect.height > 0.0 {
+            rect.height
+        } else {
+            self.layout
+                .solved_rect(BoxId::ROOT)
+                .height
+                .max(self.viewport_size().1)
+        }
     }
 
     /// Submit a decoded video frame texture from a platform decoder (`nuxie-video-host`).
@@ -607,6 +685,30 @@ impl Scene {
             return true;
         }
         self.apply_property(idx, property, BorrowedValue::Color(color))
+    }
+
+    /// Host driver write (`SceneWriter::set_unsigned`).
+    pub fn set_driver_unsigned(&mut self, target: ObjectRef, property: u16, value: u32) -> bool {
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        self.apply_property(idx, property, BorrowedValue::Unsigned(value))
+    }
+
+    /// Host driver write (`SceneWriter::set_bool`).
+    pub fn set_driver_bool(&mut self, target: ObjectRef, property: u16, value: bool) -> bool {
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        self.apply_property(idx, property, BorrowedValue::Bool(value))
+    }
+
+    /// Host driver write (`SceneWriter::set_text`).
+    pub fn set_driver_text(&mut self, target: ObjectRef, property: u16, value: &str) -> bool {
+        let Some(idx) = self.resolve_ref(target) else {
+            return false;
+        };
+        self.apply_property(idx, property, BorrowedValue::Text(value))
     }
 
     fn is_effectively_hidden(&self, mut idx: NodeIdx) -> bool {

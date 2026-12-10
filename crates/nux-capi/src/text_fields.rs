@@ -296,7 +296,10 @@ pub unsafe extern "C" fn nux_player_text_fields(
                 Err(status) => return status,
             }
         }
-        let artboard = player.artboard.instance.borrow();
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let artboard = artboard_cell.borrow();
         let mut looks = Vec::with_capacity(count);
         for (field, placeholder) in &objects {
             let look = match text_field_look(&artboard, field, placeholder.as_ref()) {
@@ -404,7 +407,10 @@ pub unsafe extern "C" fn nux_player_scene_text_copy(
             Ok(object) => object,
             Err(status) => return status,
         };
-        let artboard = player.artboard.instance.borrow();
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let artboard = artboard_cell.borrow();
         let text = match scene_text(&artboard, &object) {
             Ok(text) => text,
             Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,

@@ -107,7 +107,10 @@ pub unsafe extern "C" fn nux_file_set_value_markers(
                 .set_markers(&owned)
                 .map_or_else(status, |()| NuxStatus::Ok);
         }
-        let mut next = nuxie::RuntimeValuePolicy::new(file.file.clone());
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::InvalidArgument;
+        };
+        let mut next = nuxie::RuntimeValuePolicy::new(legacy_file.clone());
         match next.set_markers(&owned) {
             Ok(()) => {
                 *slot = Some(next);

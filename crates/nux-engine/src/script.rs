@@ -231,6 +231,26 @@ impl ScriptTable {
             .insert(template.name.clone(), template);
     }
 
+    /// Validate Luau bytecode (with optional leading `0u8` envelope byte) using a
+    /// temporary bounded VM without mutating this table's assets.
+    pub fn validate_bytecode(bytecode: &[u8]) -> bool {
+        if bytecode.is_empty() {
+            return false;
+        }
+        let stripped = if bytecode.len() > 1 && bytecode[0] == 0 {
+            &bytecode[1..]
+        } else {
+            bytecode
+        };
+        if stripped.is_empty() {
+            return false;
+        }
+        let Ok(mut vm) = Vm::with_limits(Limits::default()) else {
+            return false;
+        };
+        vm.load(b"<validate>", stripped).is_ok()
+    }
+
     /// Register or update compiled Luau bytecode for `asset_id`.
     /// Strips a leading 1-byte `0u8` envelope header when present (matching `nux_file_register_script`).
     pub fn register_bytecode(&mut self, asset_id: u32, name: impl Into<String>, bytecode: Vec<u8>) {

@@ -463,6 +463,15 @@ impl EngineFile {
         self.assets.borrow_mut().register_shader(name, bytes)
     }
 
+    /// Look up registered shader payload bytes by name.
+    pub fn shader(&self, name: &str) -> Option<Vec<u8>> {
+        let store = self.assets.borrow();
+        let &slot = store.shader_by_name.get(name)?;
+        let entry = store.shaders.get(slot)?;
+        debug_assert_eq!(entry.name, name);
+        Some(entry.bytes.clone())
+    }
+
     /// Commit an artboard template's command buffers at `artboard_index` so future
     /// instances and `ScriptInputArtboard` bindings (`self.scene:instance()`) build it.
     pub fn commit_artboard_batches(
@@ -538,6 +547,9 @@ impl EngineFile {
             drag_start_distance: 4.0,
             artboard_index,
             artboard_name: def.name.clone(),
+            recorded_batches: Vec::new(),
+            recorded_batches_bytes: 0,
+            recorded_batches_overflowed: false,
         })
     }
 }
@@ -613,12 +625,27 @@ pub struct EngineDriverRound<'a> {
 /// Scoped mutation handle passed to [`EngineDriver::drive`].
 pub struct EngineWriter<'a> {
     scene: &'a mut Scene,
+    recorded_batches: &'a mut Vec<Vec<u8>>,
+    recorded_batches_bytes: &'a mut usize,
+    recorded_batches_overflowed: &'a mut bool,
     wrote: bool,
 }
 
 impl<'a> EngineWriter<'a> {
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
         let receipt = self.scene.apply_command_buffer(bytes)?;
+        const MAX_RECORDED_BYTES: usize = 1024 * 1024;
+        if !*self.recorded_batches_overflowed {
+            let next = self.recorded_batches_bytes.saturating_add(bytes.len());
+            if next > MAX_RECORDED_BYTES {
+                self.recorded_batches.clear();
+                *self.recorded_batches_bytes = 0;
+                *self.recorded_batches_overflowed = true;
+            } else {
+                self.recorded_batches.push(bytes.to_vec());
+                *self.recorded_batches_bytes = next;
+            }
+        }
         self.wrote = true;
         Ok(receipt)
     }
@@ -694,9 +721,42 @@ pub struct EnginePlayer {
     drag_start_distance: f32,
     artboard_index: usize,
     artboard_name: String,
+    recorded_batches: Vec<Vec<u8>>,
+    recorded_batches_bytes: usize,
+    recorded_batches_overflowed: bool,
 }
 
 impl EnginePlayer {
+    /// Return a copy of `NXCB` batches recorded for this player (used when committing
+    /// a command-built artboard back into `EngineFile`).
+    pub fn recorded_batches(&self) -> &[Vec<u8>] {
+        &self.recorded_batches
+    }
+
+    /// Apply an `NXCB` command buffer directly to the player's scene (recording it for
+    /// template commits while within the 1 MiB cap).
+    pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
+        let receipt = self.scene.apply_command_buffer(bytes)?;
+        self.record_batch_bytes(bytes);
+        Ok(receipt)
+    }
+
+    fn record_batch_bytes(&mut self, bytes: &[u8]) {
+        const MAX_RECORDED_BYTES: usize = 1024 * 1024;
+        if self.recorded_batches_overflowed {
+            return;
+        }
+        let next = self.recorded_batches_bytes.saturating_add(bytes.len());
+        if next > MAX_RECORDED_BYTES {
+            self.recorded_batches.clear();
+            self.recorded_batches_bytes = 0;
+            self.recorded_batches_overflowed = true;
+            return;
+        }
+        self.recorded_batches.push(bytes.to_vec());
+        self.recorded_batches_bytes = next;
+    }
+
     #[inline]
     pub fn artboard_index(&self) -> usize {
         self.artboard_index
@@ -870,6 +930,9 @@ impl EnginePlayer {
                 rounds_run = round_idx + 1;
                 let mut writer = EngineWriter {
                     scene: &mut self.scene,
+                    recorded_batches: &mut self.recorded_batches,
+                    recorded_batches_bytes: &mut self.recorded_batches_bytes,
+                    recorded_batches_overflowed: &mut self.recorded_batches_overflowed,
                     wrote: false,
                 };
                 let res = driver.drive(

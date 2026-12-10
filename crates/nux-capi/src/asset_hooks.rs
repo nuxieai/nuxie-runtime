@@ -1056,7 +1056,8 @@ where
         };
         let pending = PendingHandlePublication::new(
             NuxFile {
-                file: imported.file,
+                file: super::LegacyFileSlot(Some(imported.file)),
+                dod: None,
                 metadata,
                 view_model_catalog,
                 #[cfg(feature = "scripting")]

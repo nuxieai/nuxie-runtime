@@ -195,7 +195,10 @@ pub(super) unsafe fn with_presented_field_property(
     {
         return NuxStatus::NotFound;
     }
-    let artboard = player.artboard.instance.borrow().native_handle();
+    let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+        return NuxStatus::NotFound;
+    };
+    let artboard = artboard_cell.borrow().native_handle();
     let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager()) else {
         return NuxStatus::NotFound;
     };
@@ -266,7 +269,10 @@ pub unsafe extern "C" fn nux_player_field_view_model_instance(
                     let Some(owner) = owner else {
                         return NuxStatus::NotFound;
                     };
-                    let file = occurrence.instance.borrow().native_file();
+                    let Ok(artboard_cell) = occurrence.legacy_instance() else {
+                        return NuxStatus::NotFound;
+                    };
+                    let file = artboard_cell.borrow().native_file();
                     let Some(owner) =
                         RuntimeOwnedViewModelInstance::from_native(file.clone(), owner)
                     else {
@@ -548,7 +554,17 @@ pub unsafe extern "C" fn nux_player_enable_semantics(player: *mut NuxPlayer) -> 
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let artboard = player.artboard.instance.borrow().native_handle();
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            dod.semantics_enabled = true;
+            return NuxStatus::Ok;
+        }
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let artboard = artboard_cell.borrow().native_handle();
         if artboard.with_artboard(|artboard| artboard.semantic_manager().is_none()) {
             artboard.build_semantic_tree(
                 Some(RuntimeSemanticManagerHandle::new(SemanticManager::new())),
@@ -599,7 +615,58 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
         if revision == 0 || revision != player.artboard.presented_render_revision.get() {
             return NuxStatus::HandleMismatch;
         }
-        let artboard = player.artboard.instance.borrow().native_handle();
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            if !dod.semantics_enabled {
+                return NuxStatus::NotFound;
+            }
+            let engine_nodes = dod.player.semantic_snapshot();
+            let raw_nodes: Vec<SemanticsDiffNode> = engine_nodes
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| SemanticsDiffNode {
+                    id: (i as u32).saturating_add(1),
+                    role: n.role,
+                    parent_id: 0,
+                    sibling_index: i as u32,
+                    state_flags: n.state_flags,
+                    trait_flags: n.trait_flags,
+                    heading_level: n.heading_level,
+                    min_x: n.bounds.min_x,
+                    min_y: n.bounds.min_y,
+                    max_x: n.bounds.max_x,
+                    max_y: n.bounds.max_y,
+                    label: n.label,
+                    hint: n.hint,
+                    value: n.value,
+                })
+                .collect();
+            let nodes = match copy_nodes(&raw_nodes) {
+                Ok(nodes) => nodes,
+                Err(status) => return status,
+            };
+            let actions = vec![0u32; nodes.len()];
+            let node_regions = vec![-1i32; nodes.len()];
+            let snapshot = Box::into_raw(Box::new(NuxSemanticSnapshot {
+                occurrence: Rc::downgrade(&player.artboard),
+                render_revision: revision,
+                tree_version: dod.semantic_version,
+                nodes,
+                actions,
+                node_regions,
+                regions: Vec::new(),
+                region_constraints: Vec::new(),
+            }));
+            register_handle(snapshot, HandleKind::SemanticSnapshot, player.owner_thread);
+            unsafe { *out_snapshot = snapshot };
+            return NuxStatus::Ok;
+        }
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::RuntimeError;
+        };
+        let artboard = artboard_cell.borrow().native_handle();
         let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager()) else {
             return NuxStatus::NotFound;
         };
@@ -787,7 +854,10 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_object(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let artboard = player.artboard.instance.borrow();
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let artboard = artboard_cell.borrow();
         let Ok(owner) = scene_object_handle(&artboard, &object) else {
             return NuxStatus::NotFound;
         };
@@ -882,7 +952,10 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_text_run(
             Ok(owner) => owner,
             Err(status) => return status,
         };
-        let artboard = player.artboard.instance.borrow().native_handle();
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let artboard = artboard_cell.borrow().native_handle();
         let mut owners = std::collections::HashSet::new();
         let mut ancestor = Some(owner);
         while let Some(owner) = ancestor {
@@ -965,7 +1038,10 @@ pub unsafe extern "C" fn nux_player_queue_semantic_action(
         if !snapshot.nodes.iter().any(|node| node.id == node_id) {
             return NuxStatus::NotFound;
         }
-        let artboard = player.artboard.instance.borrow().native_handle();
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let artboard = artboard_cell.borrow().native_handle();
         let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager()) else {
             return NuxStatus::NotFound;
         };
@@ -1099,7 +1175,7 @@ pub unsafe extern "C" fn nux_player_reveal_semantic_node(
             if !snapshot.nodes.iter().any(|node| node.id == node_id) {
                 return Err(NuxStatus::NotFound);
             }
-            let artboard = player.artboard.instance.borrow().native_handle();
+            let artboard = player.artboard.legacy_instance()?.borrow().native_handle();
             let manager = artboard
                 .with_artboard(|artboard| artboard.semantic_manager())
                 .ok_or(NuxStatus::NotFound)?;

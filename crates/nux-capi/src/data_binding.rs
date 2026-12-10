@@ -19,7 +19,7 @@ pub(super) fn root_text_owner(
     name: &str,
 ) -> Result<nuxie::runtime::core::CoreHandle, NuxStatus> {
     use nuxie::runtime::text::text_value_run::TextValueRun;
-    let artboard = occurrence.instance.borrow().native_handle();
+    let artboard = occurrence.legacy_instance()?.borrow().native_handle();
     let runs = artboard.with_artboard(|artboard| {
         artboard
             .objects()
@@ -654,9 +654,12 @@ fn publish_view_model(
 ) -> NuxStatus {
     let instance = RuntimeOwnedViewModelHandle::new(instance);
     let identity = instance.instance_identity();
+    let Ok(legacy_file) = file.legacy_file() else {
+        return NuxStatus::InvalidArgument;
+    };
     let handle = Box::into_raw(Box::new(NuxViewModelInstance {
         instance,
-        file: file.file.clone(),
+        file: legacy_file.clone(),
         view_model_catalog: Arc::clone(&file.view_model_catalog),
         schema_index,
         identity,
@@ -685,8 +688,11 @@ pub unsafe extern "C" fn nux_view_model_instance_new(
         let Some(file) = (unsafe { file.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::NotFound;
+        };
         let Some(instance) =
-            nuxie::RuntimeOwnedViewModelInstance::new(file.file.clone(), schema_index)
+            nuxie::RuntimeOwnedViewModelInstance::new(legacy_file.clone(), schema_index)
         else {
             return NuxStatus::NotFound;
         };
@@ -710,8 +716,11 @@ pub unsafe extern "C" fn nux_view_model_instance_new_authored(
         let Some(file) = (unsafe { file.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::NotFound;
+        };
         let Some(instance) = nuxie::RuntimeOwnedViewModelInstance::from_instance(
-            file.file.clone(),
+            legacy_file.clone(),
             schema_index,
             authored_instance_index,
         ) else {
@@ -746,10 +755,17 @@ pub unsafe extern "C" fn nux_view_model_instance_new_schema_default(
         let Ok(authored) = authored else {
             return NuxStatus::NotFound;
         };
+        let Ok(legacy_file) = file.legacy_file() else {
+            return NuxStatus::NotFound;
+        };
         let instance = if authored.instance_count == 0 {
-            nuxie::RuntimeOwnedViewModelInstance::new(file.file.clone(), schema_index)
+            nuxie::RuntimeOwnedViewModelInstance::new(legacy_file.clone(), schema_index)
         } else {
-            nuxie::RuntimeOwnedViewModelInstance::from_instance(file.file.clone(), schema_index, 0)
+            nuxie::RuntimeOwnedViewModelInstance::from_instance(
+                legacy_file.clone(),
+                schema_index,
+                0,
+            )
         };
         let Some(instance) = instance else {
             return NuxStatus::NotFound;
@@ -2997,7 +3013,10 @@ pub unsafe extern "C" fn nux_artboard_instance_set_text_runs(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(mut artboard) = instance.occurrence.instance.try_borrow_mut() else {
+        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
         // Validate the complete authored-name batch before applying it. The

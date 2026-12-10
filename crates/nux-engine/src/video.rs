@@ -236,6 +236,15 @@ impl VideoTable {
         self.assets.get(&asset_id)
     }
 
+    /// Iterate over all live `(VideoId, &VideoEntry)` slots in flat table order.
+    pub fn live_videos(&self) -> impl Iterator<Item = (VideoId, &VideoEntry)> {
+        self.videos
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.alive)
+            .map(|(i, v)| (VideoId(i as u32), v))
+    }
+
     pub fn register_poster(&mut self, poster_asset_id: u32, image: Rc<dyn RenderImage>) {
         self.posters.insert(poster_asset_id, image);
     }

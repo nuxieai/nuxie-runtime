@@ -195,6 +195,42 @@ pub enum BatchProblem {
     UnsupportedCommand(&'static str),
 }
 
+impl BatchProblem {
+    /// Stable ABI-v4 `NuxSceneCommandOutcome.problem` code matching `command_buffer::batch_problem_code`.
+    pub fn code(&self) -> u32 {
+        match self {
+            Self::IdNotAboveMark { .. } => 1,
+            Self::UnknownKind(_) => 2,
+            Self::NotAComponent(_) => 3,
+            Self::RefusedKind { .. } => 4,
+            Self::NoSuchObject(_) => 6,
+            Self::BeingDropped(_) => 7,
+            Self::ParentNotLayoutBox(_) => 8,
+            Self::ParentNotNew(_) => 9,
+            Self::AfterNotChild { .. } => 10,
+            Self::ParentIdNotSettable => 13,
+            Self::PropertyNotOnKind { .. } => 14,
+            Self::ValueDoesNotFit { .. } => 15,
+            Self::NotFinite { .. } => 16,
+            Self::DropNotLayoutBox(_) => 29,
+            Self::DropRoot => 30,
+            Self::DropNewObject(_) => 31,
+            Self::DropInsideDrop { .. } => 32,
+            Self::DropTwice(_) => 33,
+            Self::MoveNotLayoutBox(_) => 34,
+            Self::MoveRoot => 35,
+            Self::MoveNewObject(_) => 37,
+            Self::MoveTwice(_) => 38,
+            Self::MoveUnderItself(_) => 39,
+            Self::ParentMissing => 47,
+            Self::SleepNotLayoutBox(_) => 90,
+            Self::SleepRoot => 91,
+            Self::InvalidFlight(_) => 93,
+            Self::UnsupportedCommand(_) => 99,
+        }
+    }
+}
+
 const REFUSED_KINDS: &[(&str, &str)] = &[
     (
         "NestedArtboard",
@@ -1457,7 +1493,13 @@ impl Scene {
                     if let Some(outer) = is_dropped(idx, &dropped_roots) {
                         return Err(err(BatchProblem::DropInsideDrop { outer }));
                     }
-                    if !self.tree.kind(idx).is_layout_box() {
+                    let kind = self.tree.kind(idx);
+                    let droppable_record = exit.is_none()
+                        && matches!(
+                            kind,
+                            NodeKind::LiveFlight | NodeKind::LiveStep | NodeKind::LiveStepUnit
+                        );
+                    if !kind.is_layout_box() && !droppable_record {
                         return Err(err(BatchProblem::DropNotLayoutBox(element)));
                     }
                     dropped_set.insert(idx);
@@ -1908,19 +1950,22 @@ impl Scene {
                         NodeKind::Image => {
                             let image_id = self.media.alloc_image(node_id.idx);
                             self.tree.set_payload(node_id.idx, image_id.0);
-                            self.layout.alloc_leaf(node_id.idx);
-                            if self.tree.kind(parent_idx).is_layout_box() {
-                                self.layout
-                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
-                            }
                         }
                         NodeKind::Video => {
                             let video_id = self.videos.alloc_video(node_id.idx);
                             self.tree.set_payload(node_id.idx, video_id.0);
-                            self.layout.alloc_leaf(node_id.idx);
-                            if self.tree.kind(parent_idx).is_layout_box() {
-                                self.layout
-                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                        }
+                        NodeKind::LayoutParticipant => {
+                            if matches!(
+                                self.tree.kind(parent_idx),
+                                NodeKind::Image | NodeKind::Video
+                            ) {
+                                self.layout.alloc_leaf(parent_idx);
+                                let gp = self.tree.parent(parent_idx);
+                                if gp.is_some() && self.tree.kind(gp).is_layout_box() {
+                                    self.layout
+                                        .mark_children_dirty(BoxId(self.tree.payload(gp)));
+                                }
                             }
                         }
                         NodeKind::ScriptedDrawable
@@ -3650,6 +3695,7 @@ mod tests {
             .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
             .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xFFAA_BBCC)
             .create(5, TYPE_IMAGE, Some(ObjectRef::Id(1)), None)
+            .create(6, 1066, Some(ObjectRef::Id(5)), None) // LayoutParticipant
             .set_unsigned(ObjectRef::Id(5), PROP_IMAGE_ASSET_ID, 42)
             .set_unsigned(ObjectRef::Id(5), PROP_IMAGE_FIT, 1); // Contain
         scene.apply_command_buffer(&b.finish()).expect("box+img");
@@ -5645,5 +5691,54 @@ mod tests {
             scene.scripts.script(sid).and_then(|s| s.last_error.clone()),
             Some(ScriptError::BudgetExceeded)
         );
+    }
+
+    #[test]
+    fn flex_column_pressable_button_box_keeps_explicit_height_and_takes_tap() {
+        let mut scene = Scene::with_size(320.0, 200.0);
+        let mut b = NxcbBuilder::new();
+        b.create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(11, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(10)), None)
+            .create(
+                12,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                Some(ObjectRef::Id(11)),
+            )
+            .set_unsigned(ObjectRef::Id(12), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(12), css_keys::FLEX_DIRECTION, 2)
+            .set_number(ObjectRef::Id(12), css_keys::WIDTH_KIND + 1, 320.0)
+            .set_unsigned(ObjectRef::Id(12), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(12), css_keys::HEIGHT_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(12), css_keys::HEIGHT_KIND, 1)
+            .create(20, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(10)), None)
+            .create(21, TYPE_LAYOUT_STYLE, Some(ObjectRef::Id(20)), None)
+            .create(
+                22,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                Some(ObjectRef::Id(21)),
+            )
+            .set_number(ObjectRef::Id(22), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(22), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(22), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(22), css_keys::HEIGHT_KIND, 1)
+            .set_unsigned(ObjectRef::Id(22), css_keys::PRESSABLE, 1);
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        let n10 = scene.resolve_ref(ObjectRef::Id(10)).unwrap();
+        let b10 = BoxId(scene.tree.payload(n10));
+        let n20 = scene.resolve_ref(ObjectRef::Id(20)).unwrap();
+        let b20 = BoxId(scene.tree.payload(n20));
+        let r10 = scene.layout.solved_rect(b10);
+        let r20 = scene.layout.solved_rect(b20);
+        assert_eq!(r10.height, 200.0, "r10={r10:?} r20={r20:?}");
+        assert_eq!(r20.width, 100.0, "r10={r10:?} r20={r20:?}");
+        assert_eq!(r20.height, 40.0, "r10={r10:?} r20={r20:?}");
+        let down = scene.pointer_down(50.0, 20.0);
+        assert_eq!(down.pressed_node, Some(n20));
+        let up = scene.pointer_up(50.0, 20.0);
+        assert_eq!(up.clicked_node, Some(n20));
     }
 }

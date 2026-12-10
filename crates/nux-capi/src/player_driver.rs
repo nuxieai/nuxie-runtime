@@ -229,12 +229,25 @@ pub struct NuxPlayerDriverRound {
     pub report_stride: usize,
 }
 
+pub(crate) type NuxPlayerDriverDriveFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const NuxPlayerDriverRound,
+    *mut NuxSceneWriter,
+) -> NuxStatus;
+
+pub(crate) type NuxPlayerDriverReleaseFn = unsafe extern "C" fn(*mut c_void);
+
+pub(crate) enum WriterBackend {
+    Legacy(*mut SceneWriter<'static>),
+    Dod(*mut nuxie::engine::EngineWriter<'static>),
+}
+
 /// Writes into the player's artboard, valid for one `drive` call.
 pub struct NuxSceneWriter {
-    scene: *mut SceneWriter<'static>,
+    pub(crate) backend: WriterBackend,
     /// What each `nux_scene_writer_apply_commands` call of this turn
     /// answered, which its outcome's views borrow until the turn ends.
-    outcomes: Vec<CommandOutcome>,
+    pub(crate) outcomes: Vec<CommandOutcome>,
 }
 
 /// A host driver: `drive` is required; `release`, when set, is called once
@@ -409,7 +422,9 @@ impl HostDriver for CDriver {
             report_stride: std::mem::size_of::<NuxPlayerDriverReport>(),
         };
         let writer = Box::into_raw(Box::new(NuxSceneWriter {
-            scene: (scene as *mut SceneWriter<'_>).cast::<SceneWriter<'static>>(),
+            backend: WriterBackend::Legacy(
+                (scene as *mut SceneWriter<'_>).cast::<SceneWriter<'static>>(),
+            ),
             outcomes: Vec::new(),
         }));
         register_handle(writer, HandleKind::SceneWriter, thread::current().id());
@@ -464,6 +479,18 @@ pub unsafe extern "C" fn nux_player_driver_set(
         let Some(player) = (unsafe { player.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let dod_driver = super::dod_backend::DodCDriver {
+                context: table.context,
+                drive,
+                release: table.release,
+            };
+            dod.player.set_driver(Some(Box::new(dod_driver)));
+            return NuxStatus::Ok;
+        }
         let driver = CDriver {
             context: table.context,
             drive,
@@ -491,6 +518,13 @@ pub unsafe extern "C" fn nux_player_driver_clear(player: *mut NuxPlayer) -> NuxS
         let Some(player) = (unsafe { player.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            dod.player.set_driver(None);
+            return NuxStatus::Ok;
+        }
         match player.page_player.set_driver(None) {
             Ok(previous) => {
                 drop(previous);
@@ -499,6 +533,10 @@ pub unsafe extern "C" fn nux_player_driver_clear(player: *mut NuxPlayer) -> NuxS
             Err(error) => page_status(error.kind),
         }
     })
+}
+
+pub(crate) fn write_status_pub(error: SceneWriteError) -> NuxStatus {
+    write_status(error)
 }
 
 fn write_status(error: SceneWriteError) -> NuxStatus {
@@ -664,7 +702,10 @@ fn with_writer(
         };
         // The handle is registered only while its turn's `drive` call runs,
         // and the turn holds the scene borrowed for exactly that long.
-        let Some(scene) = (unsafe { (*writer).scene.as_mut() }) else {
+        let WriterBackend::Legacy(scene_ptr) = (unsafe { &(*writer).backend }) else {
+            return NuxStatus::InvalidArgument;
+        };
+        let Some(scene) = (unsafe { scene_ptr.as_mut() }) else {
             return NuxStatus::RuntimeError;
         };
         match body(scene, &object) {
@@ -977,13 +1018,13 @@ pub const NUX_SCENE_COMMAND_OUTCOME_MIN_SIZE: usize =
     std::mem::offset_of!(NuxSceneCommandOutcome, moved_count) + std::mem::size_of::<usize>();
 
 /// The storage an outcome's views borrow.
-struct CommandOutcome {
-    reason: String,
-    created: Vec<u64>,
-    dropped: Vec<NuxSceneCommandObject>,
-    moved: Vec<NuxSceneCommandObject>,
-    played: Vec<u64>,
-    ended: Vec<u64>,
+pub(crate) struct CommandOutcome {
+    pub(crate) reason: String,
+    pub(crate) created: Vec<u64>,
+    pub(crate) dropped: Vec<NuxSceneCommandObject>,
+    pub(crate) moved: Vec<NuxSceneCommandObject>,
+    pub(crate) played: Vec<u64>,
+    pub(crate) ended: Vec<u64>,
 }
 
 pub(crate) fn command_object(object: &ObjectRef) -> NuxSceneCommandObject {
@@ -1067,53 +1108,85 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
         let Some(writer) = (unsafe { writer.as_mut() }) else {
             return NuxStatus::RuntimeError;
         };
-        let Some(scene) = (unsafe { writer.scene.as_mut() }) else {
-            return NuxStatus::RuntimeError;
-        };
-        let answer = target.and_then(|target| scene.apply_command_buffer(&target, bytes));
-        let (status, stored) = match &answer {
-            Ok(receipt) => (
-                NuxStatus::Ok,
-                CommandOutcome {
-                    reason: String::new(),
-                    created: receipt.created.clone(),
-                    dropped: receipt.dropped.iter().map(command_object).collect(),
-                    moved: receipt.moved.iter().map(command_object).collect(),
-                    played: receipt.played.clone(),
-                    ended: receipt.ended.clone(),
-                },
-            ),
-            Err(refusal) => (
-                match refusal {
-                    CommandRefusal::Target(error) => write_status(*error),
-                    CommandRefusal::Batch(_) | CommandRefusal::Buffer(_) => {
-                        NuxStatus::InvalidArgument
-                    }
-                },
-                CommandOutcome {
-                    reason: refusal.to_string(),
-                    created: Vec::new(),
-                    dropped: Vec::new(),
-                    moved: Vec::new(),
-                    played: Vec::new(),
-                    ended: Vec::new(),
-                },
-            ),
-        };
+        let (status, stored, refusal, problem, command_index, byte_offset, revision, rebuilt) =
+            match writer.backend {
+                WriterBackend::Dod(engine_ptr) => {
+                    let Some(engine_writer) = (unsafe { engine_ptr.as_mut() }) else {
+                        return NuxStatus::RuntimeError;
+                    };
+                    let out = super::dod_backend::apply_dod_commands(engine_writer, target, bytes);
+                    (
+                        out.status,
+                        out.stored,
+                        out.refusal,
+                        out.problem,
+                        out.command_index,
+                        out.byte_offset,
+                        out.revision,
+                        out.rebuilt,
+                    )
+                }
+                WriterBackend::Legacy(scene_ptr) => {
+                    let Some(scene) = (unsafe { scene_ptr.as_mut() }) else {
+                        return NuxStatus::RuntimeError;
+                    };
+                    let answer =
+                        target.and_then(|target| scene.apply_command_buffer(&target, bytes));
+                    let (status, stored) = match &answer {
+                        Ok(receipt) => (
+                            NuxStatus::Ok,
+                            CommandOutcome {
+                                reason: String::new(),
+                                created: receipt.created.clone(),
+                                dropped: receipt.dropped.iter().map(command_object).collect(),
+                                moved: receipt.moved.iter().map(command_object).collect(),
+                                played: receipt.played.clone(),
+                                ended: receipt.ended.clone(),
+                            },
+                        ),
+                        Err(refusal) => (
+                            match refusal {
+                                CommandRefusal::Target(error) => write_status(*error),
+                                CommandRefusal::Batch(_) | CommandRefusal::Buffer(_) => {
+                                    NuxStatus::InvalidArgument
+                                }
+                            },
+                            CommandOutcome {
+                                reason: refusal.to_string(),
+                                created: Vec::new(),
+                                dropped: Vec::new(),
+                                moved: Vec::new(),
+                                played: Vec::new(),
+                                ended: Vec::new(),
+                            },
+                        ),
+                    };
+                    let (refusal, problem, command_index, byte_offset) = match &answer {
+                        Ok(_) => (NUX_SCENE_COMMAND_REFUSAL_NONE, 0, None, None),
+                        Err(refusal) => (
+                            refusal.kind(),
+                            refusal.problem_code(),
+                            refusal.command_index(),
+                            refusal.byte_offset(),
+                        ),
+                    };
+                    let (revision, rebuilt) = answer
+                        .as_ref()
+                        .map_or((0, false), |receipt| (receipt.revision, receipt.rebuilt));
+                    (
+                        status,
+                        stored,
+                        refusal,
+                        problem,
+                        command_index,
+                        byte_offset,
+                        revision,
+                        rebuilt,
+                    )
+                }
+            };
         writer.outcomes.push(stored);
         let stored = writer.outcomes.last().expect("just stored");
-        let (refusal, problem, command_index, byte_offset) = match &answer {
-            Ok(_) => (NUX_SCENE_COMMAND_REFUSAL_NONE, 0, None, None),
-            Err(refusal) => (
-                refusal.kind(),
-                refusal.problem_code(),
-                refusal.command_index(),
-                refusal.byte_offset(),
-            ),
-        };
-        let (revision, rebuilt) = answer
-            .as_ref()
-            .map_or((0, false), |receipt| (receipt.revision, receipt.rebuilt));
         let outcome = NuxSceneCommandOutcome {
             struct_size: u32::try_from(std::mem::size_of::<NuxSceneCommandOutcome>())
                 .unwrap_or(u32::MAX),
@@ -1162,7 +1235,10 @@ pub(crate) fn apply_commands_as_values(
 ) -> Result<(), CommandRefusal> {
     let target = unsafe { read_scene_object(target) }.expect("a scene object");
     let writer = unsafe { writer.as_mut() }.expect("a writer");
-    let scene = unsafe { writer.scene.as_mut() }.expect("a scene");
+    let WriterBackend::Legacy(scene_ptr) = writer.backend else {
+        panic!("apply_commands_as_values requires a legacy writer");
+    };
+    let scene = unsafe { scene_ptr.as_mut() }.expect("a scene");
     scene.apply_commands(&target, commands).map(|_| ())
 }
 

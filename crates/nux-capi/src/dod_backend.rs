@@ -1,0 +1,704 @@
+//! Single-source-of-truth DOD runtime backend for `nux-capi` (`nux_file_new_empty*`).
+//!
+//! Backed directly by `nuxie::engine::{EngineFile, EnginePlayer}` with zero
+//! `mechanical_port` allocations.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr;
+use std::rc::Rc;
+use std::thread;
+
+use nuxie::Factory;
+use nuxie::engine::{
+    ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
+    EngineFocusInput, EngineInputChange, EnginePlayer, EnginePointerEvent, EngineStepInput,
+    EngineStepOutput, EngineWriter, HbFont, ObjectRef as EngineObjectRef, ScriptTable,
+    SwipeDirection as EngineSwipe, VideoAssetEntry,
+};
+use nuxie::page_player::{
+    CommandRefusal, ObjectRef as LegacyObjectRef, PressKind, PressReport, SceneObject,
+    SwipeDirection as LegacySwipe, SwipeReport,
+};
+
+use super::player_driver::{
+    CommandOutcome, NUX_SCENE_COMMAND_OBJECT_ID, NUX_SCENE_COMMAND_OBJECT_LOADED,
+    NUX_SCENE_COMMAND_REFUSAL_BUFFER, NUX_SCENE_COMMAND_REFUSAL_COMMAND,
+    NUX_SCENE_COMMAND_REFUSAL_NONE, NUX_SCENE_COMMAND_REFUSAL_SCHEMA,
+    NUX_SCENE_COMMAND_REFUSAL_TARGET, NuxPlayerDriverDriveFn, NuxPlayerDriverReleaseFn,
+    NuxPlayerDriverRound, NuxSceneCommandObject, NuxSceneWriter, WriterBackend,
+};
+use super::video::{NuxVideoInfo, NuxVideoInfoCallback};
+use super::{
+    HandleKind, NUX_PLAYER_POINTER_KIND_DOWN, NUX_PLAYER_POINTER_KIND_EXIT,
+    NUX_PLAYER_POINTER_KIND_MOVE, NUX_PLAYER_POINTER_KIND_UP, NuxByteView, NuxPlayerPointerHit,
+    NuxPlayerStep, NuxStatus, NuxStringView, OwnedPlayerPress, OwnedPlayerSwipe,
+    borrowed_byte_slice, register_handle, remove_handle, status_code, with_utf8_view,
+};
+
+/// DOD file state backing `nux_file_new_empty*` with zero `mechanical_port` objects.
+pub(crate) struct DodFile {
+    pub(crate) engine: RefCell<EngineFile>,
+    pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
+}
+
+impl DodFile {
+    pub(crate) fn new_empty(
+        width: f32,
+        height: f32,
+        factory: Box<dyn Factory>,
+    ) -> Result<Self, NuxStatus> {
+        let engine =
+            EngineFile::new_empty(width, height).map_err(|_| NuxStatus::InvalidArgument)?;
+        Ok(Self {
+            engine: RefCell::new(engine),
+            factory: Rc::new(RefCell::new(factory)),
+        })
+    }
+
+    pub(crate) fn register_font(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool), NuxStatus> {
+        if name.is_empty() || bytes.is_empty() {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        let font = HbFont::decode(bytes).ok_or(NuxStatus::ImportError)?;
+        Ok(self.engine.borrow_mut().register_font(name, font))
+    }
+
+    pub(crate) fn register_image(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        width: f32,
+        height: f32,
+    ) -> Result<(u32, bool), NuxStatus> {
+        if name.is_empty() {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        if bytes.is_empty() {
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return Err(NuxStatus::InvalidArgument);
+            }
+            return Ok(self
+                .engine
+                .borrow_mut()
+                .register_image_placeholder(name, width, height));
+        }
+        let decoded = self
+            .factory
+            .borrow_mut()
+            .decode_image(bytes)
+            .map_err(|_| NuxStatus::ImportError)?;
+        Ok(self
+            .engine
+            .borrow_mut()
+            .register_image(name, Rc::from(decoded)))
+    }
+
+    pub(crate) fn register_video(
+        &self,
+        name: &str,
+        bytes: Option<&[u8]>,
+        source_key: &str,
+        content_type: &str,
+        width: f32,
+        height: f32,
+    ) -> Result<(u32, bool), NuxStatus> {
+        if name.is_empty()
+            || source_key.is_empty()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 0.0
+            || height < 0.0
+        {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        let entry = VideoAssetEntry {
+            asset_id: u32::MAX,
+            source_key: source_key.to_owned(),
+            content_type: content_type.to_owned(),
+            duration: 0.0,
+            encoded_bytes: bytes.map(|b| b.to_vec()),
+        };
+        Ok(self.engine.borrow_mut().register_video(name, entry))
+    }
+
+    pub(crate) fn register_script(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), NuxStatus> {
+        if name.is_empty() || bytes.is_empty() {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        if !ScriptTable::validate_bytecode(bytes) {
+            return Err(NuxStatus::ImportError);
+        }
+        Ok(self
+            .engine
+            .borrow_mut()
+            .register_script(name, bytes.to_vec()))
+    }
+
+    pub(crate) fn register_shader(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, bool), NuxStatus> {
+        if name.is_empty() || bytes.is_empty() {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        // Validate enveloped RSTB magic: leading version byte 0 + 0x5253_5442u32 LE ("BTSR").
+        if bytes.len() < 11 || bytes.first().copied() != Some(0) {
+            return Err(NuxStatus::ImportError);
+        }
+        let magic = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        if magic != 0x5253_5442 {
+            return Err(NuxStatus::ImportError);
+        }
+        Ok(self
+            .engine
+            .borrow_mut()
+            .register_shader(name, bytes.to_vec()))
+    }
+
+    pub(crate) fn register_empty_artboard(
+        &self,
+        name: &str,
+        width: f32,
+        height: f32,
+    ) -> Result<(usize, bool), NuxStatus> {
+        if name.is_empty()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 0.0
+            || height < 0.0
+        {
+            return Err(NuxStatus::InvalidArgument);
+        }
+        let mut engine = self.engine.borrow_mut();
+        if let Some(existing) = engine.artboard_index_by_name(name) {
+            return Ok((existing, false));
+        }
+        let idx = engine
+            .add_empty_artboard(name, width, height)
+            .map_err(|_| NuxStatus::InvalidArgument)?;
+        Ok((idx, true))
+    }
+
+    pub(crate) fn commit_artboard_instance(
+        &self,
+        artboard_index: usize,
+        occ: &DodOccurrence,
+    ) -> bool {
+        let batches = occ.player.recorded_batches().to_vec();
+        self.engine
+            .borrow_mut()
+            .commit_artboard_batches(artboard_index, batches)
+    }
+
+    pub(crate) fn instantiate(&self, artboard_index: usize) -> Result<DodOccurrence, NuxStatus> {
+        let player = self
+            .engine
+            .borrow()
+            .instantiate(artboard_index)
+            .map_err(|_| NuxStatus::InvalidArgument)?;
+        Ok(DodOccurrence {
+            player,
+            factory: Rc::clone(&self.factory),
+            semantics_enabled: false,
+            semantic_version: 1,
+        })
+    }
+}
+
+/// Live DOD scene occurrence shared by `NuxArtboardInstance` and `NuxPlayer`.
+pub(crate) struct DodOccurrence {
+    pub(crate) player: EnginePlayer,
+    pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
+    pub(crate) semantics_enabled: bool,
+    pub(crate) semantic_version: u64,
+}
+
+impl DodOccurrence {
+    pub(crate) fn draw_with_renderer(&mut self, renderer: &mut dyn nuxie::Renderer) {
+        let mut factory = self.factory.borrow_mut();
+        let _ = self.player.draw(renderer, factory.as_mut());
+    }
+
+    pub(crate) fn visit_videos(
+        &self,
+        callback: NuxVideoInfoCallback,
+        user_data: *mut c_void,
+    ) -> Result<(), NuxStatus> {
+        let Some(callback) = callback else {
+            return Err(NuxStatus::NullArgument);
+        };
+        for (vid, entry) in self.player.scene.videos.live_videos() {
+            if self
+                .player
+                .scene
+                .tree
+                .any_in_ancestry_has_flag(entry.node, nuxie::engine::NodeFlags::ASLEEP)
+            {
+                continue;
+            }
+            let asset = self.player.scene.videos.asset(entry.asset_id);
+            let source_key = asset.map_or("", |a| a.source_key.as_str());
+            let content_type = asset.map_or("", |a| a.content_type.as_str());
+            let embedded = asset.and_then(|a| a.encoded_bytes.as_deref());
+            let info = NuxVideoInfo {
+                struct_size: u32::try_from(std::mem::size_of::<NuxVideoInfo>()).unwrap_or(u32::MAX),
+                component_id: vid.as_usize(),
+                asset_id: entry.asset_id,
+                generation: entry.seek_generation,
+                state: entry.state as u32,
+                position_seconds: entry.position,
+                volume: entry.volume,
+                rate: entry.playback_rate,
+                muted: u32::from(entry.muted),
+                wants_play: u32::from(!entry.paused && !entry.ended && !entry.suspended),
+                audio_policy: entry.audio_policy,
+                source_key: NuxStringView {
+                    data: source_key.as_ptr().cast(),
+                    len: source_key.len(),
+                },
+                content_type: NuxStringView {
+                    data: content_type.as_ptr().cast(),
+                    len: content_type.len(),
+                },
+                embedded_bytes: NuxByteView {
+                    data: embedded.map_or(ptr::null(), |b| b.as_ptr()),
+                    len: embedded.map_or(0, |b| b.len()),
+                },
+                component_name: NuxStringView {
+                    data: ptr::null(),
+                    len: 0,
+                },
+                priority: 0,
+                readiness: 0,
+                source_artboard_index: 0,
+                source_component_id: vid.as_usize(),
+            };
+            super::with_platform_callback(|| unsafe { callback(user_data, &info) });
+        }
+        Ok(())
+    }
+}
+
+/// C-ABI host driver adapter implementing [`EngineDriver`] for DOD players.
+pub(crate) struct DodCDriver {
+    pub(crate) context: *mut c_void,
+    pub(crate) drive: NuxPlayerDriverDriveFn,
+    pub(crate) release: Option<NuxPlayerDriverReleaseFn>,
+}
+
+impl Drop for DodCDriver {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            unsafe { release(self.context) };
+        }
+    }
+}
+
+impl EngineDriver for DodCDriver {
+    fn drive(
+        &mut self,
+        round: EngineDriverRound<'_>,
+        writer: &mut EngineWriter<'_>,
+    ) -> Result<(), String> {
+        let round_view = NuxPlayerDriverRound {
+            struct_size: u32::try_from(std::mem::size_of::<NuxPlayerDriverRound>())
+                .unwrap_or(u32::MAX),
+            index: round.index,
+            reports: ptr::null(),
+            report_count: 0,
+            report_stride: std::mem::size_of::<super::player_driver::NuxPlayerDriverReport>(),
+        };
+        let writer_ptr = Box::into_raw(Box::new(NuxSceneWriter {
+            backend: WriterBackend::Dod(
+                (writer as *mut EngineWriter<'_>).cast::<EngineWriter<'static>>(),
+            ),
+            outcomes: Vec::new(),
+        }));
+        register_handle(writer_ptr, HandleKind::SceneWriter, thread::current().id());
+        let status = unsafe { (self.drive)(self.context, &round_view, writer_ptr) };
+        let removed = remove_handle(writer_ptr, HandleKind::SceneWriter);
+        unsafe { drop(Box::from_raw(writer_ptr)) };
+        if let Err(err_status) = removed {
+            return Err(format!(
+                "player driver writer could not be closed: {}",
+                status_code(err_status)
+            ));
+        }
+        if status == NuxStatus::Ok {
+            Ok(())
+        } else {
+            Err(format!("player driver returned {}", status_code(status)))
+        }
+    }
+}
+
+fn engine_ref_to_c_object(r: EngineObjectRef) -> NuxSceneCommandObject {
+    match r {
+        EngineObjectRef::Loaded(idx) => NuxSceneCommandObject {
+            kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            reserved: 0,
+            value: u64::from(idx),
+        },
+        EngineObjectRef::Id(id) => NuxSceneCommandObject {
+            kind: NUX_SCENE_COMMAND_OBJECT_ID,
+            reserved: 0,
+            value: id,
+        },
+    }
+}
+
+pub(crate) struct DodCommandApplyOutcome {
+    pub(crate) status: NuxStatus,
+    pub(crate) stored: CommandOutcome,
+    pub(crate) refusal: u32,
+    pub(crate) problem: u32,
+    pub(crate) command_index: Option<usize>,
+    pub(crate) byte_offset: Option<usize>,
+    pub(crate) revision: u64,
+    pub(crate) rebuilt: bool,
+}
+
+pub(crate) fn apply_dod_commands(
+    writer: &mut EngineWriter<'_>,
+    target: Result<SceneObject, CommandRefusal>,
+    bytes: &[u8],
+) -> DodCommandApplyOutcome {
+    let target = match target {
+        Ok(t) => t,
+        Err(refusal) => {
+            let status = match refusal {
+                CommandRefusal::Target(err) => super::player_driver::write_status_pub(err),
+                CommandRefusal::Batch(_) | CommandRefusal::Buffer(_) => NuxStatus::InvalidArgument,
+            };
+            return DodCommandApplyOutcome {
+                status,
+                stored: CommandOutcome {
+                    reason: refusal.to_string(),
+                    created: Vec::new(),
+                    dropped: Vec::new(),
+                    moved: Vec::new(),
+                    played: Vec::new(),
+                    ended: Vec::new(),
+                },
+                refusal: NUX_SCENE_COMMAND_REFUSAL_TARGET,
+                problem: refusal.problem_code(),
+                command_index: refusal.command_index(),
+                byte_offset: refusal.byte_offset(),
+                revision: 0,
+                rebuilt: false,
+            };
+        }
+    };
+    if !target.path.is_empty() || !target.rows.is_empty() {
+        return DodCommandApplyOutcome {
+            status: NuxStatus::NotFound,
+            stored: CommandOutcome {
+                reason: "nested artboard paths are not supported on DOD surfaces".to_owned(),
+                created: Vec::new(),
+                dropped: Vec::new(),
+                moved: Vec::new(),
+                played: Vec::new(),
+                ended: Vec::new(),
+            },
+            refusal: NUX_SCENE_COMMAND_REFUSAL_TARGET,
+            problem: 0,
+            command_index: None,
+            byte_offset: None,
+            revision: 0,
+            rebuilt: false,
+        };
+    }
+
+    match writer.apply_command_buffer(bytes) {
+        Ok(BatchReceipt {
+            revision,
+            structural_changed,
+            created,
+            dropped,
+            moved,
+            played,
+            ended,
+            ..
+        }) => DodCommandApplyOutcome {
+            status: NuxStatus::Ok,
+            stored: CommandOutcome {
+                reason: String::new(),
+                created,
+                dropped: dropped.into_iter().map(engine_ref_to_c_object).collect(),
+                moved: moved.into_iter().map(engine_ref_to_c_object).collect(),
+                played,
+                ended,
+            },
+            refusal: NUX_SCENE_COMMAND_REFUSAL_NONE,
+            problem: 0,
+            command_index: None,
+            byte_offset: None,
+            revision,
+            rebuilt: structural_changed,
+        },
+        Err(ApplyError::Decode(err)) => {
+            let refusal = if matches!(err.problem, DecodeProblem::SchemaMismatch { .. }) {
+                NUX_SCENE_COMMAND_REFUSAL_SCHEMA
+            } else {
+                NUX_SCENE_COMMAND_REFUSAL_BUFFER
+            };
+            DodCommandApplyOutcome {
+                status: NuxStatus::InvalidArgument,
+                stored: CommandOutcome {
+                    reason: format!("{err:?}"),
+                    created: Vec::new(),
+                    dropped: Vec::new(),
+                    moved: Vec::new(),
+                    played: Vec::new(),
+                    ended: Vec::new(),
+                },
+                refusal,
+                problem: err.problem.code(),
+                command_index: err.command,
+                byte_offset: Some(err.offset),
+                revision: 0,
+                rebuilt: false,
+            }
+        }
+        Err(ApplyError::Batch(err)) => DodCommandApplyOutcome {
+            status: NuxStatus::InvalidArgument,
+            stored: CommandOutcome {
+                reason: format!("{err:?}"),
+                created: Vec::new(),
+                dropped: Vec::new(),
+                moved: Vec::new(),
+                played: Vec::new(),
+                ended: Vec::new(),
+            },
+            refusal: NUX_SCENE_COMMAND_REFUSAL_COMMAND,
+            problem: err.problem.code(),
+            command_index: Some(err.command),
+            byte_offset: None,
+            revision: 0,
+            rebuilt: false,
+        },
+    }
+}
+
+pub(crate) struct DodStepConverted {
+    pub(crate) out: EngineStepOutput,
+    pub(crate) pointer_results: Vec<NuxPlayerPointerHit>,
+    pub(crate) taken_pointers: Vec<i32>,
+    pub(crate) presses: Vec<OwnedPlayerPress>,
+    pub(crate) swipes: Vec<OwnedPlayerSwipe>,
+    pub(crate) focus_input_results: Vec<u32>,
+    pub(crate) runtime_dirty: bool,
+}
+
+pub(crate) fn run_dod_step(
+    occ: &mut DodOccurrence,
+    step: &NuxPlayerStep,
+) -> Result<DodStepConverted, NuxStatus> {
+    if !step.elapsed_seconds.is_finite() || step.elapsed_seconds < 0.0 {
+        return Err(NuxStatus::InvalidArgument);
+    }
+
+    let mut input_changes = Vec::new();
+    if step.input_count > 0 {
+        if step.inputs.is_null() {
+            return Err(NuxStatus::NullArgument);
+        }
+        let slice = unsafe { std::slice::from_raw_parts(step.inputs, step.input_count) };
+        for item in slice {
+            let name = with_utf8_view(item.name, str::to_owned)?;
+            match item.kind {
+                super::NUX_PLAYER_INPUT_KIND_BOOL => {
+                    input_changes.push(EngineInputChange::Bool {
+                        name,
+                        value: item.bool_value != 0,
+                    });
+                }
+                super::NUX_PLAYER_INPUT_KIND_NUMBER => {
+                    if !item.number_value.is_finite() {
+                        return Err(NuxStatus::InvalidArgument);
+                    }
+                    input_changes.push(EngineInputChange::Number {
+                        name,
+                        value: item.number_value,
+                    });
+                }
+                super::NUX_PLAYER_INPUT_KIND_TRIGGER => {
+                    input_changes.push(EngineInputChange::Trigger { name });
+                }
+                _ => return Err(NuxStatus::InvalidArgument),
+            }
+        }
+    }
+
+    let mut pointer_events = Vec::new();
+    let mut pointer_ids = Vec::new();
+    if step.pointer_count > 0 {
+        if step.pointers.is_null() {
+            return Err(NuxStatus::NullArgument);
+        }
+        let slice = unsafe { std::slice::from_raw_parts(step.pointers, step.pointer_count) };
+        let mut last_ts: Option<f32> = None;
+        for ev in slice {
+            if !ev.x.is_finite() || !ev.y.is_finite() {
+                return Err(NuxStatus::InvalidArgument);
+            }
+            let dt = match last_ts {
+                Some(prev) if ev.timestamp_seconds.is_finite() => {
+                    (ev.timestamp_seconds - prev).max(0.0)
+                }
+                _ => 0.0,
+            };
+            if ev.timestamp_seconds.is_finite() {
+                last_ts = Some(ev.timestamp_seconds);
+            }
+            pointer_ids.push(ev.pointer_id);
+            match ev.kind {
+                NUX_PLAYER_POINTER_KIND_DOWN => {
+                    pointer_events.push(EnginePointerEvent::Down { x: ev.x, y: ev.y });
+                }
+                NUX_PLAYER_POINTER_KIND_MOVE => {
+                    pointer_events.push(EnginePointerEvent::Move {
+                        x: ev.x,
+                        y: ev.y,
+                        dt,
+                    });
+                }
+                NUX_PLAYER_POINTER_KIND_UP => {
+                    pointer_events.push(EnginePointerEvent::Up { x: ev.x, y: ev.y });
+                }
+                NUX_PLAYER_POINTER_KIND_EXIT => {
+                    pointer_events.push(EnginePointerEvent::Cancel);
+                }
+                _ => return Err(NuxStatus::InvalidArgument),
+            }
+        }
+    }
+
+    let mut focus_inputs = Vec::new();
+    let mut focus_input_results = Vec::new();
+    if step.focus_input_count > 0 {
+        if step.focus_inputs.is_null() {
+            return Err(NuxStatus::NullArgument);
+        }
+        let slice =
+            unsafe { std::slice::from_raw_parts(step.focus_inputs, step.focus_input_count) };
+        for fi in slice {
+            match fi.kind {
+                super::NUX_PLAYER_FOCUS_KIND_TEXT => {
+                    let bytes = unsafe { borrowed_byte_slice(fi.text.data.cast(), fi.text.len) }?;
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| NuxStatus::InvalidArgument)?
+                        .to_owned();
+                    focus_inputs.push(EngineFocusInput::InsertText(text));
+                    focus_input_results.push(1);
+                }
+                super::NUX_PLAYER_FOCUS_KIND_KEY
+                | super::NUX_PLAYER_FOCUS_KIND_NEXT
+                | super::NUX_PLAYER_FOCUS_KIND_PREVIOUS
+                | super::NUX_PLAYER_FOCUS_KIND_CLEAR => {
+                    focus_input_results.push(0);
+                }
+                _ => return Err(NuxStatus::InvalidArgument),
+            }
+        }
+    }
+
+    let rev_before = occ.player.scene.revision();
+    let out = occ
+        .player
+        .step(&EngineStepInput {
+            dt: step.elapsed_seconds,
+            input_changes,
+            pointer_events,
+            focus_inputs,
+        })
+        .map_err(|_| NuxStatus::RuntimeError)?;
+
+    let pointer_results: Vec<NuxPlayerPointerHit> = pointer_ids
+        .iter()
+        .map(|_| {
+            if out.pointer_hit {
+                NuxPlayerPointerHit::Hit
+            } else {
+                NuxPlayerPointerHit::None
+            }
+        })
+        .collect();
+    let taken_pointers: Vec<i32> = if out.taken_pointer {
+        let mut seen = Vec::new();
+        for pid in pointer_ids {
+            if !seen.contains(&pid) {
+                seen.push(pid);
+            }
+        }
+        seen
+    } else {
+        Vec::new()
+    };
+
+    let presses: Vec<OwnedPlayerPress> = out
+        .presses
+        .iter()
+        .filter_map(|p| {
+            let obj = match p.object? {
+                EngineObjectRef::Loaded(idx) => LegacyObjectRef::Loaded(idx),
+                EngineObjectRef::Id(id) => LegacyObjectRef::Id(id),
+            };
+            Some(OwnedPlayerPress::from_report(PressReport {
+                kind: PressKind::Tap,
+                object: obj,
+                text: None,
+                path: Vec::new(),
+                rows: Vec::new(),
+            }))
+        })
+        .collect();
+
+    let swipes: Vec<OwnedPlayerSwipe> = out
+        .swipes
+        .iter()
+        .filter_map(|s| {
+            let cid = occ.player.scene.tree.command_id(s.node)?;
+            let dir = match s.direction {
+                EngineSwipe::Right => LegacySwipe::Right,
+                EngineSwipe::Left => LegacySwipe::Left,
+                EngineSwipe::Down => LegacySwipe::Down,
+                EngineSwipe::Up => LegacySwipe::Up,
+            };
+            Some(OwnedPlayerSwipe::from_report(SwipeReport {
+                direction: dir,
+                object: LegacyObjectRef::Id(cid),
+                path: Vec::new(),
+                rows: Vec::new(),
+            }))
+        })
+        .collect();
+
+    let rev_after = occ.player.scene.revision();
+    let runtime_dirty = rev_after != rev_before
+        || out.advance.transforms_updated > 0
+        || out.advance.layout.rects_changed > 0
+        || out.advance.motion.writes_emitted > 0
+        || out.rounds_run > 0
+        || out.owes_time;
+
+    if runtime_dirty {
+        occ.semantic_version = occ.semantic_version.saturating_add(1);
+    }
+
+    Ok(DodStepConverted {
+        out,
+        pointer_results,
+        taken_pointers,
+        presses,
+        swipes,
+        focus_input_results,
+        runtime_dirty,
+    })
+}

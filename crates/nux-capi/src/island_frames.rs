@@ -247,7 +247,10 @@ pub unsafe extern "C" fn nux_player_island_frames(
             Ok(objects) => objects,
             Err(status) => return status,
         };
-        let artboard = player.artboard.instance.borrow();
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+            return NuxStatus::NotFound;
+        };
+        let artboard = artboard_cell.borrow();
         let mut frames = Vec::with_capacity(count);
         let mut layers = Vec::new();
         for object in &objects {

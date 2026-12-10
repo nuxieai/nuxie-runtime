@@ -126,8 +126,8 @@ impl LayoutTable {
             .collect();
 
         let root_taffy = taffy
-            .new_leaf_with_context(Style::default(), NodeIdx::ROOT)
-            .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
+            .new_leaf(Style::default())
+            .unwrap_or_else(|_| unreachable!("taffy root allocation cannot fail"));
 
         Self {
             taffy,
@@ -272,8 +272,8 @@ impl LayoutTable {
     pub fn alloc_box(&mut self, node: NodeIdx, role: CssRole) -> BoxId {
         let tid = self
             .taffy
-            .new_leaf_with_context(Style::default(), node)
-            .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
+            .new_leaf(Style::default())
+            .unwrap_or_else(|_| unreachable!("taffy box allocation cannot fail"));
 
         let id = if let Some(reused) = self.free_list.pop() {
             let i = reused.as_usize();

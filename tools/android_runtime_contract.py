@@ -120,6 +120,10 @@ CROSS_HOST_NDK_TAGS = {
     "linux": "linux-x86_64",
     "macos": "darwin-x86_64",
 }
+CROSS_HOST_REPORT_OUTPUT_KEYS = {
+    f"products/{name}": name
+    for name in (ARTIFACT_NAME, METADATA_NAME, BUILD_INPUTS_NAME, SIZE_REPORT_NAME)
+}
 
 
 class ContractError(ValueError):
@@ -1128,7 +1132,36 @@ def validate_cross_host_report(report_path: pathlib.Path) -> dict[str, object]:
     owner = admission.get("owner") if isinstance(admission, dict) else None
     if not isinstance(owner, str) or not owner.strip():
         raise ContractError("cross-host distribution report missing verified hostAdmission.owner")
+    outputs = report.get("outputs")
+    if not isinstance(outputs, dict):
+        raise ContractError("cross-host distribution report missing outputs map")
+    expected_keys = set(CROSS_HOST_REPORT_OUTPUT_KEYS)
+    if set(outputs) != expected_keys:
+        raise ContractError(
+            "cross-host distribution report outputs differ from expected 4 assets: "
+            f"missing={sorted(expected_keys - set(outputs))}, "
+            f"extra={sorted(set(outputs) - expected_keys)}"
+        )
+    for key in sorted(expected_keys):
+        require_sha256(outputs[key], f"cross-host distribution report output {key}")
     return report
+
+
+def verify_cross_host_report_outputs(
+    artifact_root: pathlib.Path,
+    report: dict[str, object],
+) -> None:
+    outputs = report["outputs"]
+    for key, filename in sorted(CROSS_HOST_REPORT_OUTPUT_KEYS.items()):
+        path = artifact_root / filename
+        if not path.is_file() or path.is_symlink():
+            raise ContractError(f"required Android release evidence is missing: {path}")
+        actual_hash = sha256_file(path)
+        if actual_hash != outputs[key]:
+            raise ContractError(
+                f"cross-host distribution report SHA-256 mismatch for {filename}: "
+                f"expected {outputs[key]}, got {actual_hash}"
+            )
 
 
 def verify_cross_host_inputs(
@@ -1296,6 +1329,7 @@ def verify_artifact(
     build_inputs = validate_build_inputs(json.loads(input_bytes), input_bytes)
     if cross_host_report is not None:
         report = validate_cross_host_report(cross_host_report)
+        verify_cross_host_report_outputs(artifact_root, report)
         prebuilt = resolve_ndk_prebuilt(ndk_root)
         verify_cross_host_inputs(repo_root, build_inputs, ndk_root, prebuilt, report)
     else:

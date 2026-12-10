@@ -17,6 +17,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
+import zipfile
 
 try:
     from .bazel_cache import startup_options
@@ -46,6 +47,13 @@ ANDROID_DISTRIBUTION_FILES = (
     "NuxieRuntimeAndroid.json",
     "NuxieRuntimeAndroid-BUILD_INPUTS.json",
     "NuxieRuntimeAndroid-SIZE_REPORT.json",
+)
+ANDROID_PREBUILT_FILES = (
+    "include/nux_capi.generated.h",
+    "jniLibs/arm64-v8a/libc++_shared.so",
+    "jniLibs/arm64-v8a/libnux_capi.so",
+    "jniLibs/x86_64/libc++_shared.so",
+    "jniLibs/x86_64/libnux_capi.so",
 )
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}\Z")
 _GIT_SHA_HEX = re.compile(r"^[0-9a-f]{40}\Z")
@@ -671,14 +679,12 @@ class BazelRuntime:
                 pending.unlink(missing_ok=True)
 
 
-def _publish_file_atomic(source, destination, *, expected_sha256=None):
-    source, destination = Path(source), Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+def _stage_file_copy(source, directory, prefix, *, expected_sha256=None):
+    source, directory = Path(source), Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
     pending = None
     try:
-        with tempfile.NamedTemporaryFile(
-            dir=destination.parent, prefix="." + destination.name + "-", delete=False
-        ) as stream:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=prefix, delete=False) as stream:
             pending = Path(stream.name)
             with source.open("rb") as reader:
                 shutil.copyfileobj(reader, stream)
@@ -686,11 +692,125 @@ def _publish_file_atomic(source, destination, *, expected_sha256=None):
             os.fsync(stream.fileno())
         os.chmod(pending, 0o644)
         if expected_sha256 is not None and digest(pending) != expected_sha256:
-            raise ValueError(f"artifact changed while being published: {destination.name}")
-        pending.replace(destination)
+            raise ValueError(f"artifact changed while being staged: {source.name}")
+        staged = pending
+        pending = None
+        return staged
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
+
+
+def _materialize_prebuilt_from_zip(archive_path, prebuilt_root):
+    """Extract the exact 5 verified Android prebuilt files as ordinary 0o644 files."""
+    archive_path, prebuilt_root = Path(archive_path), Path(prebuilt_root)
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        names = [info.filename for info in archive.infolist()]
+        if sorted(names) != sorted(ANDROID_PREBUILT_FILES):
+            raise ValueError(
+                f"verified Android archive entries differ from expected 5 prebuilt files: {names}"
+            )
+        for info in archive.infolist():
+            if info.is_dir():
+                raise ValueError(f"unexpected directory entry in Android archive: {info.filename}")
+            destination = prebuilt_root / info.filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            data = archive.read(info)
+            with destination.open("wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(destination, 0o644)
+
+
+def _publish_android_distribution_transaction(
+    *,
+    output_root,
+    products_dir,
+    expected_hashes,
+    report_path,
+    report_sha256,
+):
+    """Stage all 4 assets + build/{prebuilt,cross-host-report.json,BUILD_INPUTS.json} and commit transactionally."""
+    output_root = Path(output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+    for name in ANDROID_DISTRIBUTION_FILES:
+        dest = output_root / name
+        if dest.is_symlink() or dest.is_dir():
+            raise ValueError(f"refusing to overwrite non-regular destination path: {dest}")
+    build_dest = output_root / "build"
+    if build_dest.is_symlink() or (build_dest.exists() and not build_dest.is_dir()):
+        raise ValueError(f"refusing to overwrite non-directory build path: {build_dest}")
+
+    staged_files = {}
+    staged_build = None
+    backups = []
+    promoted = []
+    try:
+        for name in ANDROID_DISTRIBUTION_FILES:
+            staged_files[name] = _stage_file_copy(
+                products_dir / name,
+                output_root,
+                "." + name + "-",
+                expected_sha256=expected_hashes[name],
+            )
+        staged_build = Path(tempfile.mkdtemp(dir=output_root, prefix=".build-"))
+        os.chmod(staged_build, 0o755)
+        _materialize_prebuilt_from_zip(
+            staged_files["NuxieRuntimeAndroid.zip"],
+            staged_build / "prebuilt",
+        )
+        staged_report = _stage_file_copy(
+            report_path,
+            staged_build,
+            ".cross-host-report.json-",
+            expected_sha256=report_sha256,
+        )
+        os.rename(staged_report, staged_build / "cross-host-report.json")
+        staged_inputs = _stage_file_copy(
+            staged_files["NuxieRuntimeAndroid-BUILD_INPUTS.json"],
+            staged_build,
+            ".BUILD_INPUTS.json-",
+            expected_sha256=expected_hashes["NuxieRuntimeAndroid-BUILD_INPUTS.json"],
+        )
+        os.rename(staged_inputs, staged_build / "BUILD_INPUTS.json")
+
+        commit_pairs = [
+            (staged_files[name], output_root / name) for name in ANDROID_DISTRIBUTION_FILES
+        ] + [(staged_build, build_dest)]
+        try:
+            for _, dest in commit_pairs:
+                if dest.exists() or dest.is_symlink():
+                    backup = output_root / f".{dest.name}.backup-{uuid.uuid4().hex}"
+                    os.rename(dest, backup)
+                    backups.append((dest, backup))
+            for staged, dest in commit_pairs:
+                os.rename(staged, dest)
+                promoted.append(dest)
+                if dest == build_dest:
+                    staged_build = None
+                else:
+                    staged_files.pop(dest.name, None)
+        except BaseException:
+            for dest in reversed(promoted):
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest, ignore_errors=True)
+                else:
+                    dest.unlink(missing_ok=True)
+            for dest, backup in reversed(backups):
+                if backup.exists() or backup.is_symlink():
+                    os.rename(backup, dest)
+            raise
+        for _, backup in backups:
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup, ignore_errors=True)
+            else:
+                backup.unlink(missing_ok=True)
+    finally:
+        for leftover in staged_files.values():
+            leftover.unlink(missing_ok=True)
+        if staged_build is not None and staged_build.exists():
+            shutil.rmtree(staged_build, ignore_errors=True)
 
 
 def run_android_distribution(*, repo_root, output_root, source_revision, source_date_epoch, ndk_root):
@@ -730,9 +850,11 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
     report_path = evidence_dir / "report.json"
     if not report_path.is_file() or report_path.is_symlink():
         raise ValueError(f"pooled Android distribution missing evidence report: {report_path}")
+    report_bytes = report_path.read_bytes()
+    report_sha256 = hashlib.sha256(report_bytes).hexdigest()
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        report = json.loads(report_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f"pooled Android distribution evidence report is malformed: {report_path}") from error
     if not isinstance(report, dict):
         raise ValueError(f"pooled Android distribution evidence report must be a JSON object: {report_path}")
@@ -761,13 +883,13 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
     if not isinstance(outputs, dict):
         raise ValueError("pooled Android distribution report missing outputs map")
     expected_keys = {f"products/{name}" for name in ANDROID_DISTRIBUTION_FILES}
-    product_outputs = {key: value for key, value in outputs.items() if key.startswith("products/")}
-    if set(product_outputs) != expected_keys:
+    if set(outputs) != expected_keys:
         raise ValueError(
-            "pooled Android distribution report products differ from expected 4 files: "
-            f"missing={sorted(expected_keys - set(product_outputs))}, "
-            f"extra={sorted(set(product_outputs) - expected_keys)}"
+            "pooled Android distribution report outputs differ from expected 4 files: "
+            f"missing={sorted(expected_keys - set(outputs))}, "
+            f"extra={sorted(set(outputs) - expected_keys)}"
         )
+    product_outputs = outputs
 
     products_dir = delivered_resolved / "products"
     if not products_dir.is_dir() or products_dir.is_symlink():
@@ -835,18 +957,13 @@ def run_android_distribution(*, repo_root, output_root, source_revision, source_
             detail = (notes_result.stderr or notes_result.stdout).strip()
             raise ValueError(f"caller-side Android release-notes rendering failed:\n{detail}")
 
-    output_root.mkdir(parents=True, exist_ok=True)
-    stale_build = output_root / "build"
-    if stale_build.is_symlink():
-        stale_build.unlink()
-    elif stale_build.is_dir():
-        shutil.rmtree(stale_build)
-    for name in ANDROID_DISTRIBUTION_FILES:
-        _publish_file_atomic(
-            products_dir / name,
-            output_root / name,
-            expected_sha256=expected_hashes[name],
-        )
+    _publish_android_distribution_transaction(
+        output_root=output_root,
+        products_dir=products_dir,
+        expected_hashes=expected_hashes,
+        report_path=report_path,
+        report_sha256=report_sha256,
+    )
 
     print(
         f"Android archive: {output_root / 'NuxieRuntimeAndroid.zip'}\n"

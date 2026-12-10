@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -13,7 +14,9 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import uuid
 import zipfile
 import zlib
 
@@ -1103,19 +1106,31 @@ def resolve_ndk_prebuilt(ndk_root: pathlib.Path, expected_host_tag: str | None =
     return candidates[0]
 
 
-def validate_cross_host_report(report_path: pathlib.Path) -> dict[str, object]:
+def validate_cross_host_report(
+    report_path: pathlib.Path,
+    *,
+    repo_root: pathlib.Path,
+) -> dict[str, object]:
     if not report_path.is_file() or report_path.is_symlink():
         raise ContractError(f"cross-host distribution report must be an ordinary file: {report_path}")
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        report_bytes = report_path.read_bytes()
+        report = json.loads(report_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ContractError(f"cross-host distribution report is malformed: {report_path}") from error
     if not isinstance(report, dict):
         raise ContractError("cross-host distribution report must be a JSON object")
     if report.get("schema") != "nuxie-android-distribution-result.v1":
         raise ContractError(f"unexpected cross-host distribution report schema: {report.get('schema')!r}")
-    if report.get("exitCode") != 0:
+    if report.get("exitCode") != 0 or isinstance(report.get("exitCode"), bool):
         raise ContractError(f"cross-host distribution report recorded non-zero exitCode: {report.get('exitCode')!r}")
+    run_id = report.get("runId")
+    try:
+        canonical_run_id = str(uuid.UUID(run_id)) if isinstance(run_id, str) else None
+    except ValueError as error:
+        raise ContractError(f"cross-host distribution report has invalid runId: {run_id!r}") from error
+    if canonical_run_id is None or canonical_run_id != run_id:
+        raise ContractError(f"cross-host distribution report runId must be a canonical UUID: {run_id!r}")
     invocation = report.get("invocation")
     if not isinstance(invocation, dict):
         raise ContractError("cross-host distribution report missing invocation metadata")
@@ -1144,6 +1159,80 @@ def validate_cross_host_report(report_path: pathlib.Path) -> dict[str, object]:
         )
     for key in sorted(expected_keys):
         require_sha256(outputs[key], f"cross-host distribution report output {key}")
+
+    # Authenticate the report against the local homelab runner's separate receipt channel
+    # under <repo_root>/.nuxie/homelab/<runId>/ (never trusting the artifact directory alone).
+    nuxie_dir = repo_root / ".nuxie"
+    homelab_dir = nuxie_dir / "homelab"
+    run_dir = homelab_dir / run_id
+    if (
+        nuxie_dir.is_symlink()
+        or homelab_dir.is_symlink()
+        or run_dir.is_symlink()
+        or not run_dir.is_dir()
+        or not run_dir.resolve().is_relative_to(repo_root.resolve())
+    ):
+        raise ContractError(
+            f"cross-host distribution report is not authenticated by local homelab run directory: {run_dir}"
+        )
+    receipt_path = run_dir / "modal-result.json"
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        raise ContractError(f"homelab receipt modal-result.json is missing: {receipt_path}")
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ContractError(f"homelab receipt modal-result.json is malformed: {receipt_path}") from error
+    if not isinstance(receipt, dict):
+        raise ContractError(f"homelab receipt modal-result.json must be a JSON object: {receipt_path}")
+    if receipt.get("runId") != run_id:
+        raise ContractError(
+            f"homelab receipt runId {receipt.get('runId')!r} differs from report runId {run_id!r}"
+        )
+    if receipt.get("exitCode") != 0 or isinstance(receipt.get("exitCode"), bool):
+        raise ContractError(
+            f"homelab receipt recorded non-zero exitCode: {receipt.get('exitCode')!r}"
+        )
+    call_id = receipt.get("callId")
+    if not isinstance(call_id, str) or not call_id.strip():
+        raise ContractError("homelab receipt missing non-empty callId")
+    result_sha256 = receipt.get("resultSha256")
+    require_sha256(result_sha256, "homelab receipt resultSha256")
+
+    tarball_path = run_dir / "result.tar.gz"
+    if not tarball_path.is_file() or tarball_path.is_symlink():
+        raise ContractError(f"homelab receipt archive result.tar.gz is missing: {tarball_path}")
+    tarball_bytes = tarball_path.read_bytes()
+    actual_tarball_sha256 = sha256_bytes(tarball_bytes)
+    if actual_tarball_sha256 != result_sha256:
+        raise ContractError(
+            f"homelab receipt result.tar.gz SHA-256 mismatch: expected {result_sha256}, got {actual_tarball_sha256}"
+        )
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as archive:
+            matches = [
+                member
+                for member in archive.getmembers()
+                if member.name in ("evidence/report.json", "./evidence/report.json")
+            ]
+            if len(matches) != 1:
+                raise ContractError(
+                    f"homelab receipt archive must contain one evidence/report.json; found {len(matches)}"
+                )
+            member = matches[0]
+            if not member.isreg():
+                raise ContractError(
+                    "homelab receipt archive evidence/report.json must be an ordinary regular file"
+                )
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise ContractError("homelab receipt archive evidence/report.json could not be read")
+            embedded_report_bytes = extracted.read()
+    except (tarfile.TarError, OSError) as error:
+        raise ContractError(f"homelab receipt archive result.tar.gz is malformed: {tarball_path}") from error
+    if embedded_report_bytes != report_bytes:
+        raise ContractError(
+            "cross-host distribution report differs byte-for-byte from authenticated evidence/report.json in result.tar.gz"
+        )
     return report
 
 
@@ -1328,7 +1417,7 @@ def verify_artifact(
     input_bytes = inputs_path.read_bytes()
     build_inputs = validate_build_inputs(json.loads(input_bytes), input_bytes)
     if cross_host_report is not None:
-        report = validate_cross_host_report(cross_host_report)
+        report = validate_cross_host_report(cross_host_report, repo_root=repo_root)
         verify_cross_host_report_outputs(artifact_root, report)
         prebuilt = resolve_ndk_prebuilt(ndk_root)
         verify_cross_host_inputs(repo_root, build_inputs, ndk_root, prebuilt, report)

@@ -1,10 +1,12 @@
 import copy
+import fcntl
 import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from types import SimpleNamespace
@@ -1012,7 +1014,8 @@ class NestedModalFlagsTests(unittest.TestCase):
 class AndroidDistributionOverflowTests(unittest.TestCase):
     @staticmethod
     def _make_delivered_run(root, source_revision, source_date_epoch, *, platform="linux"):
-        run_dir = root / ".nuxie/homelab/run-dist-1"
+        run_id = "11111111-2222-4333-8444-555555555555"
+        run_dir = root / ".nuxie/homelab" / run_id
         products = run_dir / "products"
         products.mkdir(parents=True, exist_ok=True)
         outputs = {}
@@ -1030,6 +1033,7 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
             outputs[f"products/{name}"] = digest(path)
         report = {
             "schema": "nuxie-android-distribution-result.v1",
+            "runId": run_id,
             "exitCode": 0,
             "invocation": {
                 "platform": platform,
@@ -1130,13 +1134,13 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                 (run_dir / "products/NuxieRuntimeAndroid-BUILD_INPUTS.json").read_bytes(),
             )
             self.assertEqual(stat.S_IMODE(retained_inputs.stat().st_mode), 0o644)
-            # No leftover temp/backup files in output_root.
+            # No leftover temp/backup files in output_root (only the 4 assets, build/, and publish lock).
             self.assertEqual(
                 sorted(p.name for p in out.iterdir()),
-                sorted([*ANDROID_DISTRIBUTION_FILES, "build"]),
+                sorted([*ANDROID_DISTRIBUTION_FILES, "build", ".nux-capi-android.publish.lock"]),
             )
 
-    def test_android_distribution_transactional_publication_rejects_bad_dest_and_rolls_back_on_rename_error(self):
+    def test_android_distribution_transactional_publication_locks_preserves_live_files_and_rolls_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             ndk = root / "ndk"
@@ -1164,38 +1168,92 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                     )
             self.assertEqual((out_dir_clash / "NuxieRuntimeAndroid.zip").read_bytes(), b"original-zip")
 
-            # Case 2: os.rename fails mid-promotion -> rolls back all 4 files and prior build/ tree.
+            # Case 2: os.replace fails mid-promotion -> live unpromoted files were never deleted/moved,
+            # and rollback atomically restores all 4 files and prior build/ tree with zero leftover temps.
             out_rollback = root / "out-rollback"
             (out_rollback / "build").mkdir(parents=True)
             (out_rollback / "build/prior.txt").write_bytes(b"prior-build")
             for name in ANDROID_DISTRIBUTION_FILES:
                 (out_rollback / name).write_bytes(f"original-{name}".encode("utf-8"))
 
-            real_rename = os.rename
-            promotions_seen = 0
+            real_replace = os.replace
+            real_flock = fcntl.flock
+            flock_ops = []
+            live_intact_at_failure = []
+            failed_once = False
 
-            def flaky_rename(src, dst):
-                nonlocal promotions_seen
-                if Path(dst) == out_rollback / "NuxieRuntimeAndroid-BUILD_INPUTS.json" and promotions_seen == 0:
-                    promotions_seen += 1
-                    raise OSError("simulated mid-commit rename failure")
-                return real_rename(src, dst)
+            def tracked_flock(fd, op):
+                flock_ops.append(op)
+                return real_flock(fd, op)
+
+            def flaky_replace(src, dst):
+                nonlocal failed_once
+                if Path(dst) == out_rollback / "NuxieRuntimeAndroid-BUILD_INPUTS.json" and not failed_once:
+                    failed_once = True
+                    # Unpromoted live files must still exist intact at their live paths!
+                    live_intact_at_failure.append(
+                        (out_rollback / "NuxieRuntimeAndroid-BUILD_INPUTS.json").read_bytes()
+                    )
+                    live_intact_at_failure.append(
+                        (out_rollback / "NuxieRuntimeAndroid-SIZE_REPORT.json").read_bytes()
+                    )
+                    raise OSError("simulated mid-commit replace failure")
+                return real_replace(src, dst)
 
             with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
                     patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc), \
-                    patch("tools.bazel_runtime_build.os.rename", side_effect=flaky_rename):
-                with self.assertRaisesRegex(OSError, "simulated mid-commit rename failure"):
+                    patch("tools.bazel_runtime_build.fcntl.flock", side_effect=tracked_flock), \
+                    patch("tools.bazel_runtime_build.os.replace", side_effect=flaky_replace):
+                with self.assertRaisesRegex(OSError, "simulated mid-commit replace failure"):
                     run_android_distribution(
                         repo_root=root, output_root=out_rollback, source_revision=rev,
                         source_date_epoch=epoch, ndk_root=ndk,
                     )
+            self.assertEqual(flock_ops, [fcntl.LOCK_EX, fcntl.LOCK_UN])
+            self.assertEqual(
+                live_intact_at_failure,
+                [b"original-NuxieRuntimeAndroid-BUILD_INPUTS.json", b"original-NuxieRuntimeAndroid-SIZE_REPORT.json"],
+            )
             for name in ANDROID_DISTRIBUTION_FILES:
                 self.assertEqual((out_rollback / name).read_bytes(), f"original-{name}".encode("utf-8"))
             self.assertEqual((out_rollback / "build/prior.txt").read_bytes(), b"prior-build")
             self.assertEqual(
                 sorted(p.name for p in out_rollback.iterdir()),
-                sorted([*ANDROID_DISTRIBUTION_FILES, "build"]),
+                sorted([*ANDROID_DISTRIBUTION_FILES, "build", ".nux-capi-android.publish.lock"]),
             )
+
+            # Case 3: Holding the exclusive lock serializes a concurrent publication cleanly.
+            out_locked = root / "out-locked"
+            out_locked.mkdir()
+            lock_path = out_locked / ".nux-capi-android.publish.lock"
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            finished = threading.Event()
+            worker_error = []
+
+            def run_worker():
+                try:
+                    with patch("tools.bazel_runtime_build.pool_router", return_value=router), \
+                            patch("tools.bazel_runtime_build.subprocess.run", return_value=ok_subproc):
+                        run_android_distribution(
+                            repo_root=root, output_root=out_locked, source_revision=rev,
+                            source_date_epoch=epoch, ndk_root=ndk,
+                        )
+                except BaseException as error:
+                    worker_error.append(error)
+                finally:
+                    finished.set()
+
+            thread = threading.Thread(target=run_worker)
+            thread.start()
+            self.assertFalse(finished.wait(timeout=0.15))
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+            thread.join(timeout=5.0)
+            self.assertTrue(finished.is_set())
+            self.assertEqual(worker_error, [])
+            for name in ANDROID_DISTRIBUTION_FILES:
+                self.assertTrue((out_locked / name).is_file())
 
     def test_android_distribution_fails_closed_on_remote_error_or_tampered_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1232,6 +1290,68 @@ class AndroidDistributionOverflowTests(unittest.TestCase):
                         source_date_epoch=epoch, ndk_root=ndk,
                     )
             self.assertFalse((out / "NuxieRuntimeAndroid.zip").exists())
+
+    def test_android_distribution_passes_local_command_and_handles_local_first_outcome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            out = root / "out"
+            ndk = root / "ndk"
+            ndk.mkdir()
+            rev = "a" * 40
+            epoch = 1700000000
+            seen = []
+
+            def local_first_ok(repo_root, source_revision, source_date_epoch, *, local_command=None):
+                seen.append((repo_root, source_revision, source_date_epoch, local_command))
+                return (0, None)
+
+            ok_router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=local_first_ok,
+            )
+            with patch("tools.bazel_runtime_build.pool_router", return_value=ok_router), \
+                    patch("tools.bazel_runtime_build.subprocess.run") as mock_subproc:
+                status = run_android_distribution(
+                    repo_root=root, output_root=out, source_revision=rev,
+                    source_date_epoch=epoch, ndk_root=ndk,
+                )
+            self.assertEqual(status, 0)
+            mock_subproc.assert_not_called()
+            self.assertEqual(
+                seen,
+                [(root, rev, epoch, ["/bin/bash", str(root / "tools/build-nux-capi-android.sh"), str(out)])],
+            )
+
+            # Non-zero exit from local-first execution fails closed.
+            fail_router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=lambda r, s, e, local_command=None: (3, None),
+            )
+            with patch("tools.bazel_runtime_build.pool_router", return_value=fail_router):
+                with self.assertRaisesRegex(ValueError, "local-first Android distribution failed with exit code 3"):
+                    run_android_distribution(
+                        repo_root=root, output_root=out, source_revision=rev,
+                        source_date_epoch=epoch, ndk_root=ndk,
+                    )
+
+            # Older 3-argument router signature (no local_command param) still works cleanly.
+            legacy_seen = []
+
+            def legacy_router_fn(repo_root, source_revision, source_date_epoch):
+                legacy_seen.append((repo_root, source_revision, source_date_epoch))
+                return None
+
+            legacy_router = SimpleNamespace(
+                runtime_android_distribution_supported=1,
+                android_distribution=legacy_router_fn,
+            )
+            with patch("tools.bazel_runtime_build.pool_router", return_value=legacy_router):
+                status = run_android_distribution(
+                    repo_root=root, output_root=out, source_revision=rev,
+                    source_date_epoch=epoch, ndk_root=ndk,
+                )
+            self.assertEqual(status, ANDROID_DISTRIBUTION_FALLBACK_EXIT)
+            self.assertEqual(legacy_seen, [(root, rev, epoch)])
 
 
 if __name__ == "__main__":

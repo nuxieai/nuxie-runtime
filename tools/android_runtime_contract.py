@@ -18,9 +18,19 @@ import zipfile
 import zlib
 
 try:
-    from .bazel_runtime_build import ANDROID_LABEL, BAZEL_VERSION, BazelRuntime
+    from .bazel_runtime_build import (
+        ANDROID_LABEL,
+        BAZEL_VERSION,
+        BazelRuntime,
+        _expected_platform_for_host,
+    )
 except ImportError:
-    from bazel_runtime_build import ANDROID_LABEL, BAZEL_VERSION, BazelRuntime
+    from bazel_runtime_build import (
+        ANDROID_LABEL,
+        BAZEL_VERSION,
+        BazelRuntime,
+        _expected_platform_for_host,
+    )
 from collections.abc import Sequence
 
 
@@ -105,6 +115,10 @@ PROVENANCE = re.compile(
 EXPECTED_NEEDED = {
     "libnux_capi.so": {"libc++_shared.so", "libc.so", "libdl.so", "liblog.so", "libm.so"},
     "libc++_shared.so": {"libc.so", "libdl.so", "libm.so"},
+}
+CROSS_HOST_NDK_TAGS = {
+    "linux": "linux-x86_64",
+    "macos": "darwin-x86_64",
 }
 
 
@@ -1085,15 +1099,122 @@ def resolve_ndk_prebuilt(ndk_root: pathlib.Path, expected_host_tag: str | None =
     return candidates[0]
 
 
+def validate_cross_host_report(report_path: pathlib.Path) -> dict[str, object]:
+    if not report_path.is_file() or report_path.is_symlink():
+        raise ContractError(f"cross-host distribution report must be an ordinary file: {report_path}")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ContractError(f"cross-host distribution report is malformed: {report_path}") from error
+    if not isinstance(report, dict):
+        raise ContractError("cross-host distribution report must be a JSON object")
+    if report.get("schema") != "nuxie-android-distribution-result.v1":
+        raise ContractError(f"unexpected cross-host distribution report schema: {report.get('schema')!r}")
+    if report.get("exitCode") != 0:
+        raise ContractError(f"cross-host distribution report recorded non-zero exitCode: {report.get('exitCode')!r}")
+    invocation = report.get("invocation")
+    if not isinstance(invocation, dict):
+        raise ContractError("cross-host distribution report missing invocation metadata")
+    if invocation.get("platform") != "linux":
+        raise ContractError(
+            f"cross-host distribution report must execute on 'linux', found {invocation.get('platform')!r}"
+        )
+    if invocation.get("ndkVersion") != ANDROID_NDK_VERSION:
+        raise ContractError(
+            f"cross-host distribution report ndkVersion must be {ANDROID_NDK_VERSION!r}, "
+            f"found {invocation.get('ndkVersion')!r}"
+        )
+    admission = report.get("hostAdmission")
+    owner = admission.get("owner") if isinstance(admission, dict) else None
+    if not isinstance(owner, str) or not owner.strip():
+        raise ContractError("cross-host distribution report missing verified hostAdmission.owner")
+    return report
+
+
+def verify_cross_host_inputs(
+    repo_root: pathlib.Path,
+    document: dict[str, object],
+    ndk_root: pathlib.Path,
+    local_prebuilt: pathlib.Path,
+    report: dict[str, object],
+) -> None:
+    del ndk_root  # NDK version already verified by resolve_ndk_root before calling.
+    current_revision = command_output(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"]
+    )
+    if current_revision != document["sourceRevision"]:
+        raise ContractError("current checkout differs from the artifact source revision")
+    invocation = report["invocation"]
+    if invocation.get("sourceRevision") != current_revision:
+        raise ContractError("cross-host report sourceRevision differs from current checkout")
+    current_epoch = int(
+        command_output(["git", "-C", str(repo_root), "show", "-s", "--format=%ct", "HEAD"])
+    )
+    if current_epoch != document["configuration"]["sourceDateEpoch"]:
+        raise ContractError("current checkout commit timestamp differs from build-input sourceDateEpoch")
+    if invocation.get("sourceDateEpoch") != current_epoch:
+        raise ContractError("cross-host report sourceDateEpoch differs from current checkout")
+
+    resolved_root = repo_root.resolve()
+    for record in document["files"]:
+        path = repo_root / record["path"]
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or not path.resolve().is_relative_to(resolved_root)
+            or sha256_file(path) != record["sha256"]
+        ):
+            raise ContractError(f"current source differs from build input {record['path']}")
+
+    rustc = document["configuration"]["rustc"]
+    host_match = re.search(r"\bhost:\s*(\S+)", rustc)
+    if host_match is None:
+        raise ContractError("cross-host build inputs rustc omits attested host triple")
+    host = host_match.group(1)
+    try:
+        rustc_platform = _expected_platform_for_host(host)
+    except ValueError as error:
+        raise ContractError(str(error)) from error
+    report_platform = invocation["platform"]
+    if rustc_platform != report_platform:
+        raise ContractError(
+            f"cross-host build inputs rustc host {host!r} (platform {rustc_platform!r}) "
+            f"differs from report platform {report_platform!r}"
+        )
+    expected_ndk_tag = CROSS_HOST_NDK_TAGS.get(report_platform)
+    actual_ndk_tag = document["configuration"]["androidNdkHostTag"]
+    if actual_ndk_tag != expected_ndk_tag:
+        raise ContractError(
+            f"cross-host build inputs androidNdkHostTag {actual_ndk_tag!r} "
+            f"differs from expected {expected_ndk_tag!r} for platform {report_platform!r}"
+        )
+
+    sysroot_lib = local_prebuilt / "sysroot/usr/lib"
+    for abi, (target, _) in ABI_TARGETS.items():
+        if (
+            sha256_file(sysroot_lib / target / "libc++_shared.so")
+            != document["ndkRuntimeLibraries"][abi]
+        ):
+            raise ContractError(f"current Android NDK runtime library differs for {abi}")
+
+
 def verify_current_inputs(
     repo_root: pathlib.Path,
     document: dict[str, object],
     ndk_root: pathlib.Path,
     prebuilt: pathlib.Path,
+    *,
+    expected_source_revision: str | None = None,
 ) -> None:
-    current_revision = command_output(
-        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"]
-    )
+    if expected_source_revision is not None:
+        if os.environ.get("_NUXIE_POOL_NESTED") != "1":
+            raise ContractError("--expected-source-revision is only allowed when _NUXIE_POOL_NESTED=1")
+        require_source_revision(expected_source_revision, "expected source revision")
+        current_revision = expected_source_revision
+    else:
+        current_revision = command_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"]
+        )
     if current_revision != document["sourceRevision"]:
         raise ContractError("current checkout differs from the artifact source revision")
     for record in document["files"]:
@@ -1153,7 +1274,15 @@ def verify_artifact(
     artifact_root: pathlib.Path,
     ndk_root: pathlib.Path,
     release_revision: str | None,
+    expected_source_revision: str | None = None,
+    cross_host_report: pathlib.Path | None = None,
 ) -> None:
+    if expected_source_revision is not None and cross_host_report is not None:
+        raise ContractError("--expected-source-revision and --cross-host-report are mutually exclusive")
+    if expected_source_revision is not None:
+        if os.environ.get("_NUXIE_POOL_NESTED") != "1":
+            raise ContractError("--expected-source-revision is only allowed when _NUXIE_POOL_NESTED=1")
+        require_source_revision(expected_source_revision, "expected source revision")
     archive = artifact_root / ARTIFACT_NAME
     metadata_path = artifact_root / METADATA_NAME
     inputs_path = artifact_root / BUILD_INPUTS_NAME
@@ -1165,10 +1294,21 @@ def verify_artifact(
 
     input_bytes = inputs_path.read_bytes()
     build_inputs = validate_build_inputs(json.loads(input_bytes), input_bytes)
-    prebuilt = resolve_ndk_prebuilt(
-        ndk_root, build_inputs["configuration"]["androidNdkHostTag"]
-    )
-    verify_current_inputs(repo_root, build_inputs, ndk_root, prebuilt)
+    if cross_host_report is not None:
+        report = validate_cross_host_report(cross_host_report)
+        prebuilt = resolve_ndk_prebuilt(ndk_root)
+        verify_cross_host_inputs(repo_root, build_inputs, ndk_root, prebuilt, report)
+    else:
+        prebuilt = resolve_ndk_prebuilt(
+            ndk_root, build_inputs["configuration"]["androidNdkHostTag"]
+        )
+        verify_current_inputs(
+            repo_root,
+            build_inputs,
+            ndk_root,
+            prebuilt,
+            expected_source_revision=expected_source_revision,
+        )
     contents = validate_zip(archive)
     committed_header = (repo_root / "crates/nux-capi/include/nux_capi.generated.h").read_bytes()
     if contents["include/nux_capi.generated.h"] != committed_header:
@@ -1410,6 +1550,8 @@ def create_parser() -> argparse.ArgumentParser:
     verify.add_argument("--artifact-root", required=True, type=pathlib.Path)
     verify.add_argument("--ndk-root")
     verify.add_argument("--release-revision")
+    verify.add_argument("--expected-source-revision")
+    verify.add_argument("--cross-host-report", type=pathlib.Path)
     return parser
 
 
@@ -1458,6 +1600,12 @@ def main(arguments: Sequence[str]) -> int:
             artifact_root=parsed.artifact_root.resolve(),
             ndk_root=resolve_ndk_root(parsed.ndk_root),
             release_revision=release_revision,
+            expected_source_revision=parsed.expected_source_revision,
+            cross_host_report=(
+                pathlib.Path(os.path.abspath(parsed.cross_host_report))
+                if parsed.cross_host_report is not None
+                else None
+            ),
         )
         print("NuxieRuntimeAndroid.zip satisfies the immutable ABI-v4 Android contract")
     return 0

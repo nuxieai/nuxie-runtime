@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import pathlib
 import stat
 import struct
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import tools.android_runtime_contract as android_runtime_contract
@@ -39,12 +41,16 @@ from tools.android_runtime_contract import sha256_bytes
 from tools.android_runtime_contract import size_report
 from tools.android_runtime_contract import validate_budget
 from tools.android_runtime_contract import validate_build_inputs
+from tools.android_runtime_contract import validate_cross_host_report
 from tools.android_runtime_contract import validate_elf_header
 from tools.android_runtime_contract import validate_headers
 from tools.android_runtime_contract import validate_metadata
 from tools.android_runtime_contract import validate_provenance
 from tools.android_runtime_contract import validate_size_report
 from tools.android_runtime_contract import validate_zip
+from tools.android_runtime_contract import verify_artifact
+from tools.android_runtime_contract import verify_cross_host_inputs
+from tools.android_runtime_contract import verify_current_inputs
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -691,6 +697,179 @@ class PipelineContractTests(unittest.TestCase):
         builder = (REPO_ROOT / "tools/build-nux-capi-android.sh").read_text()
         self.assertIn(notes_command, builder)
         self.assertLess(builder.index('android_runtime_contract.py" verify'), builder.index(notes_command))
+
+    def test_builder_rejects_nested_flags_outside_nested_execution(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "_NUXIE_POOL_NESTED"}
+        for flag, value in (
+            ("--nested-source-revision", "a" * 40),
+            ("--nested-source-date-epoch", "1700000000"),
+        ):
+            with self.subTest(flag=flag):
+                rejected = subprocess.run(
+                    [str(REPO_ROOT / "tools/build-nux-capi-android.sh"), flag, value],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rejected.returncode, 2)
+                self.assertIn("_NUXIE_POOL_NESTED=1", rejected.stderr)
+
+        partial = subprocess.run(
+            [str(REPO_ROOT / "tools/build-nux-capi-android.sh"), "--nested-source-revision", "a" * 40],
+            env=dict(env, _NUXIE_POOL_NESTED="1"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(partial.returncode, 2)
+        self.assertIn("must be provided together", partial.stderr)
+
+
+class CrossHostAndNestedVerificationTests(unittest.TestCase):
+    def _build_fixture(self, root: pathlib.Path):
+        repo = root / "repo"
+        repo.mkdir()
+        (repo / "src.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "src.rs"], check=True)
+        commit_env = dict(
+            os.environ,
+            GIT_AUTHOR_DATE="1700000000 +0000",
+            GIT_COMMITTER_DATE="1700000000 +0000",
+        )
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=commit_env, check=True)
+        head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], text=True).strip()
+        epoch = int(subprocess.check_output(["git", "-C", str(repo), "show", "-s", "--format=%ct", "HEAD"], text=True).strip())
+
+        ndk = root / "ndk/29.0.14206865"
+        local_prebuilt = ndk / "toolchains/llvm/prebuilt/darwin-x86_64"
+        arm_libcxx = local_prebuilt / "sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+        x64_libcxx = local_prebuilt / "sysroot/usr/lib/x86_64-linux-android/libc++_shared.so"
+        arm_libcxx.parent.mkdir(parents=True)
+        x64_libcxx.parent.mkdir(parents=True)
+        arm_libcxx.write_bytes(b"arm64-libcxx-bytes")
+        x64_libcxx.write_bytes(b"x86_64-libcxx-bytes")
+        (ndk / "source.properties").write_text(f"Pkg.Revision = {ANDROID_NDK_VERSION}\n", encoding="utf-8")
+
+        document = valid_inputs()
+        document["sourceRevision"] = head
+        document["configuration"]["sourceDateEpoch"] = epoch
+        document["configuration"]["androidNdkHostTag"] = "linux-x86_64"
+        document["configuration"]["rustc"] = (
+            f"rustc {RUST_TOOLCHAIN} (e408947bf) host: x86_64-unknown-linux-gnu release: {RUST_TOOLCHAIN}"
+        )
+        document["files"] = [{"path": "src.rs", "sha256": sha256_bytes((repo / "src.rs").read_bytes())}]
+        document["ndkRuntimeLibraries"] = {
+            "arm64-v8a": sha256_bytes(arm_libcxx.read_bytes()),
+            "x86_64": sha256_bytes(x64_libcxx.read_bytes()),
+        }
+
+        report_data = {
+            "schema": "nuxie-android-distribution-result.v1",
+            "exitCode": 0,
+            "invocation": {
+                "platform": "linux",
+                "sourceRevision": head,
+                "sourceDateEpoch": epoch,
+                "ndkVersion": ANDROID_NDK_VERSION,
+            },
+            "hostAdmission": {"owner": "modal"},
+        }
+        report_path = root / "report.json"
+        report_path.write_text(json.dumps(report_data), encoding="utf-8")
+        return repo, ndk, local_prebuilt, document, report_path, report_data
+
+    def test_cross_host_verification_passes_on_matching_linux_evidence_and_fails_closed_on_mismatches(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            repo, ndk, local_prebuilt, document, report_path, report_data = self._build_fixture(root)
+
+            # Valid Linux-attested cross-host evidence passes against macOS local NDK.
+            report = validate_cross_host_report(report_path)
+            verify_cross_host_inputs(repo, document, ndk, local_prebuilt, report)
+
+            # Symlink report is rejected.
+            link = root / "report-link.json"
+            link.symlink_to(report_path)
+            with self.assertRaisesRegex(ContractError, "ordinary file"):
+                validate_cross_host_report(link)
+
+            # Missing hostAdmission.owner, wrong platform, wrong schema, non-zero exitCode fail closed.
+            for patch_fn, pattern in (
+                (lambda r: r.update(schema="other.v1"), "unexpected cross-host distribution report schema"),
+                (lambda r: r.update(exitCode=1), "non-zero exitCode"),
+                (lambda r: r["invocation"].update(platform="macos"), "must execute on 'linux'"),
+                (lambda r: r["hostAdmission"].update(owner=""), "missing verified hostAdmission\\.owner"),
+            ):
+                with self.subTest(pattern=pattern):
+                    bad = copy.deepcopy(report_data)
+                    patch_fn(bad)
+                    bad_path = root / "bad-report.json"
+                    bad_path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaisesRegex(ContractError, pattern):
+                        validate_cross_host_report(bad_path)
+
+            # Mismatched git HEAD.
+            bad_rev = copy.deepcopy(document)
+            bad_rev["sourceRevision"] = "b" * 40
+            with self.assertRaisesRegex(ContractError, "differs from the artifact source revision"):
+                verify_cross_host_inputs(repo, bad_rev, ndk, local_prebuilt, report)
+
+            # Mismatched sourceDateEpoch.
+            bad_epoch = copy.deepcopy(document)
+            bad_epoch["configuration"]["sourceDateEpoch"] = 1700000001
+            with self.assertRaisesRegex(ContractError, "commit timestamp differs"):
+                verify_cross_host_inputs(repo, bad_epoch, ndk, local_prebuilt, report)
+
+            # Mismatched rustc host vs report platform.
+            bad_rustc = copy.deepcopy(document)
+            bad_rustc["configuration"]["rustc"] = (
+                f"rustc {RUST_TOOLCHAIN} (e408947bf) host: aarch64-apple-darwin release: {RUST_TOOLCHAIN}"
+            )
+            with self.assertRaisesRegex(ContractError, "differs from report platform 'linux'"):
+                verify_cross_host_inputs(repo, bad_rustc, ndk, local_prebuilt, report)
+
+            # Missing host triple in rustc.
+            short_rustc = copy.deepcopy(document)
+            short_rustc["configuration"]["rustc"] = f"rustc {RUST_TOOLCHAIN} (e408947bf)"
+            with self.assertRaisesRegex(ContractError, "omits attested host triple"):
+                verify_cross_host_inputs(repo, short_rustc, ndk, local_prebuilt, report)
+
+            # Mismatched androidNdkHostTag.
+            bad_tag = copy.deepcopy(document)
+            bad_tag["configuration"]["androidNdkHostTag"] = "darwin-x86_64"
+            with self.assertRaisesRegex(ContractError, "androidNdkHostTag"):
+                verify_cross_host_inputs(repo, bad_tag, ndk, local_prebuilt, report)
+
+            # Mismatched libc++_shared.so.
+            bad_libcxx = copy.deepcopy(document)
+            bad_libcxx["ndkRuntimeLibraries"]["arm64-v8a"] = "f" * 64
+            with self.assertRaisesRegex(ContractError, "runtime library differs for arm64-v8a"):
+                verify_cross_host_inputs(repo, bad_libcxx, ndk, local_prebuilt, report)
+
+            # Modified source file fails closed.
+            (repo / "src.rs").write_text("pub fn tampered() {}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ContractError, "current source differs from build input src\\.rs"):
+                verify_cross_host_inputs(repo, document, ndk, local_prebuilt, report)
+
+    def test_expected_source_revision_requires_nested_env_and_is_mutually_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ContractError, "_NUXIE_POOL_NESTED=1"):
+                    verify_current_inputs(
+                        root, valid_inputs(), root, root, expected_source_revision="a" * 40
+                    )
+                with self.assertRaisesRegex(ContractError, "mutually exclusive"):
+                    verify_artifact(
+                        repo_root=root,
+                        artifact_root=root,
+                        ndk_root=root,
+                        release_revision=None,
+                        expected_source_revision="a" * 40,
+                        cross_host_report=root / "report.json",
+                    )
 
 
 if __name__ == "__main__":

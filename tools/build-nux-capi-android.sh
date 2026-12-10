@@ -10,7 +10,67 @@ features="android-vulkan,scripting,android-authored-wgsl"
 targets=(aarch64-linux-android x86_64-linux-android)
 abis=(arm64-v8a x86_64)
 
-if [[ "${1:-}" == "--plan" ]]; then
+plan_only=0
+requested_output_root=""
+output_given=0
+nested_source_revision=""
+nested_source_date_epoch=""
+nested_rev_given=0
+nested_epoch_given=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plan)
+            if [[ "${output_given}" -ne 0 || "${nested_rev_given}" -ne 0 || "${nested_epoch_given}" -ne 0 || $# -ne 1 ]]; then
+                echo "usage: $0 [output-directory] | --plan" >&2
+                exit 2
+            fi
+            plan_only=1
+            shift
+            ;;
+        --nested-source-revision)
+            if [[ "${_NUXIE_POOL_NESTED:-}" != "1" ]]; then
+                echo "--nested-source-revision is only allowed when _NUXIE_POOL_NESTED=1" >&2
+                exit 2
+            fi
+            if [[ $# -lt 2 || "${nested_rev_given}" -ne 0 ]]; then
+                echo "usage: $0 [output-directory] | --plan" >&2
+                exit 2
+            fi
+            nested_source_revision="$2"
+            nested_rev_given=1
+            shift 2
+            ;;
+        --nested-source-date-epoch)
+            if [[ "${_NUXIE_POOL_NESTED:-}" != "1" ]]; then
+                echo "--nested-source-date-epoch is only allowed when _NUXIE_POOL_NESTED=1" >&2
+                exit 2
+            fi
+            if [[ $# -lt 2 || "${nested_epoch_given}" -ne 0 ]]; then
+                echo "usage: $0 [output-directory] | --plan" >&2
+                exit 2
+            fi
+            nested_source_date_epoch="$2"
+            nested_epoch_given=1
+            shift 2
+            ;;
+        -*)
+            echo "usage: $0 [output-directory] | --plan" >&2
+            exit 2
+            ;;
+        *)
+            if [[ "${output_given}" -ne 0 ]]; then
+                echo "usage: $0 [output-directory] | --plan" >&2
+                exit 2
+            fi
+            requested_output_root="$1"
+            output_given=1
+            shift
+            ;;
+    esac
+done
+
+if [[ "${plan_only}" -eq 1 ]]; then
     printf '%s\n' \
         'artifact: NuxieRuntimeAndroid.zip' \
         "release-tag: $(python3 "${script_dir}/android_runtime_contract.py" release-tag)" \
@@ -27,12 +87,15 @@ if [[ "${1:-}" == "--plan" ]]; then
         'qualification: ABI4 layout/header/exports, ELF architecture/DT_NEEDED/16-KiB LOAD alignment, provenance, checksums, size budget'
     exit 0
 fi
-if [[ $# -gt 1 ]]; then
-    echo "usage: $0 [output-directory] | --plan" >&2
+
+if [[ "${nested_rev_given}" -ne "${nested_epoch_given}" ]]; then
+    echo "--nested-source-revision and --nested-source-date-epoch must be provided together" >&2
     exit 2
 fi
 
-requested_output_root="${1:-${repo_root}/target/nux-capi-android}"
+if [[ "${output_given}" -eq 0 ]]; then
+    requested_output_root="${repo_root}/target/nux-capi-android"
+fi
 if [[ -z "${requested_output_root}" ]]; then
     echo "refusing an empty output path" >&2
     exit 2
@@ -46,14 +109,30 @@ case "${output_root}" in
         ;;
 esac
 
-source_revision="$(git -C "${repo_root}" rev-parse --verify HEAD)"
-if [[ ! "${source_revision}" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "source revision is not a full Git SHA: ${source_revision}" >&2
-    exit 3
-fi
-if [[ -n "$(git -C "${repo_root}" status --porcelain --untracked-files=all)" ]]; then
-    echo "refusing to package a dirty runtime tree" >&2
-    exit 4
+nested_metadata_mode=0
+if [[ "${nested_rev_given}" -eq 1 ]]; then
+    source_revision="${nested_source_revision}"
+    source_date_epoch="${nested_source_date_epoch}"
+    if [[ ! "${source_revision}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "nested source revision is not a full Git SHA: ${source_revision}" >&2
+        exit 3
+    fi
+    if [[ ! "${source_date_epoch}" =~ ^[0-9]+$ ]]; then
+        echo "nested source date epoch is not a non-negative integer: ${source_date_epoch}" >&2
+        exit 3
+    fi
+    nested_metadata_mode=1
+else
+    source_revision="$(git -C "${repo_root}" rev-parse --verify HEAD)"
+    if [[ ! "${source_revision}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "source revision is not a full Git SHA: ${source_revision}" >&2
+        exit 3
+    fi
+    if [[ -n "$(git -C "${repo_root}" status --porcelain --untracked-files=all)" ]]; then
+        echo "refusing to package a dirty runtime tree" >&2
+        exit 4
+    fi
+    source_date_epoch="$(git -C "${repo_root}" show -s --format=%ct HEAD)"
 fi
 
 for variable in \
@@ -140,8 +219,22 @@ do
     fi
 done
 
+if [[ "${_NUXIE_POOL_NESTED:-}" != "1" ]]; then
+    dist_status=0
+    python3 "${script_dir}/bazel_runtime_build.py" android-distribution \
+        --repo-root "${repo_root}" \
+        --output-root "${output_root}" \
+        --source-revision "${source_revision}" \
+        --source-date-epoch "${source_date_epoch}" \
+        --ndk-root "${resolved_ndk_root}" || dist_status=$?
+    if [[ "${dist_status}" -eq 0 ]]; then
+        exit 0
+    elif [[ "${dist_status}" -ne 10 ]]; then
+        exit "${dist_status}"
+    fi
+fi
+
 runtime_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${repo_root}/crates/nux-capi/Cargo.toml" | head -1)"
-source_date_epoch="$(git -C "${repo_root}" show -s --format=%ct HEAD)"
 contract_fingerprint="$(python3 "${script_dir}/android_runtime_contract.py" fingerprint --repo-root "${repo_root}")"
 rustc_version="$(python3 "${script_dir}/bazel_runtime_build.py" toolchain \
     --repo-root "${repo_root}" --label //crates/nux-capi:nux-capi__android__cdylib \
@@ -204,10 +297,15 @@ python3 "${script_dir}/android_runtime_contract.py" package \
     --build-inputs "${build_inputs}" \
     --source-revision "${source_revision}" \
     --runtime-version "${runtime_version}"
-python3 "${script_dir}/android_runtime_contract.py" verify \
-    --repo-root "${repo_root}" \
-    --artifact-root "${output_root}" \
+verify_args=(
+    --repo-root "${repo_root}"
+    --artifact-root "${output_root}"
     --ndk-root "${resolved_ndk_root}"
+)
+if [[ "${nested_metadata_mode}" -eq 1 ]]; then
+    verify_args+=(--expected-source-revision "${source_revision}")
+fi
+python3 "${script_dir}/android_runtime_contract.py" verify "${verify_args[@]}"
 # Render the publisher's release notes from this build's evidence now, so an
 # evidence schema change fails the build rather than a publish after tagging.
 release_notes_check="$(mktemp "${TMPDIR:-/tmp}/nuxie-android-release-notes.XXXXXX")"

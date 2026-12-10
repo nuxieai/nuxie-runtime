@@ -1064,7 +1064,7 @@ impl Artboard {
                     if !is_surface_root {
                         return Err(invalid("surface flights require a page-list-less root"));
                     }
-                    ops.push(PlannedFlightOp::End { command: position });
+                    ops.push(PlannedFlightOp::End);
                 }
                 Command::BeginFlights { flights } => {
                     if !is_surface_root {
@@ -1145,10 +1145,7 @@ impl Artboard {
                             return Err(invalid("a flight inside another flight"));
                         }
                     }
-                    ops.push(PlannedFlightOp::Begin {
-                        command: position,
-                        flights: planned,
-                    });
+                    ops.push(PlannedFlightOp::Begin(planned));
                 }
                 _ => {}
             }

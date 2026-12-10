@@ -87,6 +87,10 @@ struct SurfaceHarness {
 
 impl SurfaceHarness {
     fn new(width: f32, height: f32) -> Self {
+        Self::new_with_images(width, height, &[])
+    }
+
+    fn new_with_images(width: f32, height: f32, images: &[(&str, f32, f32)]) -> Self {
         let mut factory = PersistentFactory::new(RecordingFactory::new());
         let file = File::new_empty_surface(
             RuntimeFactoryHandle::from_factory(&mut factory).expect("factory"),
@@ -94,6 +98,10 @@ impl SurfaceHarness {
             height,
             None,
         );
+        for &(name, img_w, img_h) in images {
+            file.with_file_mut(|f| f.register_image(name, &[], img_w, img_h))
+                .expect("register image");
+        }
         let mut board = ArtboardInstance::from_native(file, 0).expect("empty surface artboard");
         let machine = board
             .default_state_machine_instance()
@@ -1251,4 +1259,355 @@ fn invalid_begin_flights_on_non_css_box_is_refused_atomically() {
         after, before,
         "refused BeginFlights batch must not mutate the scene"
     );
+}
+
+fn assert_near(actual: f32, expected: f32, tol: f32, label: &str) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{label}: expected {expected} +/- {tol}, got {actual}"
+    );
+}
+
+/// 9. A zero-width CSS box in `SizeMode::Scale` (`sizeMode = 0`) cannot scale
+/// cleanly at take-off; `BeginFlights` must NEVER return `Err` after mutations
+/// are committed. Instead it gracefully skips the degenerate flight while
+/// committing the batch atomically and flying any valid sibling flights.
+#[test]
+fn zero_width_scale_mode_flight_keeps_batch_atomic_and_skips_cleanly() {
+    let mut fx = SurfaceHarness::new(400.0, 400.0);
+
+    // Build a zero-width box (100) -> 80x40 box (200) in Scale mode (sizeMode = 0),
+    // alongside a valid sibling pair (400 at 10,200 -> 500 at 210,200, 60x30) in Scale mode.
+    let mut cmds = abs_box_commands(100, ObjectRef::Loaded(0), None, 20.0, 20.0, 0.0, 40.0, None);
+    cmds.extend(abs_box_commands(
+        200,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(100)),
+        180.0,
+        20.0,
+        80.0,
+        40.0,
+        None,
+    ));
+    cmds.extend(abs_box_commands(
+        400,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(200)),
+        10.0,
+        200.0,
+        60.0,
+        30.0,
+        None,
+    ));
+    cmds.extend(abs_box_commands(
+        500,
+        ObjectRef::Loaded(0),
+        Some(ObjectRef::Id(400)),
+        210.0,
+        200.0,
+        60.0,
+        30.0,
+        None,
+    ));
+    cmds.extend(live_flight_commands(600, 1, 0)); // Scale mode for degenerate 0-width box
+    cmds.push(Command::Set {
+        object: ObjectRef::Id(600),
+        property: RECORD_PROGRESS,
+        value: CommandValue::Number(0.5),
+    });
+    cmds.extend(live_flight_commands(700, 2, 0)); // Scale mode for valid sibling
+    cmds.push(Command::Set {
+        object: ObjectRef::Id(700),
+        property: RECORD_PROGRESS,
+        value: CommandValue::Number(0.5),
+    });
+    cmds.push(Command::BeginFlights {
+        flights: vec![
+            SurfaceFlight {
+                record: ObjectRef::Id(600),
+                element: ObjectRef::Id(100),
+                from: ObjectRef::Id(100),
+                to: ObjectRef::Id(200),
+                anchor: ObjectRef::Id(200),
+                from_row_root: None,
+                to_row_root: None,
+            },
+            SurfaceFlight {
+                record: ObjectRef::Id(700),
+                element: ObjectRef::Id(500),
+                from: ObjectRef::Id(400),
+                to: ObjectRef::Id(500),
+                anchor: ObjectRef::Id(500),
+                from_row_root: None,
+                to_row_root: None,
+            },
+        ],
+    });
+
+    // Must commit cleanly (no Err after mutation).
+    fx.apply_and_step(cmds, 0.0);
+
+    let root = fx.board.native_handle();
+    let zero_box = fx.object(100);
+    let sibling_to = fx.object(500);
+    let moves = LiveMoves::default();
+
+    assert!(
+        moves.lifted_bounds(&root, &zero_box).is_none(),
+        "zero-width Scale flight must be skipped gracefully"
+    );
+    let sibling_bounds = moves
+        .lifted_bounds(&root, &sibling_to)
+        .expect("valid sibling flight must still fly");
+    assert_near(sibling_bounds.min_x, 110.0, 1.0, "sibling min_x at t=0.5");
+    assert_near(sibling_bounds.max_x, 170.0, 1.0, "sibling max_x at t=0.5");
+    assert_near(sibling_bounds.min_y, 200.0, 1.0, "sibling min_y at t=0.5");
+    assert_near(sibling_bounds.max_y, 230.0, 1.0, "sibling max_y at t=0.5");
+    let _ = draw_with_probe(&fx.board);
+
+    // Interrupting with ONLY the zero-width Scale flight also commits cleanly and leaves no stale lifts.
+    fx.apply_and_step(
+        vec![Command::BeginFlights {
+            flights: vec![SurfaceFlight {
+                record: ObjectRef::Id(600),
+                element: ObjectRef::Id(100),
+                from: ObjectRef::Id(100),
+                to: ObjectRef::Id(200),
+                anchor: ObjectRef::Id(200),
+                from_row_root: None,
+                to_row_root: None,
+            }],
+        }],
+        0.0,
+    );
+    assert!(
+        moves.lifted_elements(&root).is_empty(),
+        "interrupted zero-width-only flight batch must leave zero broken lifts"
+    );
+    let _ = draw_with_probe(&fx.board);
+    fx.step(0.016);
+}
+
+/// 10. `LiveMoves::lifted_bounds` composes `Flying::content_from_box()` onto
+/// `drawn_now`, so hosted elements whose drawing space differs from their
+/// layout box (such as an `Image` with centered origin and aspect-fit scaling)
+/// report exact layout-box corners at `progress = 0`, `0.5`, and `1.0`.
+#[test]
+fn lifted_bounds_matches_exact_layout_box_for_aspect_fit_image() {
+    let mut fx = SurfaceHarness::new_with_images(400.0, 400.0, &[("photo", 200.0, 100.0)]);
+
+    let make_hosted_image = |base: u64,
+                             parent: ObjectRef,
+                             after: Option<ObjectRef>,
+                             left: f32,
+                             top: f32,
+                             width: f32,
+                             height: f32| {
+        vec![
+            Command::Create {
+                id: base,
+                kind: kind("Image"),
+                parent: Some(parent),
+                after,
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("Image", "assetId"),
+                value: CommandValue::Asset("photo".into()),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("Image", "originX"),
+                value: CommandValue::Number(0.5),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base),
+                property: prop("Image", "originY"),
+                value: CommandValue::Number(0.5),
+            },
+            Command::Create {
+                id: base + 1,
+                kind: kind("LayoutParticipant"),
+                parent: Some(ObjectRef::Id(base)),
+                after: None,
+            },
+            Command::Create {
+                id: base + 2,
+                kind: kind("LayoutCssStyle"),
+                parent: Some(ObjectRef::Id(base)),
+                after: Some(ObjectRef::Id(base + 1)),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "position"),
+                value: CommandValue::Unsigned(2), // absolute
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetLeftKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetLeft"),
+                value: CommandValue::Number(left),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetTopKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "insetTop"),
+                value: CommandValue::Number(top),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "widthKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "width"),
+                value: CommandValue::Number(width),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "heightKind"),
+                value: CommandValue::Unsigned(1),
+            },
+            Command::Set {
+                object: ObjectRef::Id(base + 2),
+                property: prop("LayoutCssStyle", "height"),
+                value: CommandValue::Number(height),
+            },
+        ]
+    };
+
+    // Container box (10) at (0,0) 400x400 holding both hosted Images:
+    // from_img (100): [20, 30]..[100, 110] (80x80)
+    // to_img   (200): [180, 150]..[340, 270] (160x120)
+    let mut setup = abs_box_commands(10, ObjectRef::Loaded(0), None, 0.0, 0.0, 400.0, 400.0, None);
+    setup.extend(make_hosted_image(
+        100,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(12)),
+        20.0,
+        30.0,
+        80.0,
+        80.0,
+    ));
+    setup.extend(make_hosted_image(
+        200,
+        ObjectRef::Id(10),
+        Some(ObjectRef::Id(100)),
+        180.0,
+        150.0,
+        160.0,
+        120.0,
+    ));
+    setup.extend(live_flight_commands(300, 1, 1)); // SizeMode::Layout
+    setup.push(Command::Set {
+        object: ObjectRef::Id(300),
+        property: RECORD_PROGRESS,
+        value: CommandValue::Number(0.0),
+    });
+    setup.push(Command::BeginFlights {
+        flights: vec![SurfaceFlight {
+            record: ObjectRef::Id(300),
+            element: ObjectRef::Id(200),
+            from: ObjectRef::Id(100),
+            to: ObjectRef::Id(200),
+            anchor: ObjectRef::Id(200),
+            from_row_root: None,
+            to_row_root: None,
+        }],
+    });
+    fx.apply_and_step(setup, 0.0);
+
+    let root = fx.board.native_handle();
+    let to_img = fx.object(200);
+    let moves = LiveMoves::default();
+
+    // Sanity check: drawn_now maps content space (centered origin at +40,+40 relative to box),
+    // so (0, 0) in content space does NOT land at layout box min (20, 30).
+    let raw = moves.drawn_now(&root, &to_img).expect("drawn_now");
+    let raw_origin = raw * Vec2D::new(0.0, 0.0);
+    assert!(
+        (raw_origin.x - 20.0).abs() > 5.0 || (raw_origin.y - 30.0).abs() > 5.0,
+        "expected non-identity content_from_box on centered aspect-fit Image, got raw origin {raw_origin:?}"
+    );
+
+    for (t, exp_min_x, exp_min_y, exp_max_x, exp_max_y) in [
+        (0.0f32, 20.0f32, 30.0f32, 100.0f32, 110.0f32),
+        (0.5, 100.0, 90.0, 220.0, 190.0),
+        (1.0, 180.0, 150.0, 340.0, 270.0),
+    ] {
+        fx.apply_and_step(
+            vec![Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_PROGRESS,
+                value: CommandValue::Number(t),
+            }],
+            0.0,
+        );
+        let bounds = moves
+            .lifted_bounds(&root, &to_img)
+            .expect("lifted_bounds on lifted Image");
+        assert_near(bounds.min_x, exp_min_x, 1.0, &format!("layout min_x t={t}"));
+        assert_near(bounds.min_y, exp_min_y, 1.0, &format!("layout min_y t={t}"));
+        assert_near(bounds.max_x, exp_max_x, 1.0, &format!("layout max_x t={t}"));
+        assert_near(bounds.max_y, exp_max_y, 1.0, &format!("layout max_y t={t}"));
+    }
+
+    // Also verify SizeMode::Scale (sizeMode = 0) reports the exact layout-box corners.
+    fx.apply_and_step(
+        vec![
+            Command::EndFlights,
+            Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_SIZE_MODE,
+                value: CommandValue::Unsigned(0),
+            },
+            Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_PROGRESS,
+                value: CommandValue::Number(0.0),
+            },
+            Command::BeginFlights {
+                flights: vec![SurfaceFlight {
+                    record: ObjectRef::Id(300),
+                    element: ObjectRef::Id(200),
+                    from: ObjectRef::Id(100),
+                    to: ObjectRef::Id(200),
+                    anchor: ObjectRef::Id(200),
+                    from_row_root: None,
+                    to_row_root: None,
+                }],
+            },
+        ],
+        0.0,
+    );
+    for (t, exp_min_x, exp_min_y, exp_max_x, exp_max_y) in [
+        (0.0f32, 20.0f32, 30.0f32, 100.0f32, 110.0f32),
+        (0.5, 100.0, 90.0, 220.0, 190.0),
+        (1.0, 180.0, 150.0, 340.0, 270.0),
+    ] {
+        fx.apply_and_step(
+            vec![Command::Set {
+                object: ObjectRef::Id(300),
+                property: RECORD_PROGRESS,
+                value: CommandValue::Number(t),
+            }],
+            0.0,
+        );
+        let bounds = moves
+            .lifted_bounds(&root, &to_img)
+            .expect("lifted_bounds on Scale-mode Image");
+        assert_near(bounds.min_x, exp_min_x, 1.0, &format!("scale min_x t={t}"));
+        assert_near(bounds.min_y, exp_min_y, 1.0, &format!("scale min_y t={t}"));
+        assert_near(bounds.max_x, exp_max_x, 1.0, &format!("scale max_x t={t}"));
+        assert_near(bounds.max_y, exp_max_y, 1.0, &format!("scale max_y t={t}"));
+    }
 }

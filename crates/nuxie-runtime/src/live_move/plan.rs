@@ -501,15 +501,18 @@ impl Plan {
         Ok(())
     }
     /// Begins (or interrupts and redirects) in-place flights directly on a
-    /// command-built page-list-less root artboard.
+    /// command-built page-list-less root artboard. Structural validation runs
+    /// atomically in `check_flights` before any batch mutation; degenerate
+    /// post-layout geometry (such as a zero-sized box in Scale mode) skips
+    /// only that flight so a committed batch never returns `Err`.
     pub(crate) fn begin_surface_flights(
         &mut self,
         root: &RuntimeArtboardInstanceHandle,
         specs: Vec<ResolvedSurfaceFlight>,
-    ) -> Result<()> {
+    ) {
         use super::in_place::InPlaceFlight;
 
-        self.prepare(root)?;
+        let _ = self.prepare(root);
         let board = root.core_handle();
 
         // Capture live visual poses of any currently-flying elements before
@@ -541,7 +544,7 @@ impl Plan {
 
         if specs.is_empty() {
             self.active = None;
-            return Ok(());
+            return;
         }
 
         let mut flights = Vec::with_capacity(specs.len());
@@ -553,7 +556,7 @@ impl Plan {
                 .map(|(_, _, end)| *end);
             let row_opacity_roots = (spec.from_row_root.is_some() || spec.to_row_root.is_some())
                 .then_some((spec.from_row_root, spec.to_row_root));
-            let flight = InPlaceFlight::new(
+            let Ok(flight) = InPlaceFlight::new(
                 spec.record,
                 spec.element,
                 board.clone(),
@@ -562,13 +565,24 @@ impl Plan {
                 board.clone(),
                 spec.anchor,
                 false,
-            )?
-            .with_from_override(from_override)
-            .with_row_opacity_roots(row_opacity_roots);
+            ) else {
+                continue;
+            };
+            let flight = flight
+                .with_from_override(from_override)
+                .with_row_opacity_roots(row_opacity_roots);
+            let Ok(frame) = flight.size_frame(None) else {
+                continue;
+            };
+            if flight.project(&frame, None).is_err() {
+                continue;
+            }
             flights.push(flight);
         }
-        for flight in &flights {
-            flight.project(&flight.size_frame(None)?, None)?;
+
+        if flights.is_empty() {
+            self.active = None;
+            return;
         }
 
         sort_flights_by_record_order(&mut flights);
@@ -578,23 +592,17 @@ impl Plan {
         }
         self.lifted = flights;
         self.pairs.clear();
-        if let Err(error) = self.after_advance(root) {
+        if self.after_advance(root).is_err() {
             let _ = self.land(root);
-            return Err(error);
         }
-        Ok(())
     }
 
     /// Lands all active flights on a command-built surface (no-op when none
     /// are active).
-    pub(crate) fn end_surface_flights(
-        &mut self,
-        root: &RuntimeArtboardInstanceHandle,
-    ) -> Result<()> {
-        if self.lifted.is_empty() {
-            return Ok(());
+    pub(crate) fn end_surface_flights(&mut self, root: &RuntimeArtboardInstanceHandle) {
+        if !self.lifted.is_empty() {
+            let _ = self.land(root);
         }
-        self.land(root)
     }
 
     pub fn after_advance(&mut self, root: &RuntimeArtboardInstanceHandle) -> Result<bool> {
@@ -1510,22 +1518,17 @@ impl LiveMoves {
         &mut self,
         root: &RuntimeArtboardInstanceHandle,
         flights: Vec<ResolvedSurfaceFlight>,
-    ) -> Result<()> {
-        let scene = crate::hosted_scene::ensure_surface_scene(root)?;
-        scene.plan.borrow_mut().begin_surface_flights(root, flights)
+    ) {
+        if let Ok(scene) = crate::hosted_scene::ensure_surface_scene(root) {
+            scene.plan.borrow_mut().begin_surface_flights(root, flights);
+        }
     }
-    pub(crate) fn end_surface_flights(
-        &mut self,
-        root: &RuntimeArtboardInstanceHandle,
-    ) -> Result<()> {
-        let Some(scene) = crate::hosted_scene::root_scene(root) else {
-            return Ok(());
-        };
-        ensure!(
-            scene.page.is_none(),
-            "surface flights require a page-list-less root artboard"
-        );
-        scene.plan.borrow_mut().end_surface_flights(root)
+    pub(crate) fn end_surface_flights(&mut self, root: &RuntimeArtboardInstanceHandle) {
+        if let Some(scene) = crate::hosted_scene::root_scene(root)
+            && scene.page.is_none()
+        {
+            scene.plan.borrow_mut().end_surface_flights(root);
+        }
     }
     pub fn after_advance(&mut self, root: &RuntimeArtboardInstanceHandle) -> Result<bool> {
         let Some(scene) = crate::hosted_scene::root_scene(root) else {
@@ -1659,11 +1662,14 @@ impl LiveMoves {
         if !is_lifted {
             return None;
         }
-        let transform = self.drawn_now(root, component).ok()?;
-        let size = super::in_place::Flying::read(component)
-            .map(|flying| flying.drawn_size())
-            .or_else(|| {
-                component
+        let content_transform = self.drawn_now(root, component).ok()?;
+        let (transform, size) = match super::in_place::Flying::read(component) {
+            Some(flying) => {
+                let content_from_box = flying.content_from_box()?;
+                (content_transform * content_from_box, flying.drawn_size())
+            }
+            None => {
+                let size = component
                     .with(|o| {
                         o.as_layout_component().map(|l| {
                             crate::source::math::vec2d::Vec2D::new(
@@ -1672,8 +1678,10 @@ impl LiveMoves {
                             )
                         })
                     })
-                    .flatten()
-            })?;
+                    .flatten()?;
+                (content_transform, size)
+            }
+        };
         Some(crate::source::math::aabb::Aabb::from_points(&[
             transform * crate::source::math::vec2d::Vec2D::new(0.0, 0.0),
             transform * crate::source::math::vec2d::Vec2D::new(size.x, 0.0),

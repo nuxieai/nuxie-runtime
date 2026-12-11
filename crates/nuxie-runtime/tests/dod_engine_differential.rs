@@ -1407,6 +1407,8 @@ fn differential_parity4_video_and_script_node_nxcb_parity() {
         source_key: "assets/demo.mp4".to_owned(),
         content_type: "video/mp4".to_owned(),
         duration: 10.0,
+        width: 0.0,
+        height: 0.0,
         encoded_bytes: None,
     });
 

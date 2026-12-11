@@ -94,11 +94,43 @@ pub struct AdvanceStats {
     pub owes_time: bool,
 }
 
-/// Press click emitted during pointer dispatch in a player step.
+/// Kind of interaction reported in a [`PressReport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnginePressKind {
+    Tap,
+    Change,
+    Submit,
+}
+
+/// Press or text-field change/submit event emitted during a player step.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PressReport {
     pub node: NodeIdx,
     pub object: Option<ObjectRef>,
+    pub kind: EnginePressKind,
+    pub text: Option<String>,
+}
+
+/// Live drawn `TextInput` node snapshot returned by [`Scene::live_text_inputs`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineLiveTextInput {
+    pub slot: u32,
+    pub command_id: Option<CommandId>,
+    pub text: String,
+    pub multiline: bool,
+    pub obscured: bool,
+    pub max_characters: u32,
+    pub bounds: Option<Aabb>,
+}
+
+/// Visible drawn `Video` node snapshot returned by [`Scene::visible_videos`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineVisibleVideo {
+    pub video_id: VideoId,
+    pub slot: u32,
+    pub command_id: Option<CommandId>,
+    pub source_key: String,
+    pub bounds: Aabb,
 }
 
 /// Structured output packet returned by [`Scene::step`], matching `nux_player_step`.
@@ -604,15 +636,47 @@ impl Scene {
         name: impl Into<String>,
         image: Rc<dyn RenderImage>,
     ) {
+        self.register_named_image_sized(asset_id, name, image, 0.0, 0.0);
+    }
+
+    /// Register a decoded GPU `RenderImage` with optional explicit declared
+    /// intrinsic `(width, height)` override when both are finite and `> 0.0`.
+    pub fn register_named_image_sized(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        image: Rc<dyn RenderImage>,
+        width: f32,
+        height: f32,
+    ) {
         let name = name.into();
-        self.media
-            .register_named_image(asset_id, name.clone(), Rc::clone(&image));
+        self.media.register_named_image_sized(
+            asset_id,
+            name.clone(),
+            Rc::clone(&image),
+            width,
+            height,
+        );
         self.videos.register_named_poster(asset_id, name, image);
+        self.mark_all_media_leaves_dirty();
     }
 
     /// Reserve a named image placeholder slot before decoded pixels arrive.
     pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) {
-        self.media.register_image_placeholder(asset_id, name);
+        self.register_image_placeholder_sized(asset_id, name, 0.0, 0.0);
+    }
+
+    /// Reserve a named image placeholder slot with declared intrinsic `(width, height)`.
+    pub fn register_image_placeholder_sized(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        width: f32,
+        height: f32,
+    ) {
+        self.media
+            .register_image_placeholder_sized(asset_id, name, width, height);
+        self.mark_all_media_leaves_dirty();
     }
 
     /// Register or update a committed artboard template for `ScriptInputArtboard`.
@@ -620,14 +684,22 @@ impl Scene {
         self.scripts.register_artboard_template(template);
     }
 
+    /// Re-initialize every live script that binds a `ScriptInputArtboard` so cached
+    /// `self.<slot>:instance()` artboards rebuild against updated templates.
+    pub fn refresh_script_input_artboards(&mut self) -> bool {
+        self.scripts.refresh_artboard_input_scripts()
+    }
+
     /// Register a `VideoAsset` metadata/bytes entry in [`VideoTable`].
     pub fn register_video_asset(&mut self, asset: VideoAssetEntry) {
         self.videos.register_asset(asset);
+        self.mark_all_video_leaves_dirty();
     }
 
     /// Register a `VideoAsset` under an explicit `name` in [`VideoTable`].
     pub fn register_named_video_asset(&mut self, name: impl Into<String>, asset: VideoAssetEntry) {
         self.videos.register_named_asset(name, asset);
+        self.mark_all_video_leaves_dirty();
     }
 
     /// Register a decoded poster image for `poster_asset_id` in [`VideoTable`].
@@ -775,6 +847,31 @@ impl Scene {
         for raw_idx in 0..self.tree.slot_count() {
             let idx = NodeIdx(raw_idx as u32);
             if self.tree.is_idx_alive(idx) && self.tree.kind(idx) == NodeKind::Text {
+                self.layout.mark_leaf_dirty(idx);
+            }
+        }
+    }
+
+    fn mark_all_media_leaves_dirty(&mut self) {
+        let nodes: Vec<NodeIdx> = self.media.live_image_nodes().collect();
+        for idx in nodes {
+            if self.tree.is_idx_alive(idx) {
+                self.layout.mark_leaf_dirty(idx);
+            }
+        }
+    }
+
+    fn mark_all_video_leaves_dirty(&mut self) {
+        if self.videos.is_empty() {
+            return;
+        }
+        let nodes: Vec<NodeIdx> = self
+            .videos
+            .live_videos()
+            .map(|(_, entry)| entry.node)
+            .collect();
+        for idx in nodes {
+            if self.tree.is_idx_alive(idx) {
                 self.layout.mark_leaf_dirty(idx);
             }
         }
@@ -1081,6 +1178,217 @@ impl Scene {
     #[inline]
     pub fn command_slot(&self, cmd_id: CommandId) -> Option<u32> {
         self.resolve_ref(ObjectRef::Id(cmd_id)).map(|idx| idx.0)
+    }
+
+    /// Reverse of [`Self::command_slot`]: return the command ID for a live `slot`.
+    #[inline]
+    pub fn node_command_id(&self, slot: u32) -> Option<CommandId> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
+            return None;
+        }
+        self.tree.command_id(idx)
+    }
+
+    /// Count all currently alive nodes in this scene (including root).
+    pub fn alive_node_count(&self) -> usize {
+        (0..self.tree.slot_count())
+            .filter(|&i| self.tree.is_idx_alive(NodeIdx(i as u32)))
+            .count()
+    }
+
+    /// Solved layout rect for an arbitrary live node `slot` (box or intrinsic leaf).
+    pub fn node_layout_rect(&self, slot: u32) -> Option<LayoutRect> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
+            return None;
+        }
+        let kind = self.tree.kind(idx);
+        if kind.is_layout_box() {
+            let box_id = BoxId(self.tree.payload(idx));
+            self.layout
+                .is_alive(box_id)
+                .then(|| self.layout.solved_rect(box_id))
+        } else if matches!(
+            kind,
+            NodeKind::Text | NodeKind::Image | NodeKind::Video | NodeKind::ScriptedLayout
+        ) {
+            Some(self.layout.leaf_solved_rect(idx))
+        } else {
+            None
+        }
+    }
+
+    /// Read the resolved CSS `flex-direction` (`0` row, `1` row-reverse, `2` column,
+    /// `3` column-reverse) for a live layout box `slot`.
+    pub fn node_flex_direction(&self, slot: u32) -> Option<u32> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) || !self.tree.kind(idx).is_layout_box() {
+            return None;
+        }
+        let box_id = BoxId(self.tree.payload(idx));
+        self.layout
+            .read_css_number(box_id, nux_kernels::css_layout::keys::FLEX_DIRECTION)
+            .map(|v| v.round().max(0.0) as u32)
+    }
+
+    /// Taffy-solved border widths `[top, right, bottom, left]` for a live layout box `slot`.
+    pub fn node_solved_border(&self, slot: u32) -> Option<[f32; 4]> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) || !self.tree.kind(idx).is_layout_box() {
+            return None;
+        }
+        Some(self.layout.solved_border(BoxId(self.tree.payload(idx))))
+    }
+
+    /// Taffy-solved padding `[top, right, bottom, left]` for a live layout box `slot`.
+    pub fn node_solved_padding(&self, slot: u32) -> Option<[f32; 4]> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) || !self.tree.kind(idx).is_layout_box() {
+            return None;
+        }
+        Some(self.layout.solved_padding(BoxId(self.tree.payload(idx))))
+    }
+
+    /// Exact margin `(left, top)` in points when a box's margin side is a fixed length
+    /// or `auto` (`0.0`), or `None` for percent / calc sides.
+    pub fn node_exact_margin_left_top(&self, slot: u32) -> Option<(Option<f32>, Option<f32>)> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) || !self.tree.kind(idx).is_layout_box() {
+            return None;
+        }
+        Some(
+            self.layout
+                .exact_margin_left_top(BoxId(self.tree.payload(idx))),
+        )
+    }
+
+    /// Collect all non-empty settled text strings from alive, drawn `Text` and
+    /// `TextInput` nodes within the subtree rooted at `slot` (preorder).
+    pub fn collect_subtree_text(&self, slot: u32) -> Vec<String> {
+        let root = NodeIdx(slot);
+        if !self.tree.is_idx_alive(root) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(idx) = stack.pop() {
+            if !self.tree.is_idx_alive(idx) {
+                continue;
+            }
+            let flags = self.tree.flags(idx);
+            if flags.intersects(NodeFlags(
+                NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0,
+            )) {
+                continue;
+            }
+            match self.tree.kind(idx) {
+                NodeKind::Text => {
+                    let text = self.texts.settled_text(TextId(self.tree.payload(idx)));
+                    if !text.is_empty() {
+                        out.push(text);
+                    }
+                }
+                NodeKind::TextInput => {
+                    if let Some(ti) = self.input.text_input(TextInputId(self.tree.payload(idx)))
+                        && !ti.text.is_empty()
+                    {
+                        out.push(ti.text.clone());
+                    }
+                }
+                _ => {}
+            }
+            let mut children = Vec::new();
+            let mut ch = self.tree.first_child(idx);
+            while ch.is_some() {
+                children.push(ch);
+                ch = self.tree.next_sibling(ch);
+            }
+            for ch in children.into_iter().rev() {
+                stack.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Return all alive, drawn `TextInput` nodes with their current text, input
+    /// flags, and world bounds (falling back up the parent chain to the nearest
+    /// enclosing box with non-empty world bounds).
+    pub fn live_text_inputs(&self) -> Vec<EngineLiveTextInput> {
+        let mut out = Vec::new();
+        for (_, ti) in self.input.live_text_inputs() {
+            let idx = ti.node;
+            if !self.node_is_drawn(idx.0) {
+                continue;
+            }
+            let mut bounds = self.node_world_bounds(idx.0);
+            if bounds.is_none() {
+                let mut cur = self.tree.parent(idx);
+                let mut guard = 0usize;
+                while cur.is_some() && guard < 64 {
+                    if let Some(b) = self.node_world_bounds(cur.0) {
+                        bounds = Some(b);
+                        break;
+                    }
+                    cur = self.tree.parent(cur);
+                    guard += 1;
+                }
+            }
+            out.push(EngineLiveTextInput {
+                slot: idx.0,
+                command_id: self.tree.command_id(idx),
+                text: ti.text.clone(),
+                multiline: ti.multiline,
+                obscured: ti.obscured,
+                max_characters: ti.max_characters,
+                bounds,
+            });
+        }
+        out
+    }
+
+    /// Return all alive, drawn `Video` nodes whose world bounds intersect `viewport`.
+    pub fn visible_videos(&self, viewport: Aabb) -> Vec<EngineVisibleVideo> {
+        let mut out = Vec::new();
+        for (video_id, entry) in self.videos.live_videos() {
+            let idx = entry.node;
+            if !self.node_is_drawn(idx.0) {
+                continue;
+            }
+            let Some(bounds) = self.node_world_bounds(idx.0) else {
+                continue;
+            };
+            if bounds.max_x <= viewport.min_x
+                || bounds.min_x >= viewport.max_x
+                || bounds.max_y <= viewport.min_y
+                || bounds.min_y >= viewport.max_y
+            {
+                continue;
+            }
+            let source_key = self
+                .videos
+                .asset(entry.asset_id)
+                .map(|a| a.source_key.clone())
+                .unwrap_or_default();
+            out.push(EngineVisibleVideo {
+                video_id,
+                slot: idx.0,
+                command_id: self.tree.command_id(idx),
+                source_key,
+                bounds,
+            });
+        }
+        out
+    }
+
+    /// Return live node slots currently lifted by an active surface or keyed flight.
+    pub fn lifted_slots(&self) -> Vec<u32> {
+        self.flights
+            .active_lifted_nodes()
+            .into_iter()
+            .filter(|&idx| self.tree.is_idx_alive(idx))
+            .map(|idx| idx.0)
+            .collect()
     }
 
     /// Whether `slot` corresponds to an alive node in this scene.
@@ -1447,6 +1755,8 @@ impl Scene {
             self.pending_presses.push(PressReport {
                 node,
                 object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Tap,
+                text: None,
             });
         }
         if let Some(swipe) = outcome.swipe {
@@ -1537,6 +1847,7 @@ impl Scene {
     }
 
     /// Insert UTF-8 text into the currently focused `TextInput`.
+    /// Emits an [`EnginePressKind::Change`] [`PressReport`] when text changes.
     pub fn insert_text(&mut self, text: &str) -> bool {
         let Some(node) = self.input.focused_node() else {
             return false;
@@ -1545,12 +1856,24 @@ impl Scene {
             return false;
         }
         let id = TextInputId(self.tree.payload(node));
-        self.input
+        let changed = self
+            .input
             .text_input_mut(id)
-            .is_some_and(|ti| ti.insert_str(text))
+            .is_some_and(|ti| ti.insert_str(text));
+        if changed {
+            let value = self.input.text_input(id).map(|ti| ti.text.clone());
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Change,
+                text: value,
+            });
+        }
+        changed
     }
 
     /// Apply backspace to the currently focused `TextInput`.
+    /// Emits an [`EnginePressKind::Change`] [`PressReport`] when text changes.
     pub fn backspace(&mut self) -> bool {
         let Some(node) = self.input.focused_node() else {
             return false;
@@ -1559,12 +1882,24 @@ impl Scene {
             return false;
         }
         let id = TextInputId(self.tree.payload(node));
-        self.input
+        let changed = self
+            .input
             .text_input_mut(id)
-            .is_some_and(|ti| ti.backspace())
+            .is_some_and(|ti| ti.backspace());
+        if changed {
+            let value = self.input.text_input(id).map(|ti| ti.text.clone());
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Change,
+                text: value,
+            });
+        }
+        changed
     }
 
     /// Apply forward delete to the currently focused `TextInput`.
+    /// Emits an [`EnginePressKind::Change`] [`PressReport`] when text changes.
     pub fn delete_forward(&mut self) -> bool {
         let Some(node) = self.input.focused_node() else {
             return false;
@@ -1573,9 +1908,42 @@ impl Scene {
             return false;
         }
         let id = TextInputId(self.tree.payload(node));
-        self.input
+        let changed = self
+            .input
             .text_input_mut(id)
-            .is_some_and(|ti| ti.delete_forward())
+            .is_some_and(|ti| ti.delete_forward());
+        if changed {
+            let value = self.input.text_input(id).map(|ti| ti.text.clone());
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Change,
+                text: value,
+            });
+        }
+        changed
+    }
+
+    /// Submit the currently focused `TextInput`, emitting an [`EnginePressKind::Submit`]
+    /// [`PressReport`] carrying its current text value.
+    pub fn submit_text_input(&mut self) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        let Some(value) = self.input.text_input(id).map(|ti| ti.text.clone()) else {
+            return false;
+        };
+        self.pending_presses.push(PressReport {
+            node,
+            object: self.object_ref_for_node(node),
+            kind: EnginePressKind::Submit,
+            text: Some(value),
+        });
+        true
     }
 
     /// Read the current text value of a `TextInput` node.
@@ -1830,6 +2198,8 @@ impl Scene {
         self.pending_presses.push(PressReport {
             node: owner,
             object,
+            kind: EnginePressKind::Tap,
+            text: None,
         });
         Some(true)
     }
@@ -6669,6 +7039,8 @@ mod tests {
             source_key: "cdn://intro.mp4".into(),
             content_type: "video/mp4".into(),
             duration: 10.0,
+            width: 0.0,
+            height: 0.0,
             encoded_bytes: None,
         });
         scene.register_video_poster(99, poster);

@@ -235,6 +235,8 @@ pub fn convert_riv_to_engine_file(
                             .map(|ext| format!("video/{ext}"))
                             .unwrap_or_else(|| "video/mp4".to_owned()),
                         duration: 0.0,
+                        width: 0.0,
+                        height: 0.0,
                         encoded_bytes: asset.bytes.clone(),
                     },
                 );

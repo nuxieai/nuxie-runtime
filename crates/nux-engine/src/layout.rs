@@ -201,6 +201,62 @@ impl LayoutTable {
             .unwrap_or_default()
     }
 
+    /// Taffy-solved border widths `[top, right, bottom, left]` for `id`.
+    pub fn solved_border(&self, id: BoxId) -> [f32; 4] {
+        if !self.is_alive(id) {
+            return [0.0; 4];
+        }
+        let Some(&tn) = self.taffy_node.get(id.as_usize()) else {
+            return [0.0; 4];
+        };
+        self.taffy
+            .layout(tn)
+            .map(|l| [l.border.top, l.border.right, l.border.bottom, l.border.left])
+            .unwrap_or([0.0; 4])
+    }
+
+    /// Taffy-solved padding `[top, right, bottom, left]` for `id`.
+    pub fn solved_padding(&self, id: BoxId) -> [f32; 4] {
+        if !self.is_alive(id) {
+            return [0.0; 4];
+        }
+        let Some(&tn) = self.taffy_node.get(id.as_usize()) else {
+            return [0.0; 4];
+        };
+        self.taffy
+            .layout(tn)
+            .map(|l| {
+                [
+                    l.padding.top,
+                    l.padding.right,
+                    l.padding.bottom,
+                    l.padding.left,
+                ]
+            })
+            .unwrap_or([0.0; 4])
+    }
+
+    /// Exact margin `(left, top)` in points when the box's Taffy style specifies
+    /// an exact point length or `auto` (`0.0`), or `None` for percent / calc sides.
+    pub fn exact_margin_left_top(&self, id: BoxId) -> (Option<f32>, Option<f32>) {
+        use taffy::style::ExpandedLengthPercentageAuto as Margin;
+        if !self.is_alive(id) {
+            return (Some(0.0), Some(0.0));
+        }
+        let Some(&tn) = self.taffy_node.get(id.as_usize()) else {
+            return (Some(0.0), Some(0.0));
+        };
+        let Ok(style) = self.taffy.style(tn) else {
+            return (Some(0.0), Some(0.0));
+        };
+        let exact = |m: taffy::style::LengthPercentageAuto| match m.expand() {
+            Margin::Length(points) => Some(points),
+            Margin::Auto => Some(0.0),
+            _ => None,
+        };
+        (exact(style.margin.left), exact(style.margin.top))
+    }
+
     #[inline]
     pub fn flight_key(&self, id: BoxId) -> u32 {
         self.flight_key.get(id.as_usize()).copied().unwrap_or(0)

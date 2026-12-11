@@ -333,9 +333,20 @@ impl EngineAssetStore {
         }
         for img in &self.images {
             if let Some(image) = img.image.as_ref() {
-                scene.register_named_image(img.asset_id, img.name.clone(), Rc::clone(image));
+                scene.register_named_image_sized(
+                    img.asset_id,
+                    img.name.clone(),
+                    Rc::clone(image),
+                    img.width,
+                    img.height,
+                );
             } else {
-                scene.register_image_placeholder(img.asset_id, img.name.clone());
+                scene.register_image_placeholder_sized(
+                    img.asset_id,
+                    img.name.clone(),
+                    img.width,
+                    img.height,
+                );
             }
         }
         for vid in &self.videos {
@@ -441,6 +452,30 @@ impl EngineFile {
             .register_image(None, name, Some(image), w, h)
     }
 
+    /// Register or update a decoded GPU image asset with optional declared intrinsic
+    /// `(width, height)` override when finite and `> 0.0` (matching `File::register_image`).
+    pub fn register_image_sized(
+        &mut self,
+        name: &str,
+        image: Rc<dyn RenderImage>,
+        width: f32,
+        height: f32,
+    ) -> (u32, bool) {
+        let w = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            image.width() as f32
+        };
+        let h = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            image.height() as f32
+        };
+        self.assets
+            .borrow_mut()
+            .register_image(None, name, Some(image), w, h)
+    }
+
     /// Reserve a named image placeholder slot before decoded bytes arrive.
     pub fn register_image_placeholder(
         &mut self,
@@ -466,6 +501,12 @@ impl EngineFile {
 
     /// Reserve a named video placeholder entry if no video with `name` is registered yet.
     pub fn register_video_placeholder_if_missing(&self, name: &str) {
+        self.register_video_placeholder_sized_if_missing(name, 0.0, 0.0);
+    }
+
+    /// Reserve a named video placeholder entry with declared intrinsic `(width, height)`
+    /// if no video with `name` is registered yet.
+    pub fn register_video_placeholder_sized_if_missing(&self, name: &str, width: f32, height: f32) {
         if name.is_empty() {
             return;
         }
@@ -479,6 +520,16 @@ impl EngineFile {
                     source_key: name.to_owned(),
                     content_type: "video/mp4".to_owned(),
                     duration: 0.0,
+                    width: if width.is_finite() && width > 0.0 {
+                        width
+                    } else {
+                        0.0
+                    },
+                    height: if height.is_finite() && height > 0.0 {
+                        height
+                    } else {
+                        0.0
+                    },
                     encoded_bytes: None,
                 },
             );
@@ -655,6 +706,7 @@ pub enum EngineFocusInput {
     InsertText(String),
     Backspace,
     DeleteForward,
+    Submit,
 }
 
 /// One event reported to [`EngineDriver::drive`] and returned in [`EngineStepOutput`].
@@ -1057,6 +1109,9 @@ impl EnginePlayer {
                 EngineFocusInput::DeleteForward => {
                     let _ = self.scene.delete_forward();
                 }
+                EngineFocusInput::Submit => {
+                    let _ = self.scene.submit_text_input();
+                }
             }
         }
 
@@ -1178,7 +1233,7 @@ fn collect_events(
     out: &mut Vec<EnginePlayerEvent>,
 ) {
     for p in presses {
-        out.push(EnginePlayerEvent::Press(*p));
+        out.push(EnginePlayerEvent::Press(p.clone()));
     }
     for s in swipes {
         out.push(EnginePlayerEvent::Swipe(*s));
@@ -1587,5 +1642,159 @@ mod tests {
                 css_keys::WIDTH_KIND + 1
             )))
         );
+    }
+
+    #[test]
+    fn placeholder_media_dimensions_and_host_inspection_helpers() {
+        use crate::input::{PROP_TEXT_INPUT_MULTILINE, PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT};
+        use crate::media::{PROP_IMAGE_ASSET_ID, TYPE_IMAGE};
+        use crate::scene::EnginePressKind;
+        use crate::video::{PROP_VIDEO_AUTOPLAY, TYPE_VIDEO};
+        use nux_kernels::css_layout::keys as css_keys;
+        use nux_kernels::math::aabb::Aabb;
+
+        let mut file = EngineFile::new_empty(400.0, 600.0).expect("file");
+        // Image registered with 1x1 stub but declared 1200x600 intrinsic aspect ratio.
+        file.register_image_sized("hero.png", StubImg::new(1, 1), 1200.0, 600.0);
+        // Video registered with declared 320x180 intrinsic dimensions before any decoded frame.
+        file.register_video(
+            "intro.mp4",
+            VideoAssetEntry {
+                asset_id: u32::MAX,
+                source_key: "assets/intro.mp4".to_owned(),
+                content_type: "video/mp4".to_owned(),
+                duration: 5.0,
+                width: 320.0,
+                height: 180.0,
+                encoded_bytes: None,
+            },
+        );
+        let mut player = file.instantiate(0).expect("player");
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2) // column
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 600.0)
+            // Image inside a width=320 wrapper box, omitted height -> 320x160 from declared 1200x600.
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 320.0)
+            .create(12, TYPE_IMAGE, Some(ObjectRef::Id(10)), None)
+            .create(13, 1066, Some(ObjectRef::Id(12)), None) // LayoutParticipant
+            .set_asset(ObjectRef::Id(12), PROP_IMAGE_ASSET_ID, "hero.png")
+            // Video inside a width=320 wrapper box, omitted height -> 320x180 from declared 320x180.
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 320.0)
+            .create(22, TYPE_VIDEO, Some(ObjectRef::Id(20)), None)
+            .create(23, 1066, Some(ObjectRef::Id(22)), None) // LayoutParticipant
+            .set_asset(ObjectRef::Id(22), PROP_IMAGE_ASSET_ID, "intro.mp4")
+            .set_unsigned(ObjectRef::Id(22), PROP_VIDEO_AUTOPLAY, 1)
+            // TextInput inside a sized box.
+            .create(
+                30,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(20)),
+            )
+            .create(
+                31,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(30)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(31), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(31), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(31), css_keys::HEIGHT_KIND + 1, 44.0)
+            .create(32, TYPE_TEXT_INPUT, Some(ObjectRef::Id(30)), None)
+            .set_text(ObjectRef::Id(32), PROP_TEXT_INPUT_TEXT, "hi")
+            .set_bool(ObjectRef::Id(32), PROP_TEXT_INPUT_MULTILINE, false);
+
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.refresh_layout();
+
+        let slot1 = player.scene.command_slot(1).expect("slot 1");
+        let slot10 = player.scene.command_slot(10).expect("slot 10");
+        let slot20 = player.scene.command_slot(20).expect("slot 20");
+        let slot32 = player.scene.command_slot(32).expect("slot 32");
+
+        assert_eq!(player.scene.node_command_id(slot10), Some(10));
+        assert!(player.scene.alive_node_count() >= 5);
+        assert_eq!(player.scene.node_flex_direction(slot1), Some(2));
+
+        let img_rect = player.scene.node_layout_rect(slot10).expect("img rect");
+        assert!(
+            (img_rect.width - 320.0).abs() < 0.5 && (img_rect.height - 160.0).abs() < 0.5,
+            "declared 1200x600 image at width=320 should lay out at 320x160, got {img_rect:?}"
+        );
+        let vid_rect = player.scene.node_layout_rect(slot20).expect("vid rect");
+        assert!(
+            (vid_rect.width - 320.0).abs() < 0.5 && (vid_rect.height - 180.0).abs() < 0.5,
+            "declared 320x180 video at width=320 should lay out at 320x180, got {vid_rect:?}"
+        );
+
+        let visible = player
+            .scene
+            .visible_videos(Aabb::new(0.0, 0.0, 400.0, 600.0));
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].command_id, Some(22));
+        assert_eq!(visible[0].source_key, "assets/intro.mp4");
+
+        let inputs = player.scene.live_text_inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].command_id, Some(32));
+        assert_eq!(inputs[0].text, "hi");
+        assert!(inputs[0].bounds.is_some());
+
+        assert_eq!(player.scene.collect_subtree_text(slot1), vec!["hi"]);
+        assert!(player.scene.lifted_slots().is_empty());
+
+        // Focus TextInput, type, backspace, submit -> verify PressKind::Change & Submit reports.
+        let out = player
+            .step(&EngineStepInput {
+                dt: 1.0 / 60.0,
+                focus_inputs: vec![
+                    EngineFocusInput::SetFocus(Some(ObjectRef::Id(32))),
+                    EngineFocusInput::InsertText("!".to_owned()),
+                    EngineFocusInput::Submit,
+                ],
+                ..EngineStepInput::default()
+            })
+            .expect("step");
+        assert_eq!(out.presses.len(), 2);
+        assert_eq!(out.presses[0].kind, EnginePressKind::Change);
+        assert_eq!(out.presses[0].object, Some(ObjectRef::Id(32)));
+        assert_eq!(out.presses[0].text.as_deref(), Some("hi!"));
+        assert_eq!(out.presses[1].kind, EnginePressKind::Submit);
+        assert_eq!(out.presses[1].object, Some(ObjectRef::Id(32)));
+        assert_eq!(out.presses[1].text.as_deref(), Some("hi!"));
+        assert_eq!(player.scene.node_command_id(slot32), Some(32));
     }
 }

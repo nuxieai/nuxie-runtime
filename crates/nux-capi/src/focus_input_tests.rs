@@ -38,7 +38,20 @@ fn invalid_focus_batch_preserves_the_earlier_bool_input() {
             number_value: 0.0,
         };
         let read_bool = || {
-            let instance = (*player).instance.borrow();
+            let player_ref = &*player;
+            if let Some(dod_cell) = player_ref.artboard.dod.as_ref() {
+                let mid = player_ref
+                    .dod_motion_id
+                    .expect("dod state machine motion id");
+                return dod_cell
+                    .borrow()
+                    .player
+                    .scene
+                    .motions
+                    .get_motion_bool(mid, "bool")
+                    .unwrap();
+            }
+            let instance = player_ref.instance.borrow();
             let Playback::StateMachine(machine) = &*instance else {
                 panic!("state machine");
             };

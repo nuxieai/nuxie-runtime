@@ -39,7 +39,8 @@ pub use layout::{LayoutRect, LayoutSolveStats, LayoutTable, LeavingLayoutState};
 pub use media::{ImageFit, MediaTable};
 pub use motion::{
     InterpolatorDef, LoopMode, MotionAdvanceStats, MotionPart, MotionTable, MotionValue,
-    PropertyTransitionSpec, PropertyWrite, SpringTransition, StateChangeReport, TransitionValue,
+    PropertyTransitionSpec, PropertyWrite, SmInputError, SpringTransition, StateChangeReport,
+    TransitionValue,
 };
 pub use nux_kernels::text::font_hb::HbFont;
 pub use nxcb::{
@@ -56,10 +57,10 @@ pub use rig::{
     WeightEntry, deform_point_with_matrices,
 };
 pub use scene::{
-    AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, EngineClipLayer,
-    EngineIslandError, EngineIslandFrame, EngineScrollRegion, EngineTextFieldError,
-    EngineTextFieldLook, EngineTextGeometryError, EngineTextInputGeometry, EngineTextRunGeometry,
-    FrameDrawStats, PressReport, Scene, StepReport,
+    AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, DriverPropertyKind,
+    EngineClipLayer, EngineIslandError, EngineIslandFrame, EngineScrollRegion,
+    EngineTextFieldError, EngineTextFieldLook, EngineTextGeometryError, EngineTextInputGeometry,
+    EngineTextRunGeometry, FrameDrawStats, PressReport, Scene, StepReport,
 };
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,

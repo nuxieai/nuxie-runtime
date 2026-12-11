@@ -61,6 +61,8 @@ pub struct EngineMotionMeta {
     pub name: String,
     pub definition_id: u64,
     pub is_state_machine: bool,
+    /// Ordered target `CommandId`s corresponding to remapped `KeyedObject::objectId` slots `0..N`.
+    pub targets: Vec<u64>,
 }
 
 /// One artboard template stored inside an [`EngineFile`].
@@ -74,6 +76,8 @@ pub struct EngineArtboardDef {
     pub init_nxcb: Vec<u8>,
     pub animations: Vec<EngineMotionMeta>,
     pub state_machines: Vec<EngineMotionMeta>,
+    /// Authored default state machine index (`Artboard.defaultStateMachineId`), if valid.
+    pub default_state_machine_index: Option<usize>,
 }
 
 impl EngineArtboardDef {
@@ -88,7 +92,9 @@ impl EngineArtboardDef {
                 name: "main".to_owned(),
                 definition_id: 0,
                 is_state_machine: true,
+                targets: Vec::new(),
             }],
+            default_state_machine_index: None,
         }
     }
 }
@@ -560,6 +566,10 @@ impl EngineFile {
             drag_start_distance: 4.0,
             artboard_index,
             artboard_name: def.name.clone(),
+            animations: def.animations.clone(),
+            state_machines: def.state_machines.clone(),
+            default_state_machine_index: def.default_state_machine_index,
+            next_host_motion_id: 1u64 << 61,
             recorded_batches: Vec::new(),
             recorded_batches_bytes: 0,
             recorded_batches_overflowed: false,
@@ -734,6 +744,10 @@ pub struct EnginePlayer {
     drag_start_distance: f32,
     artboard_index: usize,
     artboard_name: String,
+    animations: Vec<EngineMotionMeta>,
+    state_machines: Vec<EngineMotionMeta>,
+    default_state_machine_index: Option<usize>,
+    next_host_motion_id: u64,
     recorded_batches: Vec<Vec<u8>>,
     recorded_batches_bytes: usize,
     recorded_batches_overflowed: bool,
@@ -778,6 +792,71 @@ impl EnginePlayer {
     #[inline]
     pub fn artboard_name(&self) -> &str {
         &self.artboard_name
+    }
+
+    pub fn animations(&self) -> &[EngineMotionMeta] {
+        &self.animations
+    }
+
+    pub fn state_machines(&self) -> &[EngineMotionMeta] {
+        &self.state_machines
+    }
+
+    pub fn default_state_machine_index(&self) -> Option<usize> {
+        self.default_state_machine_index
+    }
+
+    /// Start playing the `anim_index`-th authored `LinearAnimation`, returning its motion handle.
+    pub fn start_animation(&mut self, anim_index: usize) -> Option<u64> {
+        let meta = self.animations.get(anim_index)?.clone();
+        if meta.definition_id == 0 {
+            return None;
+        }
+        let targets: Vec<Option<NodeIdx>> = meta
+            .targets
+            .iter()
+            .map(|&cid| self.scene.resolve_ref(ObjectRef::Id(cid)))
+            .collect();
+        let motion_id = self.next_host_motion_id;
+        self.next_host_motion_id = self.next_host_motion_id.saturating_add(1);
+        if self
+            .scene
+            .motions
+            .play(motion_id, meta.definition_id, targets, None)
+        {
+            Some(motion_id)
+        } else {
+            None
+        }
+    }
+
+    /// Start playing the `sm_index`-th authored `StateMachine`, returning its motion handle.
+    pub fn start_state_machine(&mut self, sm_index: usize) -> Option<u64> {
+        let meta = self.state_machines.get(sm_index)?.clone();
+        if meta.definition_id == 0 {
+            return None;
+        }
+        let targets: Vec<Option<NodeIdx>> = meta
+            .targets
+            .iter()
+            .map(|&cid| self.scene.resolve_ref(ObjectRef::Id(cid)))
+            .collect();
+        let motion_id = self.next_host_motion_id;
+        self.next_host_motion_id = self.next_host_motion_id.saturating_add(1);
+        if self
+            .scene
+            .motions
+            .play(motion_id, meta.definition_id, targets, None)
+        {
+            Some(motion_id)
+        } else {
+            None
+        }
+    }
+
+    /// Stop an active animation or state machine started via `start_animation` / `start_state_machine`.
+    pub fn stop_motion(&mut self, motion_id: u64) -> bool {
+        self.scene.motions.end_motion(motion_id)
     }
 
     pub fn set_driver(&mut self, driver: Option<Box<dyn EngineDriver>>) {

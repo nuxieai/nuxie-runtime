@@ -207,6 +207,15 @@ impl InputTable {
         self.text_inputs.get_mut(id.as_usize()).filter(|t| t.alive)
     }
 
+    /// Iterate over all alive `(TextInputId, &TextInputEntry)` slots in flat table order.
+    pub fn live_text_inputs(&self) -> impl Iterator<Item = (TextInputId, &TextInputEntry)> {
+        self.text_inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.alive)
+            .map(|(i, t)| (TextInputId(i as u32), t))
+    }
+
     pub fn alloc_text_input(&mut self, node: NodeIdx) -> TextInputId {
         if let Some(reused) = self.free_text_inputs.pop() {
             if let Some(entry) = self.text_inputs.get_mut(reused.as_usize()) {

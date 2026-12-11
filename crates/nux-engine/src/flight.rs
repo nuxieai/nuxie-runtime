@@ -261,6 +261,22 @@ impl FlightTable {
         self.active_keyed.len()
     }
 
+    /// Return all node indices currently lifted by an active surface or keyed flight.
+    pub fn active_lifted_nodes(&self) -> Vec<NodeIdx> {
+        let mut out = Vec::with_capacity(self.active_surface.len() + self.active_keyed.len());
+        for f in &self.active_surface {
+            if !out.contains(&f.element) {
+                out.push(f.element);
+            }
+        }
+        for k in &self.active_keyed {
+            if !out.contains(&k.node) {
+                out.push(k.node);
+            }
+        }
+        out
+    }
+
     #[inline]
     pub fn owes_time(&self) -> bool {
         !self.active_keyed.is_empty()

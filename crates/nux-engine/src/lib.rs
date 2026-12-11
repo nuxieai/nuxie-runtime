@@ -58,10 +58,10 @@ pub use rig::{
 };
 pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, DriverPropertyKind,
-    EngineClipLayer, EngineIslandError, EngineIslandFrame, EngineScrollRegion,
-    EngineTextFieldError, EngineTextFieldLook, EngineTextGeometryError, EngineTextInputGeometry,
-    EngineTextRunGeometry, FrameDrawStats, OwnedPropertyValue, PressReport, Scene, StepReport,
-    default_property_value,
+    EngineClipLayer, EngineIslandError, EngineIslandFrame, EngineLiveTextInput, EnginePressKind,
+    EngineScrollRegion, EngineTextFieldError, EngineTextFieldLook, EngineTextGeometryError,
+    EngineTextInputGeometry, EngineTextRunGeometry, EngineVisibleVideo, FrameDrawStats,
+    OwnedPropertyValue, PressReport, Scene, StepReport, default_property_value,
 };
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,

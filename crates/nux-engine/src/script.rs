@@ -287,6 +287,36 @@ impl ScriptTable {
             .insert(template.name.clone(), template);
     }
 
+    /// Re-initialize every live script that binds at least one `ScriptInputArtboard`
+    /// so scripts caching `self.<slot>:instance()` in `init()` rebuild against newly
+    /// committed artboard templates. Returns `true` if at least one script refreshed.
+    pub fn refresh_artboard_input_scripts(&mut self) -> bool {
+        let targets: Vec<ScriptId> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                let sid = ScriptId(*i as u32);
+                s.alive
+                    && s.asset_id != u32::MAX
+                    && self.assets.contains_key(&s.asset_id)
+                    && self.input_slots.iter().any(|slot| {
+                        slot.alive
+                            && slot.owner_script == sid
+                            && matches!(slot.value, ScriptInputValue::Artboard(_))
+                    })
+            })
+            .map(|(i, _)| ScriptId(i as u32))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        for sid in targets {
+            let _ = self.instantiate_script(sid);
+        }
+        true
+    }
+
     /// Validate Luau bytecode (with optional leading `0u8` envelope byte) using a
     /// temporary bounded VM without mutating this table's assets.
     pub fn validate_bytecode(bytecode: &[u8]) -> bool {

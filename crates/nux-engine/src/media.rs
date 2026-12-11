@@ -79,6 +79,7 @@ pub struct MediaTable {
     free_images: Vec<ImageId>,
     assets: HashMap<u32, Rc<dyn RenderImage>>,
     asset_names: HashMap<String, u32>,
+    asset_sizes: HashMap<u32, (f32, f32)>,
 }
 
 impl MediaTable {
@@ -88,6 +89,7 @@ impl MediaTable {
             free_images: Vec::new(),
             assets: HashMap::new(),
             asset_names: HashMap::new(),
+            asset_sizes: HashMap::new(),
         }
     }
 
@@ -104,15 +106,70 @@ impl MediaTable {
         name: impl Into<String>,
         image: Rc<dyn RenderImage>,
     ) {
+        self.register_named_image_sized(asset_id, name, image, 0.0, 0.0);
+    }
+
+    /// Register a decoded GPU `RenderImage` with optional declared intrinsic
+    /// `(width, height)` override when both are finite and `> 0.0`.
+    pub fn register_named_image_sized(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        image: Rc<dyn RenderImage>,
+        width: f32,
+        height: f32,
+    ) {
         self.assets.insert(asset_id, image);
         self.asset_names.insert(name.into(), asset_id);
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.asset_sizes.insert(asset_id, (width, height));
+        } else {
+            self.asset_sizes.remove(&asset_id);
+        }
     }
 
     /// Reserve a named image asset slot before decoded pixels arrive (or clear
     /// its decoded pixels while keeping the name registered).
     pub fn register_image_placeholder(&mut self, asset_id: u32, name: impl Into<String>) {
+        self.register_image_placeholder_sized(asset_id, name, 0.0, 0.0);
+    }
+
+    /// Reserve a named image placeholder slot with declared intrinsic
+    /// `(width, height)` so CSS replaced-element layout reserves its aspect
+    /// ratio before decoded pixels arrive.
+    pub fn register_image_placeholder_sized(
+        &mut self,
+        asset_id: u32,
+        name: impl Into<String>,
+        width: f32,
+        height: f32,
+    ) {
         self.assets.remove(&asset_id);
         self.asset_names.insert(name.into(), asset_id);
+        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.asset_sizes.insert(asset_id, (width, height));
+        } else {
+            self.asset_sizes.remove(&asset_id);
+        }
+    }
+
+    /// Iterate over all alive `Image` node indices in flat table order.
+    pub fn live_image_nodes(&self) -> impl Iterator<Item = NodeIdx> + '_ {
+        self.images
+            .iter()
+            .filter(|img| img.alive)
+            .map(|img| img.node)
+    }
+
+    /// Resolve declared or decoded intrinsic `(width, height)` for a named image asset.
+    pub fn asset_dims(&self, name: &str) -> Option<(f32, f32)> {
+        let &asset_id = self.asset_names.get(name)?;
+        if let Some(&(w, h)) = self.asset_sizes.get(&asset_id) {
+            return Some((w, h));
+        }
+        self.assets
+            .get(&asset_id)
+            .map(|ri| (ri.width() as f32, ri.height() as f32))
     }
 
     #[inline]
@@ -251,11 +308,22 @@ impl MediaTable {
     pub fn measure_for_taffy(&self, id: ImageId, style: &Style, input: LayoutInput) -> Size<f32> {
         let natural = self
             .image(id)
-            .and_then(|img| self.assets.get(&img.asset_id))
-            .map_or(Size::ZERO, |ri| Size {
-                width: ri.width() as f32,
-                height: ri.height() as f32,
-            });
+            .and_then(|img| {
+                if let Some(&(w, h)) = self.asset_sizes.get(&img.asset_id)
+                    && w > 0.0
+                    && h > 0.0
+                {
+                    return Some(Size {
+                        width: w,
+                        height: h,
+                    });
+                }
+                self.assets.get(&img.asset_id).map(|ri| Size {
+                    width: ri.width() as f32,
+                    height: ri.height() as f32,
+                })
+            })
+            .unwrap_or(Size::ZERO);
         resolve_replaced_size(style, input, natural)
     }
 

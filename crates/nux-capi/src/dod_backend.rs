@@ -12,12 +12,12 @@ use std::thread;
 use nuxie::Factory;
 use nuxie::engine::{
     ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
-    EngineFocusInput, EngineInputChange, EnginePlayer, EnginePointerEvent, EngineStepInput,
-    EngineStepOutput, EngineWriter, HbFont, ObjectRef as EngineObjectRef,
+    EngineFocusInput, EngineInputChange, EnginePlayer, EnginePointerEvent, EnginePressKind,
+    EngineStepInput, EngineStepOutput, EngineWriter, HbFont, ObjectRef as EngineObjectRef,
     SwipeDirection as EngineSwipe, VideoAssetEntry,
 };
 use nuxie::page_player::{
-    CommandRefusal, ObjectRef as LegacyObjectRef, PressKind, PressReport, SceneObject,
+    CommandRefusal, FieldText, ObjectRef as LegacyObjectRef, PressKind, PressReport, SceneObject,
     SwipeDirection as LegacySwipe, SwipeReport,
 };
 
@@ -188,7 +188,7 @@ impl DodFile {
         Ok(self
             .engine
             .borrow_mut()
-            .register_image(name, Rc::from(decoded)))
+            .register_image_sized(name, Rc::from(decoded), width, height))
     }
 
     pub(crate) fn register_video(
@@ -214,6 +214,8 @@ impl DodFile {
             source_key: source_key.to_owned(),
             content_type: content_type.to_owned(),
             duration: 0.0,
+            width,
+            height,
             encoded_bytes: bytes.map(|b| b.to_vec()),
         };
         Ok(self.engine.borrow_mut().register_video(name, entry))
@@ -802,10 +804,15 @@ pub(crate) fn run_dod_step(
                 EngineObjectRef::Loaded(idx) => LegacyObjectRef::Loaded(idx),
                 EngineObjectRef::Id(id) => LegacyObjectRef::Id(id),
             };
+            let kind = match p.kind {
+                EnginePressKind::Tap => PressKind::Tap,
+                EnginePressKind::Change => PressKind::Change,
+                EnginePressKind::Submit => PressKind::Submit,
+            };
             Some(OwnedPlayerPress::from_report(PressReport {
-                kind: PressKind::Tap,
+                kind,
                 object: obj,
-                text: None,
+                text: p.text.as_deref().map(FieldText::new),
                 path: Vec::new(),
                 rows: Vec::new(),
             }))

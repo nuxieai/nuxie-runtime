@@ -120,6 +120,10 @@ pub struct VideoAssetEntry {
     pub source_key: String,
     pub content_type: String,
     pub duration: f64,
+    /// Declared intrinsic width in CSS pixels (used for aspect-ratio layout before first frame decode).
+    pub width: f32,
+    /// Declared intrinsic height in CSS pixels (used for aspect-ratio layout before first frame decode).
+    pub height: f32,
     pub encoded_bytes: Option<Vec<u8>>,
 }
 
@@ -1105,6 +1109,18 @@ impl VideoTable {
                 width: img.width() as f32,
                 height: img.height() as f32,
             })
+            .or_else(|| {
+                let v = self.video(id)?;
+                let asset = self.assets.get(&v.asset_id)?;
+                (asset.width.is_finite()
+                    && asset.height.is_finite()
+                    && asset.width > 0.0
+                    && asset.height > 0.0)
+                    .then_some(Size {
+                        width: asset.width,
+                        height: asset.height,
+                    })
+            })
             .unwrap_or(Size {
                 width: 0.0,
                 height: 0.0,
@@ -1187,6 +1203,8 @@ mod tests {
                 source_key: "a.mp4".into(),
                 content_type: "video/mp4".into(),
                 duration: 4.0,
+                width: 0.0,
+                height: 0.0,
                 encoded_bytes: None,
             },
         );
@@ -1197,6 +1215,8 @@ mod tests {
                 source_key: "b.mp4".into(),
                 content_type: "video/mp4".into(),
                 duration: 8.0,
+                width: 0.0,
+                height: 0.0,
                 encoded_bytes: None,
             },
         );

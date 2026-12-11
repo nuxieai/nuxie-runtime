@@ -642,6 +642,7 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 .iter()
                 .map(|n| dod.player.scene.node_scroll_region(n.node, &engine_regions))
                 .collect();
+            let actions: Vec<u32> = engine_nodes.iter().map(|n| n.actions).collect();
             let raw_nodes: Vec<SemanticsDiffNode> = engine_nodes
                 .into_iter()
                 .map(|n| SemanticsDiffNode {
@@ -665,7 +666,6 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 Ok(nodes) => nodes,
                 Err(status) => return status,
             };
-            let actions = vec![0u32; nodes.len()];
             let dod_scroll_ids: Vec<nuxie::engine::ScrollId> =
                 engine_regions.iter().map(|r| r.scroll_id).collect();
             let regions: Vec<ScrollRegion> = engine_regions
@@ -1005,6 +1005,28 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_text_run(
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            if dod.semantic_version != snapshot.tree_version {
+                return NuxStatus::HandleMismatch;
+            }
+            return match dod.player.scene.semantic_id_for_text_run(&name) {
+                Ok(id) => {
+                    if snapshot.nodes.iter().any(|n| n.id == id) {
+                        unsafe { *out_node_id = id };
+                        NuxStatus::Ok
+                    } else {
+                        NuxStatus::NotFound
+                    }
+                }
+                Err(nuxie::engine::EngineTextGeometryError::NotFound) => NuxStatus::NotFound,
+                Err(nuxie::engine::EngineTextGeometryError::Ambiguous) => {
+                    NuxStatus::InvalidArgument
+                }
+            };
+        }
         let owner = match data_binding::root_text_owner(&player.artboard, &name) {
             Ok(owner) => owner,
             Err(status) => return status,
@@ -1094,6 +1116,23 @@ pub unsafe extern "C" fn nux_player_queue_semantic_action(
         };
         if !snapshot.nodes.iter().any(|node| node.id == node_id) {
             return NuxStatus::NotFound;
+        }
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            if dod.semantic_version != snapshot.tree_version {
+                return NuxStatus::HandleMismatch;
+            }
+            return match dod.player.scene.queue_semantic_action(node_id, action) {
+                Some(true) => {
+                    if let Err(status) = player.artboard.invalidate_render() {
+                        return status;
+                    }
+                    NuxStatus::Ok
+                }
+                Some(false) | None => NuxStatus::NotFound,
+            };
         }
         let Ok(artboard_cell) = player.artboard.legacy_instance() else {
             return NuxStatus::NotFound;

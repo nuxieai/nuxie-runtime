@@ -1638,6 +1638,29 @@ impl TextTable {
         out
     }
 
+    /// First shaped line's baseline Y in local text coordinates, if shaped.
+    pub fn first_baseline(&self, id: TextId) -> Option<f32> {
+        let entry = self.text(id)?;
+        let line = entry.lines.first()?.first()?;
+        let box_height = if entry.layout_height.is_finite() && entry.layout_height > 0.0 {
+            entry.layout_height
+        } else if entry.sizing == TextSizing::Fixed && entry.height > 0.0 {
+            entry.height
+        } else {
+            0.0
+        };
+        let y_offset = if box_height > entry.bounds.height() {
+            match entry.vertical_align {
+                VerticalTextAlign::Middle => (box_height - entry.bounds.height()) * 0.5,
+                VerticalTextAlign::Bottom => box_height - entry.bounds.height(),
+                VerticalTextAlign::Top | VerticalTextAlign::Unknown(_) => 0.0,
+            }
+        } else {
+            0.0
+        };
+        Some(y_offset + line.baseline)
+    }
+
     /// First live run's `TextStyleId` on `id`, if any.
     pub fn first_run_style(&self, id: TextId) -> Option<TextStyleId> {
         let text = self.text(id)?;

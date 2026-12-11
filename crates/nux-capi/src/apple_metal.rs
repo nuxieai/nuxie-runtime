@@ -2630,7 +2630,7 @@ fn with_metal_video(
     component_id: usize,
     present: impl FnOnce(
         &mut RendererState,
-        &nuxie::CoreHandle,
+        super::video::VideoTarget<'_>,
         &super::ArtboardOccurrence,
     ) -> Result<(), NuxStatus>,
 ) -> NuxStatus {
@@ -2638,7 +2638,7 @@ fn with_metal_video(
         super::video::status((|| {
             let _renderer = enter_handle(renderer, HandleKind::Renderer)?;
             let renderer = unsafe { &*renderer };
-            super::video::with_video(player, component_id, |video, occurrence| {
+            super::video::with_video_target(player, component_id, |video, occurrence| {
                 match &occurrence.renderer_domain {
                     RendererDomainBinding::Metal { domain, generation }
                         if Arc::ptr_eq(domain, &renderer.domain)
@@ -2670,7 +2670,7 @@ pub unsafe extern "C" fn nux_player_video_present_metal(
         player,
         component_id,
         |state, video, occurrence| unsafe {
-            super::video::present_frame(video, occurrence, frame, |w, h, row, pixels| {
+            super::video::present_frame_target(video, occurrence, frame, |w, h, row, pixels| {
                 state
                     .upload_rgba8_premul_srgb(w, h, row, pixels)
                     .map_err(|_| NuxStatus::RuntimeError)
@@ -2717,7 +2717,7 @@ pub unsafe extern "C" fn nux_player_video_present_metal_pixel_buffer(
             }
             let pixel_buffer =
                 std::ptr::NonNull::new(frame.pixel_buffer).ok_or(NuxStatus::NullArgument)?;
-            super::video::present_image(
+            super::video::present_image_target(
                 video,
                 occurrence,
                 frame.generation,

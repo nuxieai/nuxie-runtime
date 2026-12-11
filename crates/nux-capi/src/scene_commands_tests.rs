@@ -5635,7 +5635,7 @@ fn empty_file_capi_dod_island_frames_text_fields_and_semantic_scroll_regions() {
     let mut player = std::ptr::null_mut();
     unsafe {
         assert_eq!(
-            nux_file_new_empty(200.0, 200.0, &callbacks, &mut file),
+            nux_file_new_empty(400.0, 200.0, &callbacks, &mut file),
             NuxStatus::Ok
         );
         assert_eq!(
@@ -5852,6 +5852,583 @@ fn empty_file_capi_dod_island_frames_text_fields_and_semantic_scroll_regions() {
         assert_eq!(nux_semantic_snapshot_free(snapshot2), NuxStatus::Ok);
         assert_eq!(nux_player_step_result_free(step2), NuxStatus::Ok);
         assert_eq!(nux_player_step_result_free(step_out), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}
+
+#[test]
+fn empty_file_capi_dod_video_semantic_actions_and_text_geometry() {
+    use crate::semantic_snapshot::{
+        NuxSemanticNodeView, NuxSemanticSnapshotInfo, nux_player_enable_semantics,
+        nux_player_queue_semantic_action, nux_player_semantic_node_for_text_run,
+        nux_player_semantic_snapshot, nux_semantic_snapshot_free, nux_semantic_snapshot_info,
+        nux_semantic_snapshot_node,
+    };
+    use crate::text_geometry::{
+        NuxTextInputGeometry, NuxTextRunGeometry, nux_player_text_input_geometry,
+        nux_player_text_run_geometry,
+    };
+    use crate::video::{
+        NuxVideoAction, NuxVideoCaptionCue, NuxVideoEvent, NuxVideoInfo, NuxVideoMediaEvent,
+        NuxVideoState, nux_player_video_caption, nux_player_video_command,
+        nux_player_video_is_visible, nux_player_video_next_event,
+        nux_player_video_next_media_event, nux_player_video_readiness,
+        nux_player_video_set_captions, nux_player_video_set_event_mask,
+        nux_player_video_set_loop_range, nux_player_video_state, nux_player_video_step,
+        nux_player_visit_videos,
+    };
+    use crate::*;
+    use nuxie::page_player::{Command, CommandValue, ObjectRef, command_buffer::encode_commands};
+
+    let css_type = nuxie_runtime::css_layout::keys::LAYOUT_CSS_STYLE;
+    let css_w_kind = nuxie_runtime::css_layout::keys::WIDTH_KIND;
+    let css_w_val = css_w_kind + 1;
+    let css_h_kind = nuxie_runtime::css_layout::keys::HEIGHT_KIND;
+    let css_h_val = css_h_kind + 1;
+    let css_pressable = nuxie_runtime::css_layout::keys::PRESSABLE;
+    let t_box = nuxie_schema::definition_by_name("LayoutComponent")
+        .expect("LayoutComponent")
+        .type_key
+        .int;
+    let t_video = nuxie_schema::definition_by_name("Video")
+        .expect("Video")
+        .type_key
+        .int;
+    let t_sem = nuxie_schema::definition_by_name("SemanticData")
+        .expect("SemanticData")
+        .type_key
+        .int;
+    let t_text = nuxie_schema::definition_by_name("Text")
+        .expect("Text")
+        .type_key
+        .int;
+    let t_text_style = nuxie_schema::definition_by_name("TextStyle")
+        .expect("TextStyle")
+        .type_key
+        .int;
+    let t_text_run = nuxie_schema::definition_by_name("TextValueRun")
+        .expect("TextValueRun")
+        .type_key
+        .int;
+    let t_text_input = nuxie_schema::definition_by_name("TextInput")
+        .expect("TextInput")
+        .type_key
+        .int;
+
+    let commands = vec![
+        // Box 10: pressable CTA + Video child + SemanticData
+        Command::Create {
+            id: 10,
+            kind: t_box,
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_w_val,
+            value: CommandValue::Number(160.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_h_val,
+            value: CommandValue::Number(90.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_pressable,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Create {
+            id: 12,
+            kind: t_sem,
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: 982,
+            value: CommandValue::Unsigned(1), // Button
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: 983,
+            value: CommandValue::Text("Play CTA".to_owned()),
+        },
+        Command::Create {
+            id: 15,
+            kind: t_video,
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(15),
+            property: 4, // Component.name
+            value: CommandValue::Text("hero_video".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(15),
+            property: 206, // Image.assetId
+            value: CommandValue::Asset("hero.mp4".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(15),
+            property: 60003, // autoplay
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(15),
+            property: 60004, // loop
+            value: CommandValue::Bool(true),
+        },
+        Command::Set {
+            object: ObjectRef::Id(15),
+            property: 60011, // readiness: wait
+            value: CommandValue::Unsigned(1),
+        },
+        // Box 20: TextField semantic node + named TextInput + named TextValueRun
+        Command::Create {
+            id: 20,
+            kind: t_box,
+            parent: Some(ObjectRef::Loaded(0)),
+            after: Some(ObjectRef::Id(10)),
+        },
+        Command::Create {
+            id: 21,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_w_val,
+            value: CommandValue::Number(180.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_h_val,
+            value: CommandValue::Number(40.0),
+        },
+        Command::Create {
+            id: 22,
+            kind: t_sem,
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: 982,
+            value: CommandValue::Unsigned(7), // TextField
+        },
+        Command::Set {
+            object: ObjectRef::Id(22),
+            property: 983,
+            value: CommandValue::Text("Name field".to_owned()),
+        },
+        Command::Create {
+            id: 25,
+            kind: t_text_input,
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(25),
+            property: 4, // Component.name
+            value: CommandValue::Text("name_input".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(25),
+            property: 1095, // obscured
+            value: CommandValue::Bool(true),
+        },
+        Command::Create {
+            id: 30,
+            kind: t_text,
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Create {
+            id: 31,
+            kind: t_text_style,
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Create {
+            id: 32,
+            kind: t_text_run,
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(32),
+            property: 4, // Component.name
+            value: CommandValue::Text("name_run".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(32),
+            property: 268,
+            value: CommandValue::Text("Alice".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(32),
+            property: 272,
+            value: CommandValue::Id(ObjectRef::Id(31)),
+        },
+    ];
+    let nxcb = encode_commands(&commands).expect("encode stage5c3 nxcb");
+
+    fn str_view(s: &str) -> NuxStringView {
+        NuxStringView {
+            data: s.as_ptr().cast(),
+            len: s.len(),
+        }
+    }
+    fn scene_obj_root() -> NuxSceneObject {
+        NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: 0,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            created_id: 0,
+        }
+    }
+
+    struct OneShot {
+        bytes: Option<Vec<u8>>,
+        status: Option<NuxStatus>,
+    }
+    unsafe extern "C" fn drive(
+        context: *mut std::ffi::c_void,
+        _round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<OneShot>() };
+        if let Some(bytes) = state.bytes.take() {
+            let target = scene_obj_root();
+            let mut out = empty_outcome();
+            state.status = Some(unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &raw const target,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &raw mut out,
+                )
+            });
+        }
+        NuxStatus::Ok
+    }
+
+    unsafe extern "C" fn visit_video_cb(
+        user_data: *mut std::ffi::c_void,
+        info: *const NuxVideoInfo,
+    ) {
+        let out = unsafe { &mut *user_data.cast::<Vec<(usize, String, u32)>>() };
+        let info = unsafe { &*info };
+        let name = if info.component_name.data.is_null() {
+            String::new()
+        } else {
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    info.component_name.data.cast::<u8>(),
+                    info.component_name.len,
+                )
+            };
+            String::from_utf8_lossy(slice).into_owned()
+        };
+        out.push((info.component_id, name, info.wants_play));
+    }
+
+    unsafe extern "C" fn action_cb(
+        user_data: *mut std::ffi::c_void,
+        action: *const NuxVideoAction,
+    ) {
+        let out = unsafe { &mut *user_data.cast::<Vec<u32>>() };
+        out.push(unsafe { (*action).kind });
+    }
+
+    unsafe extern "C" fn caption_cb(
+        user_data: *mut std::ffi::c_void,
+        lang: NuxStringView,
+        text: NuxStringView,
+    ) {
+        let out = unsafe { &mut *user_data.cast::<(String, String)>() };
+        let l = unsafe { std::slice::from_raw_parts(lang.data.cast::<u8>(), lang.len) };
+        let t = unsafe { std::slice::from_raw_parts(text.data.cast::<u8>(), text.len) };
+        *out = (
+            String::from_utf8_lossy(l).into_owned(),
+            String::from_utf8_lossy(t).into_owned(),
+        );
+    }
+
+    let callbacks = NuxRenderCallbacks {
+        struct_size: std::mem::size_of::<NuxRenderCallbacks>() as u32,
+        ..NuxRenderCallbacks::default()
+    };
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(400.0, 200.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_file_register_video(
+                file,
+                str_view("hero.mp4"),
+                std::ptr::null(),
+                0,
+                str_view("hero.mp4"),
+                str_view("video/mp4"),
+                160.0,
+                90.0,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+        assert_eq!(nux_player_enable_semantics(player), NuxStatus::Ok);
+
+        let mut one_shot = OneShot {
+            bytes: Some(nxcb),
+            status: None,
+        };
+        let drv = NuxPlayerDriver {
+            struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+            context: (&raw mut one_shot).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &drv), NuxStatus::Ok);
+        let step_in = NuxPlayerStep {
+            struct_size: std::mem::size_of::<NuxPlayerStep>() as u32,
+            elapsed_seconds: 0.0,
+            ..NuxPlayerStep::default()
+        };
+        let mut step1 = std::ptr::null_mut();
+        assert_eq!(nux_player_step(player, &step_in, &mut step1), NuxStatus::Ok);
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(one_shot.status, Some(NuxStatus::Ok));
+
+        // 1. Video lifecycle over DOD backend.
+        let mut visited: Vec<(usize, String, u32)> = Vec::new();
+        assert_eq!(
+            nux_player_visit_videos(player, Some(visit_video_cb), (&raw mut visited).cast()),
+            NuxStatus::Ok
+        );
+        assert_eq!(visited.len(), 1);
+        let video_id = visited[0].0;
+        assert_eq!(visited[0].1, "hero_video");
+        assert_eq!(visited[0].2, 1);
+
+        let mut readiness = 99u32;
+        assert_eq!(
+            nux_player_video_readiness(player, video_id, 0.0, 5.0, 0, &mut readiness),
+            NuxStatus::Ok
+        );
+        assert_eq!(readiness, 0); // Waiting before frame
+
+        assert_eq!(
+            nux_player_video_set_event_mask(player, video_id, 0x1f),
+            NuxStatus::Ok
+        );
+        let mut actions: Vec<u32> = Vec::new();
+        assert_eq!(
+            nux_player_video_step(
+                player,
+                video_id,
+                1, // ready
+                0,
+                12.5,
+                Some(action_cb),
+                (&raw mut actions).cast(),
+            ),
+            NuxStatus::Ok
+        );
+        assert!(actions.contains(&0)); // Play action emitted
+
+        let mut vstate = NuxVideoState::default();
+        assert_eq!(
+            nux_player_video_state(player, video_id, &mut vstate),
+            NuxStatus::Ok
+        );
+        assert_eq!(vstate.has_source, 1);
+        assert_eq!(vstate.has_duration, 1);
+        assert!((vstate.duration_seconds - 12.5).abs() < 0.01);
+        assert_eq!(vstate.looping, 1);
+
+        let mut mev = NuxVideoMediaEvent::default();
+        assert_eq!(
+            nux_player_video_next_media_event(player, video_id, &mut mev),
+            NuxStatus::Ok
+        );
+        assert_eq!(mev.kind, 4); // DurationChange
+
+        let cue = NuxVideoCaptionCue {
+            start_seconds: 0.0,
+            end_seconds: 5.0,
+            text: str_view("Hello captions"),
+        };
+        assert_eq!(
+            nux_player_video_set_captions(player, video_id, str_view("en"), &cue, 1),
+            NuxStatus::Ok
+        );
+        let mut cap = (String::new(), String::new());
+        assert_eq!(
+            nux_player_video_caption(player, video_id, Some(caption_cb), (&raw mut cap).cast()),
+            NuxStatus::Ok
+        );
+        assert_eq!(cap.0, "en");
+        assert_eq!(cap.1, "Hello captions");
+
+        assert_eq!(
+            nux_player_video_set_loop_range(player, video_id, 1.0, 4.0),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_video_command(player, video_id, 1, 0.0, 0),
+            NuxStatus::Ok
+        );
+        let mut ev = NuxVideoEvent {
+            kind: 99,
+            state: 99,
+        };
+        assert_eq!(
+            nux_player_video_next_event(player, video_id, &mut ev),
+            NuxStatus::Ok
+        );
+        assert_eq!(ev.kind, 0); // State change event
+
+        let mut visible = 99u32;
+        assert_eq!(
+            nux_player_video_is_visible(player, video_id, 0.0, 0.0, 200.0, 200.0, &mut visible),
+            NuxStatus::Ok
+        );
+
+        // 2. Step to establish clean revision, then test text_run_geometry,
+        //    semantic_node_for_text_run, text_input_geometry, and queue_semantic_action!
+        let mut step2 = std::ptr::null_mut();
+        assert_eq!(nux_player_step(player, &step_in, &mut step2), NuxStatus::Ok);
+        let mut run_geom = NuxTextRunGeometry {
+            struct_size: std::mem::size_of::<NuxTextRunGeometry>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_player_text_run_geometry(player, step2, str_view("name_run"), &mut run_geom),
+            NuxStatus::Ok
+        );
+        assert_eq!(run_geom.has_layout_ancestor, 1);
+        assert!((run_geom.layout_ancestor_max_x - 180.0).abs() < 0.01);
+
+        let mut sched2 = NuxPlayerSchedulingInfo::default();
+        assert_eq!(
+            nux_player_step_result_scheduling(step2, &mut sched2),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_acknowledge_presented(player, sched2.render_revision),
+            NuxStatus::Ok
+        );
+        let mut snapshot = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_semantic_snapshot(player, &mut snapshot),
+            NuxStatus::Ok
+        );
+        let mut sinfo = NuxSemanticSnapshotInfo {
+            struct_size: std::mem::size_of::<NuxSemanticSnapshotInfo>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_semantic_snapshot_info(snapshot, &mut sinfo),
+            NuxStatus::Ok
+        );
+        assert_eq!(sinfo.node_count, 2);
+
+        let mut btn_view = NuxSemanticNodeView {
+            struct_size: std::mem::size_of::<NuxSemanticNodeView>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_semantic_snapshot_node(snapshot, 0, &mut btn_view),
+            NuxStatus::Ok
+        );
+        assert_ne!(
+            btn_view.actions & 1,
+            0,
+            "pressable semantic node must expose tap action"
+        );
+
+        let mut field_node_id = 0u32;
+        assert_eq!(
+            nux_player_semantic_node_for_text_run(
+                player,
+                snapshot,
+                str_view("name_run"),
+                &mut field_node_id,
+            ),
+            NuxStatus::Ok
+        );
+        assert_ne!(field_node_id, 0);
+
+        let mut ti_geom = NuxTextInputGeometry {
+            struct_size: std::mem::size_of::<NuxTextInputGeometry>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            nux_player_text_input_geometry(
+                player,
+                snapshot,
+                field_node_id,
+                str_view("name_input"),
+                &mut ti_geom,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(ti_geom.obscured, 1);
+        assert_eq!(ti_geom.has_layout_ancestor, 1);
+
+        assert_eq!(
+            nux_player_queue_semantic_action(player, snapshot, btn_view.id, 0),
+            NuxStatus::Ok
+        );
+
+        assert_eq!(nux_semantic_snapshot_free(snapshot), NuxStatus::Ok);
+        assert_eq!(nux_player_step_result_free(step2), NuxStatus::Ok);
+        assert_eq!(nux_player_step_result_free(step1), NuxStatus::Ok);
         assert_eq!(nux_player_free(player), NuxStatus::Ok);
         assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
         assert_eq!(nux_file_free(file), NuxStatus::Ok);

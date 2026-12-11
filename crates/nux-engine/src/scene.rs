@@ -363,6 +363,33 @@ pub struct EngineScrollRegion {
     pub range_y: f32,
 }
 
+/// Settled geometry for a named `TextValueRun`'s owning `Text` node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineTextRunGeometry {
+    pub world: Mat2D,
+    pub content: Mat2D,
+    pub bounds: Aabb,
+    pub first_baseline: Option<f32>,
+    pub layout_ancestor: Option<(Mat2D, Aabb)>,
+}
+
+/// Settled geometry for a native `TextInput` node under a semantic field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineTextInputGeometry {
+    pub world: Mat2D,
+    pub bounds: Aabb,
+    pub first_baseline: Option<f32>,
+    pub obscured: bool,
+    pub multiline: bool,
+    pub layout_ancestor: Option<(Mat2D, Aabb)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineTextGeometryError {
+    NotFound,
+    Ambiguous,
+}
+
 /// Top-level DOD command-tree runtime scene.
 pub struct Scene {
     pub tree: TreeTable,
@@ -388,6 +415,8 @@ pub struct Scene {
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
     follow_sources: HashMap<NodeIdx, (f32, f32, f32, f32)>,
+    /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
+    node_names: HashMap<NodeIdx, String>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
     motion_writes_scratch: Vec<PropertyWrite>,
@@ -435,6 +464,7 @@ impl Scene {
             reduce_motion: false,
             next_internal_motion_id: 1u64 << 62,
             follow_sources: HashMap::new(),
+            node_names: HashMap::new(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
             motion_writes_scratch: Vec::new(),
@@ -1248,6 +1278,302 @@ impl Scene {
                 .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
         }
         Some(moved)
+    }
+
+    /// Look up the authored `Component.name` (key 4) of `idx`, if set.
+    pub fn node_name(&self, idx: NodeIdx) -> Option<&str> {
+        self.node_names.get(&idx).map(String::as_str)
+    }
+
+    /// Check whether `Video` `id` is visible inside `viewport` (root-artboard space).
+    pub fn video_is_visible_in(&self, id: VideoId, viewport: Aabb) -> Option<bool> {
+        let v = self.videos.video(id)?;
+        let node = v.node;
+        if !self.tree.is_idx_alive(node) {
+            return None;
+        }
+        if self.tree.any_in_ancestry_has_flag(
+            node,
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0),
+        ) {
+            return Some(false);
+        }
+        if self.transforms.render_opacity(node) <= 0.0 {
+            return Some(false);
+        }
+        let rect = self.layout.leaf_solved_rect(node);
+        let w = if rect.width > 0.0 {
+            rect.width
+        } else {
+            v.solved_width
+        };
+        let h = if rect.height > 0.0 {
+            rect.height
+        } else {
+            v.solved_height
+        };
+        if w <= 0.0 || h <= 0.0 {
+            return Some(false);
+        }
+        let world = self.transforms.world(node);
+        let p0 = world * Vec2D::new(0.0, 0.0);
+        let p1 = world * Vec2D::new(w, h);
+        let min_x = p0.x.min(p1.x);
+        let max_x = p0.x.max(p1.x);
+        let min_y = p0.y.min(p1.y);
+        let max_y = p0.y.max(p1.y);
+        // Check ancestor overflow clips.
+        let mut cursor = self.tree.parent(node);
+        while cursor.is_some() {
+            if self.tree.kind(cursor).is_layout_box() {
+                let anc_box = BoxId(self.tree.payload(cursor));
+                let (cx, cy) = self.layout.box_overflow_axes(anc_box);
+                if cx || cy {
+                    let arect = self.layout.solved_rect(anc_box);
+                    let aworld = self.transforms.world(cursor);
+                    let cp0 = aworld * Vec2D::new(0.0, 0.0);
+                    let cp1 = aworld * Vec2D::new(arect.width, arect.height);
+                    let cmin_x = cp0.x.min(cp1.x);
+                    let cmax_x = cp0.x.max(cp1.x);
+                    let cmin_y = cp0.y.min(cp1.y);
+                    let cmax_y = cp0.y.max(cp1.y);
+                    if (cx && (max_x <= cmin_x || min_x >= cmax_x))
+                        || (cy && (max_y <= cmin_y || min_y >= cmax_y))
+                    {
+                        return Some(false);
+                    }
+                }
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        let intersects = max_x > viewport.min_x
+            && min_x < viewport.max_x
+            && max_y > viewport.min_y
+            && min_y < viewport.max_y;
+        Some(intersects)
+    }
+
+    /// Queue a semantic action (`0=tap`, `1=increase`, `2=decrease`) on `semantic_id`.
+    /// Returns `Some(true)` if queued, `Some(false)` if ineligible/unsupported, `None` if not found.
+    pub fn queue_semantic_action(&mut self, semantic_id: u32, action: u32) -> Option<bool> {
+        let entry = self.semantics.entry_by_semantic_id(semantic_id)?;
+        if (entry.state_flags & crate::semantics::STATE_BIT_HIDDEN) != 0
+            || (entry.state_flags & crate::semantics::STATE_BIT_DISABLED) != 0
+        {
+            return Some(false);
+        }
+        let owner = entry.owner_node;
+        if !self.tree.is_idx_alive(owner)
+            || self.tree.any_in_ancestry_has_flag(
+                owner,
+                NodeFlags(
+                    NodeFlags::ASLEEP.0
+                        | NodeFlags::COLLAPSED.0
+                        | NodeFlags::HIDDEN_IN_PLACE.0
+                        | NodeFlags::LEAVING.0,
+                ),
+            )
+            || self.transforms.render_opacity(owner) <= 0.0
+        {
+            return Some(false);
+        }
+        if action != 0 || !self.tree.flags(owner).contains(NodeFlags::PRESSABLE) {
+            return Some(false);
+        }
+        let object = self.object_ref_for_node(owner);
+        self.pending_presses.push(PressReport {
+            node: owner,
+            object,
+        });
+        Some(true)
+    }
+
+    /// Find the nearest `LayoutBox` ancestor of `node` and its `(world_transform, local_bounds)`.
+    fn nearest_layout_ancestor(&self, node: NodeIdx) -> Option<(Mat2D, Aabb)> {
+        let mut cursor = self.tree.parent(node);
+        while cursor.is_some() {
+            if self.tree.kind(cursor).is_layout_box() && cursor != NodeIdx::ROOT {
+                let box_id = BoxId(self.tree.payload(cursor));
+                let rect = self.layout.solved_rect(box_id);
+                return Some((
+                    self.transforms.world(cursor),
+                    Aabb::new(0.0, 0.0, rect.width, rect.height),
+                ));
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        None
+    }
+
+    /// Resolve a unique `TextValueRun` by authored `Component.name` and return its owning `Text` node.
+    fn find_unique_named_text_owner(&self, name: &str) -> Result<NodeIdx, EngineTextGeometryError> {
+        let mut found: Option<NodeIdx> = None;
+        for (&node, node_name) in &self.node_names {
+            if node_name != name
+                || !self.tree.is_idx_alive(node)
+                || self.tree.kind(node) != NodeKind::TextRun
+            {
+                continue;
+            }
+            let parent = self.tree.parent(node);
+            if parent.is_some() && self.tree.kind(parent) == NodeKind::Text {
+                if found.is_some() {
+                    return Err(EngineTextGeometryError::Ambiguous);
+                }
+                found = Some(parent);
+            }
+        }
+        found.ok_or(EngineTextGeometryError::NotFound)
+    }
+
+    /// Read settled geometry for a named `TextValueRun`'s owning `Text` node.
+    pub fn text_run_geometry(
+        &self,
+        name: &str,
+    ) -> Result<EngineTextRunGeometry, EngineTextGeometryError> {
+        let text_node = self.find_unique_named_text_owner(name)?;
+        let text_id = TextId(self.tree.payload(text_node));
+        let entry = self
+            .texts
+            .text(text_id)
+            .ok_or(EngineTextGeometryError::NotFound)?;
+        let world = self.transforms.world(text_node);
+        let bounds = entry.bounds;
+        let first_baseline = self.texts.first_baseline(text_id);
+        let layout_ancestor = self.nearest_layout_ancestor(text_node);
+        Ok(EngineTextRunGeometry {
+            world,
+            content: world,
+            bounds,
+            first_baseline,
+            layout_ancestor,
+        })
+    }
+
+    /// Resolve the unique named `TextInput` inside `semantic_id`'s owner subtree.
+    fn find_named_text_input_under_semantic(
+        &self,
+        semantic_id: u32,
+        name: &str,
+    ) -> Result<NodeIdx, EngineTextGeometryError> {
+        let entry = self
+            .semantics
+            .entry_by_semantic_id(semantic_id)
+            .ok_or(EngineTextGeometryError::NotFound)?;
+        if (entry.state_flags & crate::semantics::STATE_BIT_HIDDEN) != 0
+            || (entry.state_flags & crate::semantics::STATE_BIT_DISABLED) != 0
+        {
+            return Err(EngineTextGeometryError::NotFound);
+        }
+        let root = entry.owner_node;
+        if !self.tree.is_idx_alive(root)
+            || self.tree.any_in_ancestry_has_flag(
+                root,
+                NodeFlags(
+                    NodeFlags::ASLEEP.0
+                        | NodeFlags::COLLAPSED.0
+                        | NodeFlags::HIDDEN_IN_PLACE.0
+                        | NodeFlags::LEAVING.0,
+                ),
+            )
+        {
+            return Err(EngineTextGeometryError::NotFound);
+        }
+        let mut found: Option<NodeIdx> = None;
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if self.tree.kind(cur) == NodeKind::TextInput
+                && self.node_names.get(&cur).is_some_and(|n| n == name)
+            {
+                if found.is_some() {
+                    return Err(EngineTextGeometryError::Ambiguous);
+                }
+                found = Some(cur);
+            }
+            let mut ch = self.tree.first_child(cur);
+            while ch.is_some() {
+                stack.push(ch);
+                ch = self.tree.next_sibling(ch);
+            }
+        }
+        found.ok_or(EngineTextGeometryError::NotFound)
+    }
+
+    /// Read settled geometry for a named `TextInput` under `semantic_id`.
+    pub fn text_input_geometry(
+        &self,
+        semantic_id: u32,
+        name: &str,
+    ) -> Result<EngineTextInputGeometry, EngineTextGeometryError> {
+        let ti_node = self.find_named_text_input_under_semantic(semantic_id, name)?;
+        let ti = self
+            .input
+            .text_input(TextInputId(self.tree.payload(ti_node)))
+            .ok_or(EngineTextGeometryError::NotFound)?;
+        let world = self.transforms.world(ti_node);
+        let layout_ancestor = self.nearest_layout_ancestor(ti_node);
+        let bounds = layout_ancestor
+            .map(|(_, b)| b)
+            .unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0));
+        Ok(EngineTextInputGeometry {
+            world,
+            bounds,
+            first_baseline: None,
+            obscured: ti.obscured,
+            multiline: ti.multiline,
+            layout_ancestor,
+        })
+    }
+
+    /// Synchronize a native editor's content scroll offset on the `ScrollConstraint`
+    /// attached to a named `TextInput` under `semantic_id`.
+    pub fn set_text_input_content_offset(
+        &mut self,
+        semantic_id: u32,
+        name: &str,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Result<bool, EngineTextGeometryError> {
+        let ti_node = self.find_named_text_input_under_semantic(semantic_id, name)?;
+        let mut scroll_id: Option<ScrollId> = None;
+        let mut ch = self.tree.first_child(ti_node);
+        while ch.is_some() {
+            if self.tree.kind(ch) == NodeKind::ScrollConstraint {
+                scroll_id = Some(ScrollId(self.tree.payload(ch)));
+                break;
+            }
+            ch = self.tree.next_sibling(ch);
+        }
+        let sid = scroll_id.ok_or(EngineTextGeometryError::NotFound)?;
+        let changed = self
+            .scrolls
+            .set_content_offset(sid, offset_x, offset_y)
+            .ok_or(EngineTextGeometryError::NotFound)?;
+        if changed {
+            self.tree
+                .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
+        }
+        Ok(changed)
+    }
+
+    /// Resolve a named `TextValueRun`'s semantic node ID (matching `nux_player_semantic_node_for_text_run`).
+    pub fn semantic_id_for_text_run(&self, name: &str) -> Result<u32, EngineTextGeometryError> {
+        let text_node = self.find_unique_named_text_owner(name)?;
+        let mut cursor = text_node;
+        let mut found: Option<u32> = None;
+        while cursor.is_some() {
+            if let Some(sid) = self.semantics.semantic_id_for_owner(cursor)
+                && let Some(e) = self.semantics.entry_by_semantic_id(sid)
+                && e.role == 7
+            {
+                if found.is_some() {
+                    return Err(EngineTextGeometryError::Ambiguous);
+                }
+                found = Some(sid);
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        found.ok_or(EngineTextGeometryError::NotFound)
     }
 
     /// Move `scroll_id` by `(dx, dy)` in wheel-delta sense, clamped to scroll range.
@@ -2864,6 +3190,7 @@ impl Scene {
         }
         for &(r_idx, maybe_cid) in &self.retire_scratch {
             self.follow_sources.remove(&r_idx);
+            self.node_names.remove(&r_idx);
             self.input.on_node_retired(r_idx);
             self.motions.cancel_transitions_for_node(r_idx);
             self.flights
@@ -3048,6 +3375,17 @@ impl Scene {
     }
 
     fn apply_property(&mut self, idx: NodeIdx, property: u16, value: BorrowedValue<'_>) -> bool {
+        let mut name_changed = false;
+        if property == crate::script::PROP_COMPONENT_NAME
+            && let BorrowedValue::Text(name) = value
+        {
+            if name.is_empty() {
+                name_changed = self.node_names.remove(&idx).is_some();
+            } else if self.node_names.get(&idx).map(String::as_str) != Some(name) {
+                self.node_names.insert(idx, name.to_owned());
+                name_changed = true;
+            }
+        }
         match self.tree.kind(idx) {
             NodeKind::CssStyle => {
                 let owner_box = BoxId(self.tree.payload(idx));
@@ -3537,7 +3875,7 @@ impl Scene {
                     false
                 }
             }
-            _ => false,
+            _ => name_changed,
         };
         if changed
             && self.tree.kind(idx) == NodeKind::Path

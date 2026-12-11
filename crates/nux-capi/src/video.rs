@@ -492,6 +492,59 @@ fn playback_status(error: PlaybackError) -> NuxStatus {
         PlaybackError::Disposed | PlaybackError::Failed => NuxStatus::RuntimeError,
     }
 }
+pub(crate) enum VideoTarget<'a> {
+    Dod(
+        &'a RefCell<dod_backend::DodOccurrence>,
+        nuxie::engine::VideoId,
+    ),
+    Legacy(&'a nuxie::CoreHandle),
+}
+
+pub(crate) fn with_video_target<R>(
+    player: *const NuxPlayer,
+    component_id: usize,
+    body: impl FnOnce(VideoTarget<'_>, &ArtboardOccurrence) -> Result<R, NuxStatus>,
+) -> Result<R, NuxStatus> {
+    let _handle = enter_handle(player, HandleKind::Player)?;
+    let player = unsafe { &*player };
+    let _occurrence = enter_occurrence(&player.artboard)?;
+    if let Some(dod_cell) = player.artboard.dod.as_ref() {
+        let vid = u32::try_from(component_id)
+            .map(nuxie::engine::VideoId)
+            .map_err(|_| NuxStatus::NotFound)?;
+        let alive = dod_cell
+            .try_borrow()
+            .map_err(|_| NuxStatus::ReentrantCall)?
+            .player
+            .scene
+            .videos
+            .video(vid)
+            .is_some();
+        if !alive {
+            return Err(NuxStatus::NotFound);
+        }
+        return body(VideoTarget::Dod(dod_cell, vid), &player.artboard);
+    }
+    let artboard = player
+        .artboard
+        .legacy_instance()?
+        .try_borrow()
+        .map_err(|_| NuxStatus::ReentrantCall)?;
+    let mut moves = nuxie::live_move::LiveMoves::default();
+    moves
+        .prepare(&artboard.native_handle())
+        .map_err(|_| NuxStatus::InvalidArgument)?;
+    let mut occurrences = player
+        .artboard
+        .video_occurrences
+        .try_borrow_mut()
+        .map_err(|_| NuxStatus::ReentrantCall)?;
+    let video = occurrences.lookup(&artboard, player.artboard.scene_step.get(), component_id)?;
+    drop(occurrences);
+    drop(artboard);
+    body(VideoTarget::Legacy(&video), &player.artboard)
+}
+
 pub(crate) fn with_video<R>(
     player: *const NuxPlayer,
     component_id: usize,
@@ -538,36 +591,54 @@ pub unsafe extern "C" fn nux_player_video_is_visible(
     out_visible: *mut u32,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, occurrence| {
-            if out_visible.is_null() {
-                return Err(NuxStatus::NullArgument);
-            }
-            if ![min_x, min_y, max_x, max_y]
-                .iter()
-                .all(|value| value.is_finite())
-                || min_x > max_x
-                || min_y > max_y
-            {
-                return Err(NuxStatus::InvalidArgument);
-            }
-            let viewport = nuxie::runtime::semantic::semantic_snapshot::Bounds {
-                min_x,
-                min_y,
-                max_x,
-                max_y,
-            };
-            let active = occurrence
-                .video_occurrences
-                .borrow()
-                .is_active(component_id);
-            let visible = active
-                && nuxie::video::visibility::is_visible_in(video, viewport)
-                    .map_err(|_| NuxStatus::RuntimeError)?;
-            unsafe {
-                *out_visible = u32::from(visible);
-            }
-            Ok(())
-        }))
+        status(with_video_target(
+            player,
+            component_id,
+            |target, occurrence| {
+                if out_visible.is_null() {
+                    return Err(NuxStatus::NullArgument);
+                }
+                if ![min_x, min_y, max_x, max_y]
+                    .iter()
+                    .all(|value| value.is_finite())
+                    || min_x > max_x
+                    || min_y > max_y
+                {
+                    return Err(NuxStatus::InvalidArgument);
+                }
+                let visible = match target {
+                    VideoTarget::Dod(dod_cell, vid) => {
+                        let dod = dod_cell
+                            .try_borrow()
+                            .map_err(|_| NuxStatus::ReentrantCall)?;
+                        let vp = nuxie::Aabb::new(min_x, min_y, max_x, max_y);
+                        dod.player
+                            .scene
+                            .video_is_visible_in(vid, vp)
+                            .ok_or(NuxStatus::NotFound)?
+                    }
+                    VideoTarget::Legacy(video) => {
+                        let viewport = nuxie::runtime::semantic::semantic_snapshot::Bounds {
+                            min_x,
+                            min_y,
+                            max_x,
+                            max_y,
+                        };
+                        let active = occurrence
+                            .video_occurrences
+                            .borrow()
+                            .is_active(component_id);
+                        active
+                            && nuxie::video::visibility::is_visible_in(video, viewport)
+                                .map_err(|_| NuxStatus::RuntimeError)?
+                    }
+                };
+                unsafe {
+                    *out_visible = u32::from(visible);
+                }
+                Ok(())
+            },
+        ))
     })
 }
 pub(crate) fn command(kind: u32, value: f64, reason: u32) -> Result<Command, NuxStatus> {
@@ -690,44 +761,80 @@ pub unsafe extern "C" fn nux_player_video_readiness(
 ) -> NuxStatus {
     use nuxie::video::readiness::{FirstFrameGate, Readiness};
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, _| {
+        status(with_video_target(player, component_id, |target, _| {
             if out_readiness.is_null() {
                 return Err(NuxStatus::NullArgument);
             }
             if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 || optional > 1 {
                 return Err(NuxStatus::InvalidArgument);
             }
-            let result = video
-                .with_downcast::<Video, _>(|video| {
-                    let generation = video.playback.generation();
+            let result = match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let dod = dod_cell
+                        .try_borrow()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    let v = dod
+                        .player
+                        .scene
+                        .videos
+                        .video(vid)
+                        .ok_or(NuxStatus::NotFound)?;
+                    let generation = v.seek_generation;
                     let mut gate = FirstFrameGate::new(
                         generation,
                         0.0,
                         timeout_seconds,
-                        video.playback.settings().readiness == 1,
+                        v.readiness == 1,
                         optional == 1,
                     )
                     .ok_or(NuxStatus::InvalidArgument)?;
                     let failed = matches!(
-                        video.playback.state(),
-                        PlaybackState::Failed | PlaybackState::Disposed
+                        v.state,
+                        nuxie::engine::VideoPlaybackState::Failed
+                            | nuxie::engine::VideoPlaybackState::Disposed
                     );
-                    Ok(
-                        match gate.evaluate(
+                    let has_frame = !failed && v.frame_image.is_some();
+                    let has_poster = dod.player.scene.videos.has_poster_image(vid);
+                    match gate.evaluate(generation, elapsed_seconds, has_frame, failed, has_poster)
+                    {
+                        Readiness::Waiting => 0,
+                        Readiness::Frame => 1,
+                        Readiness::Poster => 2,
+                        Readiness::Unavailable => 3,
+                    }
+                }
+                VideoTarget::Legacy(video) => video
+                    .with_downcast::<Video, _>(|video| {
+                        let generation = video.playback.generation();
+                        let mut gate = FirstFrameGate::new(
                             generation,
-                            elapsed_seconds,
-                            !failed && video.has_video_frame(),
-                            failed,
-                            video.has_poster(),
-                        ) {
-                            Readiness::Waiting => 0,
-                            Readiness::Frame => 1,
-                            Readiness::Poster => 2,
-                            Readiness::Unavailable => 3,
-                        },
-                    )
-                })
-                .ok_or(NuxStatus::NotFound)??;
+                            0.0,
+                            timeout_seconds,
+                            video.playback.settings().readiness == 1,
+                            optional == 1,
+                        )
+                        .ok_or(NuxStatus::InvalidArgument)?;
+                        let failed = matches!(
+                            video.playback.state(),
+                            PlaybackState::Failed | PlaybackState::Disposed
+                        );
+                        Ok(
+                            match gate.evaluate(
+                                generation,
+                                elapsed_seconds,
+                                !failed && video.has_video_frame(),
+                                failed,
+                                video.has_poster(),
+                            ) {
+                                Readiness::Waiting => 0,
+                                Readiness::Frame => 1,
+                                Readiness::Poster => 2,
+                                Readiness::Unavailable => 3,
+                            },
+                        )
+                    })
+                    .ok_or(NuxStatus::NotFound)??,
+            };
             unsafe {
                 *out_readiness = result;
             }
@@ -748,19 +855,39 @@ pub unsafe extern "C" fn nux_player_video_command(
     reason: u32,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, occurrence| {
-            let command = command(kind, value, reason)?;
-            video
-                .with_downcast_mut::<Video, _>(|v| {
-                    v.playback.enqueue(command)?;
-                    v.promote_deferred_frame();
-                    Ok(())
-                })
-                .ok_or(NuxStatus::NotFound)?
-                .map_err(playback_status)?;
-            Video::flush_property_changes(video);
-            occurrence.commit_runtime_change(true)
-        }))
+        status(with_video_target(
+            player,
+            component_id,
+            |target, occurrence| {
+                let cmd = command(kind, value, reason)?;
+                match target {
+                    VideoTarget::Dod(dod_cell, vid) => {
+                        let mut dod = dod_cell
+                            .try_borrow_mut()
+                            .map_err(|_| NuxStatus::ReentrantCall)?;
+                        dod.player
+                            .scene
+                            .videos
+                            .enqueue_host_command(vid, kind, value, reason)
+                            .map_err(|()| NuxStatus::InvalidArgument)?
+                            .ok_or(NuxStatus::NotFound)?;
+                        occurrence.commit_runtime_change(true)
+                    }
+                    VideoTarget::Legacy(video) => {
+                        video
+                            .with_downcast_mut::<Video, _>(|v| {
+                                v.playback.enqueue(cmd)?;
+                                v.promote_deferred_frame();
+                                Ok(())
+                            })
+                            .ok_or(NuxStatus::NotFound)?
+                            .map_err(playback_status)?;
+                        Video::flush_property_changes(video);
+                        occurrence.commit_runtime_change(true)
+                    }
+                }
+            },
+        ))
     })
 }
 
@@ -781,103 +908,162 @@ pub unsafe extern "C" fn nux_player_video_step(
     user_data: *mut c_void,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, occurrence| {
-            let callback = callback.ok_or(NuxStatus::NullArgument)?;
-            if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
-                return Err(NuxStatus::InvalidArgument);
-            }
-            let before = video
-                .with_downcast::<Video, _>(|v| {
-                    (
-                        v.playback.state(),
-                        v.playback.generation(),
-                        v.playback.position(),
-                    )
-                })
-                .ok_or(NuxStatus::NotFound)?;
-            let (actions, promoted) = video
-                .with_downcast_mut::<Video, _>(|v| {
-                    if observation == 6 && generation == v.playback.generation() {
-                        if matches!(
-                            v.playback.state(),
-                            PlaybackState::Failed | PlaybackState::Disposed
-                        ) {
-                            return (Vec::new(), false);
-                        }
-                        v.playback.failed(generation);
-                        return (vec![DecoderAction::Dispose], false);
-                    }
-                    let mut actions = v.playback.drain_actions();
-                    match observation {
-                        1 => actions.extend(v.playback.opened(generation, value)),
-                        2 => v.playback.observed_playing(generation),
-                        3 => actions.extend(v.playback.ended(generation)),
-                        4 => v.playback.observed_buffering(generation),
-                        5 => v.playback.observed_play_blocked(generation),
-                        _ => {}
-                    }
-                    let promoted = if v.playback.state() == PlaybackState::Disposed {
-                        v.clear_frame();
-                        false
-                    } else {
-                        v.promote_deferred_frame()
+        status(with_video_target(
+            player,
+            component_id,
+            |target, occurrence| {
+                let callback = callback.ok_or(NuxStatus::NullArgument)?;
+                if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
+                    return Err(NuxStatus::InvalidArgument);
+                }
+                if let VideoTarget::Dod(dod_cell, vid) = target {
+                    let (actions, cur_gen, changed) = {
+                        let mut dod = dod_cell
+                            .try_borrow_mut()
+                            .map_err(|_| NuxStatus::ReentrantCall)?;
+                        dod.player
+                            .scene
+                            .videos
+                            .step_host_observation(vid, observation, generation, value)
+                            .map_err(|()| NuxStatus::InvalidArgument)?
+                            .ok_or(NuxStatus::NotFound)?
                     };
-                    (actions, promoted)
-                })
-                .ok_or(NuxStatus::NotFound)?;
-            let generation = video
-                .with_downcast::<Video, _>(|v| v.playback.generation())
-                .ok_or(NuxStatus::NotFound)?;
-            for action in actions {
-                let action = match action {
-                    DecoderAction::Play => NuxVideoAction {
-                        kind: 0,
-                        value: 0.0,
-                        generation,
-                    },
-                    DecoderAction::Pause => NuxVideoAction {
-                        kind: 1,
-                        value: 0.0,
-                        generation,
-                    },
-                    DecoderAction::Seek {
-                        seconds,
-                        generation,
-                    } => NuxVideoAction {
-                        kind: 2,
-                        value: seconds,
-                        generation,
-                    },
-                    DecoderAction::Rate(rate) => NuxVideoAction {
-                        kind: 3,
-                        value: f64::from(rate),
-                        generation,
-                    },
-                    DecoderAction::Volume(volume) => NuxVideoAction {
-                        kind: 4,
-                        value: f64::from(volume),
-                        generation,
-                    },
-                    DecoderAction::Dispose => NuxVideoAction {
-                        kind: 5,
-                        value: 0.0,
-                        generation,
-                    },
+                    for action in actions {
+                        let action = match action {
+                            nuxie::engine::VideoDecoderAction::Play => NuxVideoAction {
+                                kind: 0,
+                                value: 0.0,
+                                generation: cur_gen,
+                            },
+                            nuxie::engine::VideoDecoderAction::Pause => NuxVideoAction {
+                                kind: 1,
+                                value: 0.0,
+                                generation: cur_gen,
+                            },
+                            nuxie::engine::VideoDecoderAction::Seek {
+                                seconds,
+                                generation,
+                            } => NuxVideoAction {
+                                kind: 2,
+                                value: seconds,
+                                generation,
+                            },
+                            nuxie::engine::VideoDecoderAction::Rate(rate) => NuxVideoAction {
+                                kind: 3,
+                                value: f64::from(rate),
+                                generation: cur_gen,
+                            },
+                            nuxie::engine::VideoDecoderAction::Volume(volume) => NuxVideoAction {
+                                kind: 4,
+                                value: f64::from(volume),
+                                generation: cur_gen,
+                            },
+                            nuxie::engine::VideoDecoderAction::Dispose => NuxVideoAction {
+                                kind: 5,
+                                value: 0.0,
+                                generation: cur_gen,
+                            },
+                        };
+                        with_platform_callback(|| unsafe { callback(user_data, &action) });
+                    }
+                    return occurrence.commit_runtime_change(changed);
+                }
+                let VideoTarget::Legacy(video) = target else {
+                    unreachable!()
                 };
-                with_platform_callback(|| unsafe { callback(user_data, &action) });
-            }
-            let after = video
-                .with_downcast::<Video, _>(|v| {
-                    (
-                        v.playback.state(),
-                        v.playback.generation(),
-                        v.playback.position(),
-                    )
-                })
-                .ok_or(NuxStatus::NotFound)?;
-            let properties_changed = Video::flush_property_changes(video);
-            occurrence.commit_runtime_change(before != after || properties_changed || promoted)
-        }))
+                let before = video
+                    .with_downcast::<Video, _>(|v| {
+                        (
+                            v.playback.state(),
+                            v.playback.generation(),
+                            v.playback.position(),
+                        )
+                    })
+                    .ok_or(NuxStatus::NotFound)?;
+                let (actions, promoted) = video
+                    .with_downcast_mut::<Video, _>(|v| {
+                        if observation == 6 && generation == v.playback.generation() {
+                            if matches!(
+                                v.playback.state(),
+                                PlaybackState::Failed | PlaybackState::Disposed
+                            ) {
+                                return (Vec::new(), false);
+                            }
+                            v.playback.failed(generation);
+                            return (vec![DecoderAction::Dispose], false);
+                        }
+                        let mut actions = v.playback.drain_actions();
+                        match observation {
+                            1 => actions.extend(v.playback.opened(generation, value)),
+                            2 => v.playback.observed_playing(generation),
+                            3 => actions.extend(v.playback.ended(generation)),
+                            4 => v.playback.observed_buffering(generation),
+                            5 => v.playback.observed_play_blocked(generation),
+                            _ => {}
+                        }
+                        let promoted = if v.playback.state() == PlaybackState::Disposed {
+                            v.clear_frame();
+                            false
+                        } else {
+                            v.promote_deferred_frame()
+                        };
+                        (actions, promoted)
+                    })
+                    .ok_or(NuxStatus::NotFound)?;
+                let generation = video
+                    .with_downcast::<Video, _>(|v| v.playback.generation())
+                    .ok_or(NuxStatus::NotFound)?;
+                for action in actions {
+                    let action = match action {
+                        DecoderAction::Play => NuxVideoAction {
+                            kind: 0,
+                            value: 0.0,
+                            generation,
+                        },
+                        DecoderAction::Pause => NuxVideoAction {
+                            kind: 1,
+                            value: 0.0,
+                            generation,
+                        },
+                        DecoderAction::Seek {
+                            seconds,
+                            generation,
+                        } => NuxVideoAction {
+                            kind: 2,
+                            value: seconds,
+                            generation,
+                        },
+                        DecoderAction::Rate(rate) => NuxVideoAction {
+                            kind: 3,
+                            value: f64::from(rate),
+                            generation,
+                        },
+                        DecoderAction::Volume(volume) => NuxVideoAction {
+                            kind: 4,
+                            value: f64::from(volume),
+                            generation,
+                        },
+                        DecoderAction::Dispose => NuxVideoAction {
+                            kind: 5,
+                            value: 0.0,
+                            generation,
+                        },
+                    };
+                    with_platform_callback(|| unsafe { callback(user_data, &action) });
+                }
+                let after = video
+                    .with_downcast::<Video, _>(|v| {
+                        (
+                            v.playback.state(),
+                            v.playback.generation(),
+                            v.playback.position(),
+                        )
+                    })
+                    .ok_or(NuxStatus::NotFound)?;
+                let properties_changed = Video::flush_property_changes(video);
+                occurrence.commit_runtime_change(before != after || properties_changed || promoted)
+            },
+        ))
     })
 }
 
@@ -931,6 +1117,98 @@ pub struct NuxVideoHardwareBufferFrame {
     /// 1 limited range or 2 full range; zero exactly when `color_matrix` is.
     /// Streams without color metadata are limited range.
     pub color_range: u32,
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+pub(crate) unsafe fn present_frame_target(
+    target: VideoTarget<'_>,
+    occurrence: &ArtboardOccurrence,
+    frame: *const NuxVideoFrame,
+    upload: impl FnOnce(u32, u32, u32, &[u8]) -> Result<Box<dyn nuxie::RenderImage>, NuxStatus>,
+) -> Result<(), NuxStatus> {
+    let frame = unsafe { frame.as_ref() }.ok_or(NuxStatus::NullArgument)?;
+    if frame.struct_size as usize != std::mem::size_of::<NuxVideoFrame>() {
+        return Err(NuxStatus::InvalidStructSize);
+    }
+    let required = (frame.row_bytes as usize)
+        .checked_mul(frame.height as usize)
+        .filter(|size| *size > 0 && *size <= 64 * 1024 * 1024)
+        .ok_or(NuxStatus::LimitExceeded)?;
+    if frame.width == 0
+        || frame
+            .width
+            .checked_mul(4)
+            .is_none_or(|row| row > frame.row_bytes)
+        || required != frame.pixels.len
+    {
+        return Err(NuxStatus::InvalidArgument);
+    }
+    if frame.pixels.data.is_null() {
+        return Err(NuxStatus::NullArgument);
+    }
+    present_image_target(
+        target,
+        occurrence,
+        frame.generation,
+        frame.presentation_seconds,
+        || {
+            let pixels = unsafe { std::slice::from_raw_parts(frame.pixels.data, frame.pixels.len) };
+            upload(frame.width, frame.height, frame.row_bytes, pixels).map(Rc::from)
+        },
+    )
+}
+
+#[cfg(any(
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+pub(crate) fn present_image_target(
+    target: VideoTarget<'_>,
+    occurrence: &ArtboardOccurrence,
+    generation: u64,
+    presentation_seconds: f64,
+    make_image: impl FnOnce() -> Result<Rc<dyn nuxie::RenderImage>, NuxStatus>,
+) -> Result<(), NuxStatus> {
+    match target {
+        VideoTarget::Legacy(video) => present_image(
+            video,
+            occurrence,
+            generation,
+            presentation_seconds,
+            make_image,
+        ),
+        VideoTarget::Dod(dod_cell, vid) => {
+            if !presentation_seconds.is_finite() || presentation_seconds < 0.0 {
+                return Err(NuxStatus::InvalidArgument);
+            }
+            let mut err_status: Option<NuxStatus> = None;
+            let changed = {
+                let mut dod = dod_cell
+                    .try_borrow_mut()
+                    .map_err(|_| NuxStatus::ReentrantCall)?;
+                match dod.player.scene.videos.present_host_frame(
+                    vid,
+                    generation,
+                    presentation_seconds,
+                    || match make_image() {
+                        Ok(img) => Ok(img),
+                        Err(status) => {
+                            err_status = Some(status);
+                            Err(())
+                        }
+                    },
+                ) {
+                    Ok(Some(changed)) => changed,
+                    Ok(None) => return Err(NuxStatus::NotFound),
+                    Err(()) => return Err(err_status.unwrap_or(NuxStatus::InvalidArgument)),
+                }
+            };
+            occurrence.commit_runtime_change(changed)
+        }
+    }
 }
 
 #[cfg(any(
@@ -1034,27 +1312,66 @@ pub unsafe extern "C" fn nux_player_video_next_event(
     out_event: *mut NuxVideoEvent,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, _| {
+        status(with_video_target(player, component_id, |target, _| {
             if out_event.is_null() {
                 return Err(NuxStatus::NullArgument);
             }
-            let event = video
-                .with_downcast_mut::<Video, _>(|v| v.playback.pop_event())
-                .flatten()
-                .ok_or(NuxStatus::NotFound)?;
-            let event = match event {
-                PlaybackEvent::State(state) => NuxVideoEvent {
-                    kind: 0,
-                    state: state_id(state),
-                },
-                PlaybackEvent::FirstFrame => NuxVideoEvent { kind: 1, state: 0 },
-                PlaybackEvent::Looped => NuxVideoEvent { kind: 2, state: 0 },
-                PlaybackEvent::PlayBlocked => NuxVideoEvent { kind: 3, state: 0 },
-                PlaybackEvent::Error => NuxVideoEvent { kind: 4, state: 0 },
-                PlaybackEvent::ResourceLimited(limited) => NuxVideoEvent {
-                    kind: 5,
-                    state: u32::from(limited),
-                },
+            let event = match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let mut dod = dod_cell
+                        .try_borrow_mut()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    match dod
+                        .player
+                        .scene
+                        .videos
+                        .pop_event(vid)
+                        .ok_or(NuxStatus::NotFound)?
+                    {
+                        nuxie::engine::EngineVideoEvent::State(s) => NuxVideoEvent {
+                            kind: 0,
+                            state: s as u32,
+                        },
+                        nuxie::engine::EngineVideoEvent::FirstFrame => {
+                            NuxVideoEvent { kind: 1, state: 0 }
+                        }
+                        nuxie::engine::EngineVideoEvent::Looped => {
+                            NuxVideoEvent { kind: 2, state: 0 }
+                        }
+                        nuxie::engine::EngineVideoEvent::PlayBlocked => {
+                            NuxVideoEvent { kind: 3, state: 0 }
+                        }
+                        nuxie::engine::EngineVideoEvent::Error => {
+                            NuxVideoEvent { kind: 4, state: 0 }
+                        }
+                        nuxie::engine::EngineVideoEvent::ResourceLimited(limited) => {
+                            NuxVideoEvent {
+                                kind: 5,
+                                state: u32::from(limited),
+                            }
+                        }
+                    }
+                }
+                VideoTarget::Legacy(video) => {
+                    let event = video
+                        .with_downcast_mut::<Video, _>(|v| v.playback.pop_event())
+                        .flatten()
+                        .ok_or(NuxStatus::NotFound)?;
+                    match event {
+                        PlaybackEvent::State(state) => NuxVideoEvent {
+                            kind: 0,
+                            state: state_id(state),
+                        },
+                        PlaybackEvent::FirstFrame => NuxVideoEvent { kind: 1, state: 0 },
+                        PlaybackEvent::Looped => NuxVideoEvent { kind: 2, state: 0 },
+                        PlaybackEvent::PlayBlocked => NuxVideoEvent { kind: 3, state: 0 },
+                        PlaybackEvent::Error => NuxVideoEvent { kind: 4, state: 0 },
+                        PlaybackEvent::ResourceLimited(limited) => NuxVideoEvent {
+                            kind: 5,
+                            state: u32::from(limited),
+                        },
+                    }
+                }
             };
             unsafe {
                 *out_event = event;
@@ -1143,35 +1460,68 @@ pub unsafe extern "C" fn nux_player_video_state(
     out_state: *mut NuxVideoState,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, _| {
+        status(with_video_target(player, component_id, |target, _| {
             if out_state.is_null() {
                 return Err(NuxStatus::NullArgument);
             }
-            let state = video
-                .with_downcast::<Video, _>(|v| {
-                    let duration = v.playback.duration();
+            let state = match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let dod = dod_cell
+                        .try_borrow()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    let v = dod
+                        .player
+                        .scene
+                        .videos
+                        .video(vid)
+                        .ok_or(NuxStatus::NotFound)?;
+                    let has_duration = v.duration.is_finite() && v.duration > 0.0;
                     NuxVideoState {
                         struct_size: size_of::<NuxVideoState>() as u32,
                         has_explicit_poster: u32::from(v.has_explicit_poster()),
-                        has_poster_image: u32::from(v.has_poster()),
-                        has_video_frame: u32::from(v.has_video_frame()),
-                        playback_or_seek_started: u32::from(v.playback.playback_or_seek_started()),
+                        has_poster_image: u32::from(dod.player.scene.videos.has_poster_image(vid)),
+                        has_video_frame: u32::from(v.frame_image.is_some()),
+                        playback_or_seek_started: u32::from(v.playback_or_seek_started),
                         wants_paused_first_frame: u32::from(v.wants_paused_first_frame()),
                         holds_explicit_poster: u32::from(v.holds_explicit_poster()),
-                        effective_audio_policy: v.playback.effective_audio_policy() as u32,
-                        has_duration: u32::from(duration.is_some()),
-                        has_source: u32::from(v.has_source()),
-                        looping: u32::from(
-                            v.property_bool(nuxie::video::properties::LOOP)
-                                .unwrap_or(v.playback.settings().looping),
-                        ),
+                        effective_audio_policy: v.effective_audio_policy(),
+                        has_duration: u32::from(has_duration),
+                        has_source: u32::from(v.asset_id != u32::MAX),
+                        looping: u32::from(v.looping),
                         reserved: 0,
-                        duration_seconds: duration.unwrap_or(0.0),
-                        decoder_generation: v.playback.decoder_generation(),
-                        source_generation: v.playback.source_generation(),
+                        duration_seconds: if has_duration { v.duration } else { 0.0 },
+                        decoder_generation: v.decoder_generation,
+                        source_generation: v.source_generation,
                     }
-                })
-                .ok_or(NuxStatus::NotFound)?;
+                }
+                VideoTarget::Legacy(video) => video
+                    .with_downcast::<Video, _>(|v| {
+                        let duration = v.playback.duration();
+                        NuxVideoState {
+                            struct_size: size_of::<NuxVideoState>() as u32,
+                            has_explicit_poster: u32::from(v.has_explicit_poster()),
+                            has_poster_image: u32::from(v.has_poster()),
+                            has_video_frame: u32::from(v.has_video_frame()),
+                            playback_or_seek_started: u32::from(
+                                v.playback.playback_or_seek_started(),
+                            ),
+                            wants_paused_first_frame: u32::from(v.wants_paused_first_frame()),
+                            holds_explicit_poster: u32::from(v.holds_explicit_poster()),
+                            effective_audio_policy: v.playback.effective_audio_policy() as u32,
+                            has_duration: u32::from(duration.is_some()),
+                            has_source: u32::from(v.has_source()),
+                            looping: u32::from(
+                                v.property_bool(nuxie::video::properties::LOOP)
+                                    .unwrap_or(v.playback.settings().looping),
+                            ),
+                            reserved: 0,
+                            duration_seconds: duration.unwrap_or(0.0),
+                            decoder_generation: v.playback.decoder_generation(),
+                            source_generation: v.playback.source_generation(),
+                        }
+                    })
+                    .ok_or(NuxStatus::NotFound)?,
+            };
             unsafe { write_caller_struct(out_state, &state, size_of::<NuxVideoState>()) }
         }))
     })
@@ -1214,12 +1564,27 @@ pub unsafe extern "C" fn nux_player_video_set_event_mask(
     mask: u32,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, _| {
-            video
-                .with_downcast_mut::<Video, _>(|v| v.playback.set_media_event_mask(mask))
-                .ok_or(NuxStatus::NotFound)?
-                .map_err(playback_status)
-        }))
+        status(with_video_target(
+            player,
+            component_id,
+            |target, _| match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let mut dod = dod_cell
+                        .try_borrow_mut()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    dod.player
+                        .scene
+                        .videos
+                        .set_media_event_mask(vid, mask)
+                        .map_err(|()| NuxStatus::InvalidArgument)?
+                        .ok_or(NuxStatus::NotFound)
+                }
+                VideoTarget::Legacy(video) => video
+                    .with_downcast_mut::<Video, _>(|v| v.playback.set_media_event_mask(mask))
+                    .ok_or(NuxStatus::NotFound)?
+                    .map_err(playback_status),
+            },
+        ))
     })
 }
 
@@ -1234,7 +1599,7 @@ pub unsafe extern "C" fn nux_player_video_next_media_event(
     out_event: *mut NuxVideoMediaEvent,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, _| {
+        status(with_video_target(player, component_id, |target, _| {
             if out_event.is_null() {
                 return Err(NuxStatus::NullArgument);
             }
@@ -1242,36 +1607,82 @@ pub unsafe extern "C" fn nux_player_video_next_media_event(
             if !struct_size_supports(caller_size, size_of::<NuxVideoMediaEvent>()) {
                 return Err(NuxStatus::InvalidStructSize);
             }
-            let event = video
-                .with_downcast_mut::<Video, _>(|v| v.playback.pop_media_event())
-                .flatten()
-                .ok_or(NuxStatus::NotFound)?;
-            let event = match event {
-                MediaEvent::Ended => NuxVideoMediaEvent {
-                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
-                    kind: 0,
-                    value: 0.0,
-                },
-                MediaEvent::Pause => NuxVideoMediaEvent {
-                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
-                    kind: 1,
-                    value: 0.0,
-                },
-                MediaEvent::Playing => NuxVideoMediaEvent {
-                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
-                    kind: 2,
-                    value: 0.0,
-                },
-                MediaEvent::TimeUpdate(seconds) => NuxVideoMediaEvent {
-                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
-                    kind: 3,
-                    value: seconds,
-                },
-                MediaEvent::DurationChange(seconds) => NuxVideoMediaEvent {
-                    struct_size: size_of::<NuxVideoMediaEvent>() as u32,
-                    kind: 4,
-                    value: seconds,
-                },
+            let event = match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let mut dod = dod_cell
+                        .try_borrow_mut()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    match dod
+                        .player
+                        .scene
+                        .videos
+                        .pop_media_event(vid)
+                        .ok_or(NuxStatus::NotFound)?
+                    {
+                        nuxie::engine::EngineVideoMediaEvent::Ended => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 0,
+                            value: 0.0,
+                        },
+                        nuxie::engine::EngineVideoMediaEvent::Pause => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 1,
+                            value: 0.0,
+                        },
+                        nuxie::engine::EngineVideoMediaEvent::Playing => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 2,
+                            value: 0.0,
+                        },
+                        nuxie::engine::EngineVideoMediaEvent::TimeUpdate(seconds) => {
+                            NuxVideoMediaEvent {
+                                struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                                kind: 3,
+                                value: seconds,
+                            }
+                        }
+                        nuxie::engine::EngineVideoMediaEvent::DurationChange(seconds) => {
+                            NuxVideoMediaEvent {
+                                struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                                kind: 4,
+                                value: seconds,
+                            }
+                        }
+                    }
+                }
+                VideoTarget::Legacy(video) => {
+                    let event = video
+                        .with_downcast_mut::<Video, _>(|v| v.playback.pop_media_event())
+                        .flatten()
+                        .ok_or(NuxStatus::NotFound)?;
+                    match event {
+                        MediaEvent::Ended => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 0,
+                            value: 0.0,
+                        },
+                        MediaEvent::Pause => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 1,
+                            value: 0.0,
+                        },
+                        MediaEvent::Playing => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 2,
+                            value: 0.0,
+                        },
+                        MediaEvent::TimeUpdate(seconds) => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 3,
+                            value: seconds,
+                        },
+                        MediaEvent::DurationChange(seconds) => NuxVideoMediaEvent {
+                            struct_size: size_of::<NuxVideoMediaEvent>() as u32,
+                            kind: 4,
+                            value: seconds,
+                        },
+                    }
+                }
             };
             unsafe { write_caller_struct(out_event, &event, size_of::<NuxVideoMediaEvent>()) }
         }))
@@ -1301,44 +1712,84 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
     count: usize,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, occurrence| {
-            use nuxie::video::captions::{CaptionTrack, Cue};
-            if count > 100_000 || language.len > 256 {
-                return Err(NuxStatus::LimitExceeded);
-            }
-            if count != 0 && cues.is_null() {
-                return Err(NuxStatus::NullArgument);
-            }
-            let language = with_utf8_view(language, str::to_owned)?;
-            let input = if count == 0 {
-                &[]
-            } else {
-                unsafe { slice::from_raw_parts(cues, count) }
-            };
-            let mut total = 0usize;
-            let mut owned = Vec::with_capacity(count);
-            for cue in input {
-                total = total
-                    .checked_add(cue.text.len)
-                    .filter(|n| *n <= 8 * 1024 * 1024)
-                    .ok_or(NuxStatus::LimitExceeded)?;
-                owned.push(Cue {
-                    start: cue.start_seconds,
-                    end: cue.end_seconds,
-                    text: with_utf8_view(cue.text, str::to_owned)?,
-                });
-            }
-            let track = if owned.is_empty() {
-                None
-            } else {
-                Some(CaptionTrack::new(language, owned).map_err(|_| NuxStatus::InvalidArgument)?)
-            };
-            video
-                .with_downcast_mut::<Video, _>(|v| v.set_captions(track))
-                .ok_or(NuxStatus::NotFound)?;
-            Video::flush_property_changes(video);
-            occurrence.commit_runtime_change(true)
-        }))
+        status(with_video_target(
+            player,
+            component_id,
+            |target, occurrence| {
+                use nuxie::video::captions::{CaptionTrack, Cue};
+                if count > 100_000 || language.len > 256 {
+                    return Err(NuxStatus::LimitExceeded);
+                }
+                if count != 0 && cues.is_null() {
+                    return Err(NuxStatus::NullArgument);
+                }
+                let language = with_utf8_view(language, str::to_owned)?;
+                let input = if count == 0 {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(cues, count) }
+                };
+                let mut total = 0usize;
+                let mut owned = Vec::with_capacity(count);
+                for cue in input {
+                    total = total
+                        .checked_add(cue.text.len)
+                        .filter(|n| *n <= 8 * 1024 * 1024)
+                        .ok_or(NuxStatus::LimitExceeded)?;
+                    owned.push(Cue {
+                        start: cue.start_seconds,
+                        end: cue.end_seconds,
+                        text: with_utf8_view(cue.text, str::to_owned)?,
+                    });
+                }
+                match target {
+                    VideoTarget::Dod(dod_cell, vid) => {
+                        // Reuse CaptionTrack validation so start/end/order rules match exactly.
+                        if !owned.is_empty() {
+                            CaptionTrack::new(language.clone(), owned.clone())
+                                .map_err(|_| NuxStatus::InvalidArgument)?;
+                        }
+                        let engine_cues: Vec<nuxie::engine::EngineCaptionCue> = owned
+                            .into_iter()
+                            .map(|c| nuxie::engine::EngineCaptionCue {
+                                start: c.start,
+                                end: c.end,
+                                text: c.text,
+                            })
+                            .collect();
+                        let lang = if engine_cues.is_empty() {
+                            String::new()
+                        } else {
+                            language
+                        };
+                        let mut dod = dod_cell
+                            .try_borrow_mut()
+                            .map_err(|_| NuxStatus::ReentrantCall)?;
+                        dod.player
+                            .scene
+                            .videos
+                            .set_caption_track(vid, lang, engine_cues)
+                            .ok_or(NuxStatus::NotFound)?;
+                        occurrence.commit_runtime_change(true)
+                    }
+                    VideoTarget::Legacy(video) => {
+                        let track = if owned.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                CaptionTrack::new(language, owned)
+                                    .map_err(|_| NuxStatus::InvalidArgument)?,
+                            )
+                        };
+                        video
+                            .with_downcast_mut::<Video, _>(|v| v.set_captions(track))
+                            .ok_or(NuxStatus::NotFound)?;
+                        Video::flush_property_changes(video);
+                        occurrence.commit_runtime_change(true)
+                    }
+                }
+            },
+        ))
     })
 }
 
@@ -1353,11 +1804,27 @@ pub unsafe extern "C" fn nux_player_video_caption(
     user_data: *mut c_void,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, _| {
+        status(with_video_target(player, component_id, |target, _| {
             let callback = callback.ok_or(NuxStatus::NullArgument)?;
-            let (language, text) = video
-                .with_downcast::<Video, _>(|v| (v.caption_language().to_owned(), v.caption_text()))
-                .ok_or(NuxStatus::NotFound)?;
+            let (language, text) = match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let dod = dod_cell
+                        .try_borrow()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    let (lang, txt) = dod
+                        .player
+                        .scene
+                        .videos
+                        .active_caption(vid)
+                        .ok_or(NuxStatus::NotFound)?;
+                    (lang.to_owned(), txt)
+                }
+                VideoTarget::Legacy(video) => video
+                    .with_downcast::<Video, _>(|v| {
+                        (v.caption_language().to_owned(), v.caption_text())
+                    })
+                    .ok_or(NuxStatus::NotFound)?,
+            };
             with_platform_callback(|| unsafe {
                 callback(
                     user_data,
@@ -1387,19 +1854,37 @@ pub unsafe extern "C" fn nux_player_video_set_loop_range(
     end_seconds: f64,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(with_video(player, component_id, |video, occurrence| {
-            video
-                .with_downcast_mut::<Video, _>(|v| {
-                    v.write_property(nuxie::video::properties::Write::LoopRange {
-                        start: start_seconds,
-                        end: end_seconds,
-                    })
-                })
-                .ok_or(NuxStatus::NotFound)?
-                .map_err(playback_status)?;
-            Video::flush_property_changes(video);
-            occurrence.commit_runtime_change(true)
-        }))
+        status(with_video_target(
+            player,
+            component_id,
+            |target, occurrence| match target {
+                VideoTarget::Dod(dod_cell, vid) => {
+                    let mut dod = dod_cell
+                        .try_borrow_mut()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    dod.player
+                        .scene
+                        .videos
+                        .set_loop_range(vid, start_seconds, end_seconds)
+                        .map_err(|()| NuxStatus::InvalidArgument)?
+                        .ok_or(NuxStatus::NotFound)?;
+                    occurrence.commit_runtime_change(true)
+                }
+                VideoTarget::Legacy(video) => {
+                    video
+                        .with_downcast_mut::<Video, _>(|v| {
+                            v.write_property(nuxie::video::properties::Write::LoopRange {
+                                start: start_seconds,
+                                end: end_seconds,
+                            })
+                        })
+                        .ok_or(NuxStatus::NotFound)?
+                        .map_err(playback_status)?;
+                    Video::flush_property_changes(video);
+                    occurrence.commit_runtime_change(true)
+                }
+            },
+        ))
     })
 }
 

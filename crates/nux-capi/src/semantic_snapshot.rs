@@ -422,6 +422,8 @@ pub struct NuxSemanticSnapshot {
     /// Each region's scroll constraint, beside `regions`, so at most
     /// `MAX_SCROLL_REGIONS` too.
     region_constraints: Vec<nuxie::runtime::core::CoreHandle>,
+    /// DOD scroll region handles parallel to `regions` for `DodOccurrence`.
+    dod_scroll_ids: Vec<nuxie::engine::ScrollId>,
 }
 
 #[repr(C)]
@@ -623,14 +625,30 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 return NuxStatus::NotFound;
             }
             let engine_nodes = dod.player.semantic_snapshot();
+            let lists_regions = match takes_pointers(player) {
+                Ok(takes) => takes,
+                Err(status) => return status,
+            };
+            let engine_regions = if lists_regions {
+                let collected = dod.player.scene.scroll_regions();
+                if collected.len() > 256 {
+                    return NuxStatus::LimitExceeded;
+                }
+                collected
+            } else {
+                Vec::new()
+            };
+            let node_regions: Vec<i32> = engine_nodes
+                .iter()
+                .map(|n| dod.player.scene.node_scroll_region(n.node, &engine_regions))
+                .collect();
             let raw_nodes: Vec<SemanticsDiffNode> = engine_nodes
                 .into_iter()
-                .enumerate()
-                .map(|(i, n)| SemanticsDiffNode {
-                    id: (i as u32).saturating_add(1),
+                .map(|n| SemanticsDiffNode {
+                    id: n.semantic_id,
                     role: n.role,
-                    parent_id: 0,
-                    sibling_index: i as u32,
+                    parent_id: n.parent_id as i32,
+                    sibling_index: n.sibling_index,
                     state_flags: n.state_flags,
                     trait_flags: n.trait_flags,
                     heading_level: n.heading_level,
@@ -648,7 +666,25 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 Err(status) => return status,
             };
             let actions = vec![0u32; nodes.len()];
-            let node_regions = vec![-1i32; nodes.len()];
+            let dod_scroll_ids: Vec<nuxie::engine::ScrollId> =
+                engine_regions.iter().map(|r| r.scroll_id).collect();
+            let regions: Vec<ScrollRegion> = engine_regions
+                .into_iter()
+                .map(|r| ScrollRegion {
+                    bounds: nuxie::runtime::semantic::semantic_snapshot::Bounds {
+                        min_x: r.bounds.min_x,
+                        min_y: r.bounds.min_y,
+                        max_x: r.bounds.max_x,
+                        max_y: r.bounds.max_y,
+                    },
+                    can_scroll: r.can_scroll,
+                    parent: r.parent,
+                    scroll_x: r.scroll_x,
+                    scroll_y: r.scroll_y,
+                    range_x: r.range_x,
+                    range_y: r.range_y,
+                })
+                .collect();
             let snapshot = Box::into_raw(Box::new(NuxSemanticSnapshot {
                 occurrence: Rc::downgrade(&player.artboard),
                 render_revision: revision,
@@ -656,8 +692,9 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 nodes,
                 actions,
                 node_regions,
-                regions: Vec::new(),
+                regions,
                 region_constraints: Vec::new(),
+                dod_scroll_ids,
             }));
             register_handle(snapshot, HandleKind::SemanticSnapshot, player.owner_thread);
             unsafe { *out_snapshot = snapshot };
@@ -749,6 +786,7 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
             node_regions,
             regions: regions.regions().to_vec(),
             region_constraints: regions.constraints().to_vec(),
+            dod_scroll_ids: Vec::new(),
         }));
         register_handle(snapshot, HandleKind::SemanticSnapshot, player.owner_thread);
         unsafe { *out_snapshot = snapshot };
@@ -854,6 +892,25 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_object(
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            if dod.semantic_version != snapshot.tree_version {
+                return NuxStatus::HandleMismatch;
+            }
+            let Some(obj_ref) = super::dod_backend::scene_object_to_engine_ref(&object) else {
+                return NuxStatus::NotFound;
+            };
+            let Some(id) = dod.player.scene.semantic_id_for_object(obj_ref) else {
+                return NuxStatus::NotFound;
+            };
+            if id == 0 || !snapshot.nodes.iter().any(|node| node.id == id) {
+                return NuxStatus::NotFound;
+            }
+            unsafe { *out_node_id = id };
+            return NuxStatus::Ok;
+        }
         let Ok(artboard_cell) = player.artboard.legacy_instance() else {
             return NuxStatus::NotFound;
         };
@@ -1086,6 +1143,9 @@ pub unsafe extern "C" fn nux_player_queue_semantic_action(
 /// and offers no predicate to share. REENTRANT_CALL while the player is in
 /// use.
 fn takes_pointers(player: &NuxPlayer) -> Result<bool, NuxStatus> {
+    if player.artboard.dod.is_some() {
+        return Ok(true);
+    }
     player
         .instance
         .try_borrow()
@@ -1175,6 +1235,20 @@ pub unsafe extern "C" fn nux_player_reveal_semantic_node(
             if !snapshot.nodes.iter().any(|node| node.id == node_id) {
                 return Err(NuxStatus::NotFound);
             }
+            if let Some(dod_cell) = player.artboard.dod.as_ref() {
+                let mut dod = dod_cell
+                    .try_borrow_mut()
+                    .map_err(|_| NuxStatus::ReentrantCall)?;
+                if dod.semantic_version != snapshot.tree_version {
+                    return Err(NuxStatus::HandleMismatch);
+                }
+                let moved = dod
+                    .player
+                    .scene
+                    .reveal_semantic_node(node_id)
+                    .ok_or(NuxStatus::NotFound)?;
+                return Ok(moved);
+            }
             let artboard = player.artboard.legacy_instance()?.borrow().native_handle();
             let manager = artboard
                 .with_artboard(|artboard| artboard.semantic_manager())
@@ -1245,6 +1319,16 @@ pub unsafe extern "C" fn nux_player_scroll_region_by(
                 // has none to move, whoever took the capture.
                 if !takes_pointers(player)? {
                     return Err(NuxStatus::NotFound);
+                }
+                if let Some(dod_cell) = player.artboard.dod.as_ref() {
+                    let &scroll_id = snapshot
+                        .dod_scroll_ids
+                        .get(region as usize)
+                        .ok_or(NuxStatus::NotFound)?;
+                    let mut dod = dod_cell
+                        .try_borrow_mut()
+                        .map_err(|_| NuxStatus::ReentrantCall)?;
+                    return Ok(dod.player.scene.scroll_region_by(scroll_id, dx, dy));
                 }
                 let constraint = snapshot
                     .region_constraints
@@ -2468,6 +2552,7 @@ mod tests {
             node_regions: vec![-1],
             regions: Vec::new(),
             region_constraints: Vec::new(),
+            dod_scroll_ids: Vec::new(),
             nodes: vec![SemanticsDiffNode {
                 label: "Continue".into(),
                 ..Default::default()

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use nux_kernels::css_layout::{keys as css_keys, style::CssRole};
+use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nux_kernels::text::text_engine::FontRef;
 use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
 
@@ -288,6 +289,78 @@ fn value_fits_property(kind: u16, property: u16, value: &BorrowedValue<'_>) -> b
         }
         BorrowedValue::Asset(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Uint),
     }
+}
+
+/// One clip layer above an island box in root-artboard space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineClipLayer {
+    pub space: Mat2D,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub bounded_x: bool,
+    pub bounded_y: bool,
+    /// Top-left, top-right, bottom-right, bottom-left `(rx, ry)` pairs.
+    pub radii: [f32; 8],
+}
+
+/// Platform-view placement geometry for one `LayoutComponent` box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineIslandFrame {
+    pub world: Mat2D,
+    pub frame: Aabb,
+    pub content: Aabb,
+    pub visible: bool,
+    pub opacity: f32,
+    pub clips: Vec<EngineClipLayer>,
+    pub placeable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineIslandError {
+    NotFound,
+    NotABox,
+}
+
+/// Styling and state read from a `TextInput` (plus optional placeholder `Text`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineTextFieldLook {
+    pub font_asset: Option<u32>,
+    pub font_from_host: bool,
+    pub font_size: f32,
+    pub weight: Option<f32>,
+    pub letter_spacing: f32,
+    pub color: u32,
+    pub placeholder_color: Option<u32>,
+    pub align: u32,
+    pub obscured: bool,
+    pub max_characters: u32,
+    pub disabled: bool,
+    pub value_len: usize,
+    pub placeholder_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineTextFieldError {
+    NotFound,
+    NotATextInput,
+    NotAText,
+    NotText,
+}
+
+/// One visible scroll viewport reported in a semantic snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineScrollRegion {
+    pub scroll_id: ScrollId,
+    pub owner_node: NodeIdx,
+    pub bounds: Aabb,
+    pub can_scroll: u32,
+    pub parent: i32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub range_x: f32,
+    pub range_y: f32,
 }
 
 /// Top-level DOD command-tree runtime scene.
@@ -1043,6 +1116,412 @@ impl Scene {
     pub fn semantic_snapshot(&self) -> Vec<SemanticNodeSnapshot> {
         self.semantics
             .build_snapshot(&self.tree, &self.transforms, &self.layout, &self.input)
+    }
+
+    /// Resolve an `ObjectRef`'s own semantic node ID (if a `SemanticData` child is attached).
+    pub fn semantic_id_for_object(&self, object_ref: ObjectRef) -> Option<u32> {
+        let owner = self.resolve_ref(object_ref)?;
+        self.semantics.semantic_id_for_owner(owner)
+    }
+
+    /// Collect all awake, visible scroll regions in tree order (up to 256).
+    pub fn scroll_regions(&self) -> Vec<EngineScrollRegion> {
+        let mut out: Vec<EngineScrollRegion> = Vec::new();
+        self.collect_scroll_regions_preorder(NodeIdx::ROOT, -1, &mut out);
+        out
+    }
+
+    fn collect_scroll_regions_preorder(
+        &self,
+        node: NodeIdx,
+        parent_region: i32,
+        out: &mut Vec<EngineScrollRegion>,
+    ) {
+        let flags = self.tree.flags(node);
+        if flags.intersects(NodeFlags(
+            NodeFlags::ASLEEP.0
+                | NodeFlags::COLLAPSED.0
+                | NodeFlags::HIDDEN_IN_PLACE.0
+                | NodeFlags::LEAVING.0,
+        )) {
+            return;
+        }
+        let mut current_region = parent_region;
+        if let Some((sid, s)) = self
+            .scrolls
+            .live_scrolls()
+            .find(|(_, s)| s.owner_node == node)
+            && out.len() <= 256
+        {
+            let world = self.transforms.world(node);
+            let rect = self.layout.solved_rect(s.owner_box);
+            let p0 = world * Vec2D::new(0.0, 0.0);
+            let p1 = world * Vec2D::new(rect.width, rect.height);
+            let bounds = Aabb::new(
+                p0.x.min(p1.x),
+                p0.y.min(p1.y),
+                p0.x.max(p1.x),
+                p0.y.max(p1.y),
+            );
+            let max_x = s.max_scroll_x();
+            let max_y = s.max_scroll_y();
+            let mut can_scroll = 0u32;
+            if s.direction.allows_y() && s.offset_y > 0.5 {
+                can_scroll |= 1 << 0;
+            }
+            if s.direction.allows_y() && s.offset_y < max_y - 0.5 {
+                can_scroll |= 1 << 1;
+            }
+            if s.direction.allows_x() && s.offset_x > 0.5 {
+                can_scroll |= 1 << 2;
+            }
+            if s.direction.allows_x() && s.offset_x < max_x - 0.5 {
+                can_scroll |= 1 << 3;
+            }
+            let idx = out.len() as i32;
+            out.push(EngineScrollRegion {
+                scroll_id: sid,
+                owner_node: node,
+                bounds,
+                can_scroll,
+                parent: parent_region,
+                scroll_x: if s.direction.allows_x() {
+                    s.offset_x.max(0.0)
+                } else {
+                    0.0
+                },
+                scroll_y: if s.direction.allows_y() {
+                    s.offset_y.max(0.0)
+                } else {
+                    0.0
+                },
+                range_x: if s.direction.allows_x() { max_x } else { 0.0 },
+                range_y: if s.direction.allows_y() { max_y } else { 0.0 },
+            });
+            current_region = idx;
+        }
+        let mut child = self.tree.first_child(node);
+        while child.is_some() {
+            self.collect_scroll_regions_preorder(child, current_region, out);
+            child = self.tree.next_sibling(child);
+        }
+    }
+
+    /// Find the innermost scroll region index enclosing `node`, or `-1`.
+    pub fn node_scroll_region(&self, node: NodeIdx, regions: &[EngineScrollRegion]) -> i32 {
+        let mut cursor = self.tree.parent(node);
+        while cursor.is_some() {
+            if let Some(pos) = regions.iter().position(|r| r.owner_node == cursor) {
+                return pos as i32;
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        -1
+    }
+
+    /// Reveal the semantic node with `semantic_id` by minimally scrolling ancestor
+    /// scrollers. Returns `None` if not found or hidden; `Some(moved)` otherwise.
+    pub fn reveal_semantic_node(&mut self, semantic_id: u32) -> Option<bool> {
+        let entry = self.semantics.entry_by_semantic_id(semantic_id)?;
+        if (entry.state_flags & crate::semantics::STATE_BIT_HIDDEN) != 0 {
+            return None;
+        }
+        let owner = entry.owner_node;
+        if !self.tree.is_idx_alive(owner)
+            || self.tree.any_in_ancestry_has_flag(
+                owner,
+                NodeFlags(
+                    NodeFlags::ASLEEP.0
+                        | NodeFlags::COLLAPSED.0
+                        | NodeFlags::HIDDEN_IN_PLACE.0
+                        | NodeFlags::LEAVING.0,
+                ),
+            )
+        {
+            return None;
+        }
+        let moved = self
+            .scrolls
+            .reveal_node(owner, &self.tree, &self.transforms, &self.layout);
+        if moved {
+            self.tree
+                .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
+        }
+        Some(moved)
+    }
+
+    /// Move `scroll_id` by `(dx, dy)` in wheel-delta sense, clamped to scroll range.
+    pub fn scroll_region_by(&mut self, scroll_id: ScrollId, dx: f32, dy: f32) -> bool {
+        let moved = self.scrolls.scroll_by_clamped(scroll_id, dx, dy);
+        if moved {
+            self.tree
+                .mark_dirty(NodeIdx::ROOT, DirtyBits::WORLD_TRANSFORM);
+        }
+        moved
+    }
+
+    /// Read platform-view island placement geometry for a `LayoutBox` node.
+    pub fn island_frame(
+        &self,
+        object_ref: ObjectRef,
+    ) -> Result<EngineIslandFrame, EngineIslandError> {
+        let idx = self
+            .resolve_ref(object_ref)
+            .ok_or(EngineIslandError::NotFound)?;
+        if !self.tree.kind(idx).is_layout_box() {
+            return Err(EngineIslandError::NotABox);
+        }
+        let box_id = BoxId(self.tree.payload(idx));
+        let rect = self.layout.solved_rect(box_id);
+        let content_rect = self.layout.solved_content_rect(box_id);
+        let frame = Aabb::new(0.0, 0.0, rect.width, rect.height);
+        let content = Aabb::new(
+            content_rect.x,
+            content_rect.y,
+            content_rect.x + content_rect.width,
+            content_rect.y + content_rect.height,
+        );
+        let world = self.transforms.world(idx);
+        let opacity = self.transforms.render_opacity(idx);
+
+        let mut ancestors = Vec::new();
+        let mut cursor = self.tree.parent(idx);
+        while cursor.is_some() {
+            ancestors.push(cursor);
+            cursor = self.tree.parent(cursor);
+        }
+        ancestors.reverse();
+
+        let (surf_w, surf_h) = self.viewport_size();
+        let mut clips = Vec::new();
+        let mut placeable = true;
+        let mut clipped_away = false;
+
+        let bp0 = world * Vec2D::new(0.0, 0.0);
+        let bp1 = world * Vec2D::new(rect.width, rect.height);
+        let box_world = Aabb::new(
+            bp0.x.min(bp1.x),
+            bp0.y.min(bp1.y),
+            bp0.x.max(bp1.x),
+            bp0.y.max(bp1.y),
+        );
+
+        for &anc in &ancestors {
+            let mut ch = self.tree.first_child(anc);
+            while ch.is_some() {
+                if self.tree.kind(ch) == NodeKind::Clip {
+                    placeable = false;
+                    break;
+                }
+                ch = self.tree.next_sibling(ch);
+            }
+            if !placeable {
+                clips.clear();
+                break;
+            }
+            if !self.tree.kind(anc).is_layout_box() {
+                continue;
+            }
+            let anc_box = BoxId(self.tree.payload(anc));
+            let (cx, cy) = self.layout.box_overflow_axes(anc_box);
+            if !cx && !cy {
+                continue;
+            }
+            let arect = self.layout.solved_rect(anc_box);
+            let aworld = self.transforms.world(anc);
+            let aradii = if cx && cy {
+                let r = self.layout.box_radii(anc_box);
+                [
+                    r[0].x, r[0].y, r[1].x, r[1].y, r[2].x, r[2].y, r[3].x, r[3].y,
+                ]
+            } else {
+                [0.0; 8]
+            };
+            let cp0 = aworld * Vec2D::new(0.0, 0.0);
+            let cp1 = aworld * Vec2D::new(arect.width, arect.height);
+            let cmin_x = cp0.x.min(cp1.x);
+            let cmax_x = cp0.x.max(cp1.x);
+            let cmin_y = cp0.y.min(cp1.y);
+            let cmax_y = cp0.y.max(cp1.y);
+            if (cx && (box_world.max_x <= cmin_x || box_world.min_x >= cmax_x))
+                || (cy && (box_world.max_y <= cmin_y || box_world.min_y >= cmax_y))
+            {
+                clipped_away = true;
+            }
+            let is_axis_aligned = aworld.xy().abs() < 1e-4 && aworld.yx().abs() < 1e-4;
+            let has_radii = aradii.iter().any(|&v| v > 1e-4);
+            let holds_surface = is_axis_aligned
+                && !has_radii
+                && (!cx || (cmin_x <= 0.01 && cmax_x >= surf_w - 0.01))
+                && (!cy || (cmin_y <= 0.01 && cmax_y >= surf_h - 0.01));
+            if !holds_surface {
+                clips.push(EngineClipLayer {
+                    space: aworld,
+                    min_x: 0.0,
+                    min_y: 0.0,
+                    max_x: if cx { arect.width } else { 0.0 },
+                    max_y: if cy { arect.height } else { 0.0 },
+                    bounded_x: cx,
+                    bounded_y: cy,
+                    radii: aradii,
+                });
+            }
+        }
+
+        let hidden_flag = self.tree.any_in_ancestry_has_flag(
+            idx,
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0),
+        );
+        let css_hidden = self.layout.is_css_hidden(box_id);
+        let visible = !hidden_flag
+            && !css_hidden
+            && !clipped_away
+            && rect.width > 0.0
+            && rect.height > 0.0
+            && opacity > 0.0;
+
+        Ok(EngineIslandFrame {
+            world,
+            frame,
+            content,
+            visible,
+            opacity,
+            clips,
+            placeable,
+        })
+    }
+
+    /// Read styling and text metadata for a `TextInput` (plus optional placeholder `Text`).
+    pub fn text_field_look(
+        &self,
+        field_ref: ObjectRef,
+        placeholder_ref: Option<ObjectRef>,
+    ) -> Result<EngineTextFieldLook, EngineTextFieldError> {
+        const WEIGHT_TAG: u32 = u32::from_be_bytes(*b"wght");
+        const BLACK: u32 = 0xff00_0000;
+
+        let idx = self
+            .resolve_ref(field_ref)
+            .ok_or(EngineTextFieldError::NotFound)?;
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return Err(EngineTextFieldError::NotATextInput);
+        }
+        let ti_id = TextInputId(self.tree.payload(idx));
+        let ti = self
+            .input
+            .text_input(ti_id)
+            .ok_or(EngineTextFieldError::NotATextInput)?;
+
+        let mut style_id: Option<TextStyleId> = None;
+        let mut color = BLACK;
+        let mut ch = self.tree.first_child(idx);
+        while ch.is_some() {
+            match self.tree.kind(ch) {
+                NodeKind::TextStyle if style_id.is_none() => {
+                    let sid = TextStyleId(self.tree.payload(ch));
+                    if self.texts.style(sid).is_some() {
+                        style_id = Some(sid);
+                    }
+                }
+                NodeKind::TextInputText => {
+                    let mut p_ch = self.tree.first_child(ch);
+                    while p_ch.is_some() {
+                        if self.tree.kind(p_ch) == NodeKind::Paint
+                            && let Some(paint) = self.shapes.paint(PaintId(self.tree.payload(p_ch)))
+                            && matches!(paint.kind, PaintKind::Fill { .. })
+                        {
+                            color = paint.color;
+                            break;
+                        }
+                        p_ch = self.tree.next_sibling(p_ch);
+                    }
+                }
+                _ => {}
+            }
+            ch = self.tree.next_sibling(ch);
+        }
+
+        let (font_asset, font_size, letter_spacing, weight) = if let Some(sid) = style_id
+            && let Some(style) = self.texts.style(sid)
+        {
+            let font_asset = self
+                .texts
+                .has_font_asset(style.font_asset_id)
+                .then_some(style.font_asset_id);
+            (
+                font_asset,
+                style.font_size,
+                style.letter_spacing,
+                self.texts.style_axis_value(sid, WEIGHT_TAG),
+            )
+        } else {
+            (None, 0.0, 0.0, None)
+        };
+
+        let (placeholder_color, placeholder_len) = match placeholder_ref {
+            None => (None, 0),
+            Some(ph_ref) => {
+                let ph_idx = self
+                    .resolve_ref(ph_ref)
+                    .ok_or(EngineTextFieldError::NotFound)?;
+                if self.tree.kind(ph_idx) != NodeKind::Text {
+                    return Err(EngineTextFieldError::NotAText);
+                }
+                let text_id = TextId(self.tree.payload(ph_idx));
+                let words = self.texts.settled_text(text_id);
+                let ph_color = self
+                    .texts
+                    .first_run_style(text_id)
+                    .and_then(|sid| self.texts.style(sid))
+                    .and_then(|style| {
+                        style.paints.iter().find_map(|&pid| {
+                            let p = self.shapes.paint(pid)?;
+                            matches!(p.kind, PaintKind::Fill { .. }).then_some(p.color)
+                        })
+                    })
+                    .unwrap_or(BLACK);
+                (Some(ph_color), words.len())
+            }
+        };
+
+        let disabled = self.semantics.nearest_disabled(&self.tree, idx);
+
+        Ok(EngineTextFieldLook {
+            font_asset,
+            font_from_host: false,
+            font_size,
+            weight,
+            letter_spacing,
+            color,
+            placeholder_color,
+            align: ti.align_value,
+            obscured: ti.obscured,
+            max_characters: ti.max_characters,
+            disabled,
+            value_len: ti.text.len(),
+            placeholder_len,
+        })
+    }
+
+    /// Read UTF-8 text from a `TextInput` or concatenated runs of a `Text`.
+    pub fn scene_text(&self, object_ref: ObjectRef) -> Result<String, EngineTextFieldError> {
+        let idx = self
+            .resolve_ref(object_ref)
+            .ok_or(EngineTextFieldError::NotFound)?;
+        match self.tree.kind(idx) {
+            NodeKind::TextInput => {
+                let id = TextInputId(self.tree.payload(idx));
+                self.input
+                    .text_input(id)
+                    .map(|ti| ti.text.clone())
+                    .ok_or(EngineTextFieldError::NotText)
+            }
+            NodeKind::Text => {
+                let id = TextId(self.tree.payload(idx));
+                Ok(self.texts.settled_text(id))
+            }
+            _ => Err(EngineTextFieldError::NotText),
+        }
     }
 
     /// Rebuild dirty vector geometry/paints/text outlines (O(dirty)) and emit
@@ -1820,7 +2299,7 @@ impl Scene {
                                     PaintOwner::Box(box_id) => {
                                         self.layout.attach_box_paint(box_id, paint_id);
                                     }
-                                    PaintOwner::Shape(_) => {}
+                                    PaintOwner::Shape(_) | PaintOwner::Detached => {}
                                 }
                                 self.tree.set_payload(node_id.idx, paint_id.0);
                             }
@@ -1917,6 +2396,9 @@ impl Scene {
                                 {
                                     self.layout.mark_leaf_dirty(text_node);
                                 }
+                            } else if self.tree.kind(parent_idx) == NodeKind::TextInput {
+                                let style_id = self.texts.alloc_style(TextId::NONE, node_id.idx);
+                                self.tree.set_payload(node_id.idx, style_id.0);
                             }
                         }
                         NodeKind::TextRun => {
@@ -2409,7 +2891,7 @@ impl Scene {
                             PaintOwner::Box(box_id) => {
                                 self.layout.detach_box_paint(box_id, paint_id);
                             }
-                            PaintOwner::Shape(_) => {}
+                            PaintOwner::Shape(_) | PaintOwner::Detached => {}
                         }
                     }
                 }

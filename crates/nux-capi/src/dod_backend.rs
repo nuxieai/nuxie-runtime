@@ -36,6 +36,17 @@ use super::{
     borrowed_byte_slice, register_handle, remove_handle, status_code, with_utf8_view,
 };
 
+/// Convert a C ABI [`SceneObject`] into an [`EngineObjectRef`] on flat command-built DOD surfaces.
+pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObjectRef> {
+    if !obj.path.is_empty() || !obj.rows.is_empty() {
+        return None;
+    }
+    Some(match obj.object {
+        LegacyObjectRef::Loaded(local) => EngineObjectRef::Loaded(local),
+        LegacyObjectRef::Id(id) => EngineObjectRef::Id(id),
+    })
+}
+
 /// DOD file state backing `nux_file_new_empty*` with zero `mechanical_port` objects.
 pub(crate) struct DodFile {
     pub(crate) engine: RefCell<EngineFile>,

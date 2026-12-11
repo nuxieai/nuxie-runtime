@@ -247,52 +247,115 @@ pub unsafe extern "C" fn nux_player_island_frames(
             Ok(objects) => objects,
             Err(status) => return status,
         };
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let artboard = artboard_cell.borrow();
         let mut frames = Vec::with_capacity(count);
         let mut layers = Vec::new();
-        for object in &objects {
-            let island = match island_frame(&artboard, object) {
-                Ok(island) => island,
-                Err(error) => return read_status(error),
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
             };
-            let (Ok(clip_first), Ok(clip_count)) = (
-                u32::try_from(layers.len()),
-                u32::try_from(island.clips.len()),
-            ) else {
-                return NuxStatus::LimitExceeded;
-            };
-            let frame = NuxIslandFrame {
-                struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
-                render_revision: step.scheduling.render_revision,
-                world_transform: *island.world.values(),
-                frame_min_x: island.frame.min_x,
-                frame_min_y: island.frame.min_y,
-                frame_max_x: island.frame.max_x,
-                frame_max_y: island.frame.max_y,
-                content_min_x: island.content.min_x,
-                content_min_y: island.content.min_y,
-                content_max_x: island.content.max_x,
-                content_max_y: island.content.max_y,
-                visible: u32::from(island.visible),
-                opacity: island.opacity,
-                clip_first,
-                clip_count,
-                placeable: u32::from(island.placeable),
-            };
-            if !frame.numbers().all(f32::is_finite) {
-                return NuxStatus::RuntimeError;
-            }
-            for layer in &island.clips {
-                let clip = NuxIslandClip::of(layer);
-                if !clip.numbers().all(f32::is_finite) {
+            for object in &objects {
+                let Some(obj_ref) = super::dod_backend::scene_object_to_engine_ref(object) else {
+                    return NuxStatus::NotFound;
+                };
+                let island = match dod.player.scene.island_frame(obj_ref) {
+                    Ok(island) => island,
+                    Err(nuxie::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
+                    Err(nuxie::engine::EngineIslandError::NotABox) => {
+                        return NuxStatus::InvalidArgument;
+                    }
+                };
+                let (Ok(clip_first), Ok(clip_count)) = (
+                    u32::try_from(layers.len()),
+                    u32::try_from(island.clips.len()),
+                ) else {
+                    return NuxStatus::LimitExceeded;
+                };
+                let frame = NuxIslandFrame {
+                    struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
+                    render_revision: step.scheduling.render_revision,
+                    world_transform: *island.world.values(),
+                    frame_min_x: island.frame.min_x,
+                    frame_min_y: island.frame.min_y,
+                    frame_max_x: island.frame.max_x,
+                    frame_max_y: island.frame.max_y,
+                    content_min_x: island.content.min_x,
+                    content_min_y: island.content.min_y,
+                    content_max_x: island.content.max_x,
+                    content_max_y: island.content.max_y,
+                    visible: u32::from(island.visible),
+                    opacity: island.opacity,
+                    clip_first,
+                    clip_count,
+                    placeable: u32::from(island.placeable),
+                };
+                if !frame.numbers().all(f32::is_finite) {
                     return NuxStatus::RuntimeError;
                 }
-                layers.push(clip);
+                for layer in &island.clips {
+                    let clip = NuxIslandClip {
+                        struct_size: std::mem::size_of::<NuxIslandClip>() as u32,
+                        transform: *layer.space.values(),
+                        bounded_x: u32::from(layer.bounded_x),
+                        bounded_y: u32::from(layer.bounded_y),
+                        min_x: layer.min_x,
+                        min_y: layer.min_y,
+                        max_x: layer.max_x,
+                        max_y: layer.max_y,
+                        radii: layer.radii,
+                    };
+                    if !clip.numbers().all(f32::is_finite) {
+                        return NuxStatus::RuntimeError;
+                    }
+                    layers.push(clip);
+                }
+                frames.push(frame);
             }
-            frames.push(frame);
+        } else {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let artboard = artboard_cell.borrow();
+            for object in &objects {
+                let island = match island_frame(&artboard, object) {
+                    Ok(island) => island,
+                    Err(error) => return read_status(error),
+                };
+                let (Ok(clip_first), Ok(clip_count)) = (
+                    u32::try_from(layers.len()),
+                    u32::try_from(island.clips.len()),
+                ) else {
+                    return NuxStatus::LimitExceeded;
+                };
+                let frame = NuxIslandFrame {
+                    struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
+                    render_revision: step.scheduling.render_revision,
+                    world_transform: *island.world.values(),
+                    frame_min_x: island.frame.min_x,
+                    frame_min_y: island.frame.min_y,
+                    frame_max_x: island.frame.max_x,
+                    frame_max_y: island.frame.max_y,
+                    content_min_x: island.content.min_x,
+                    content_min_y: island.content.min_y,
+                    content_max_x: island.content.max_x,
+                    content_max_y: island.content.max_y,
+                    visible: u32::from(island.visible),
+                    opacity: island.opacity,
+                    clip_first,
+                    clip_count,
+                    placeable: u32::from(island.placeable),
+                };
+                if !frame.numbers().all(f32::is_finite) {
+                    return NuxStatus::RuntimeError;
+                }
+                for layer in &island.clips {
+                    let clip = NuxIslandClip::of(layer);
+                    if !clip.numbers().all(f32::is_finite) {
+                        return NuxStatus::RuntimeError;
+                    }
+                    layers.push(clip);
+                }
+                frames.push(frame);
+            }
         }
         if u32::try_from(layers.len()).is_err() {
             return NuxStatus::LimitExceeded;

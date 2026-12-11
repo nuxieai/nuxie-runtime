@@ -1043,6 +1043,123 @@ impl ScrollTable {
         }
         stats
     }
+
+    /// Iterate all live `(ScrollId, &ScrollEntry)` pairs in pool order.
+    pub fn live_scrolls(&self) -> impl Iterator<Item = (ScrollId, &ScrollEntry)> {
+        self.scrolls
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.alive)
+            .map(|(i, s)| (ScrollId(i as u32), s))
+    }
+
+    /// Move `id`'s content by `(dx, dy)` in wheel-delta sense (negative `dy` moves
+    /// content up, increasing `offset_y`), clamped to `0..=max_scroll`.
+    /// Returns `true` iff either scroll offset changed.
+    pub fn scroll_by_clamped(&mut self, id: ScrollId, dx: f32, dy: f32) -> bool {
+        let Some(s) = self.scrolls.get_mut(id.as_usize()).filter(|s| s.alive) else {
+            return false;
+        };
+        let mut moved = false;
+        if s.direction.allows_x() && dx.is_finite() && dx != 0.0 {
+            let max_x = s.max_scroll_x();
+            let next_x = (s.offset_x - dx).clamp(0.0, max_x);
+            if (next_x - s.offset_x).abs() > 1e-4 {
+                s.offset_x = next_x;
+                s.velocity_x = 0.0;
+                s.snap_target_x = None;
+                moved = true;
+            }
+        }
+        if s.direction.allows_y() && dy.is_finite() && dy != 0.0 {
+            let max_y = s.max_scroll_y();
+            let next_y = (s.offset_y - dy).clamp(0.0, max_y);
+            if (next_y - s.offset_y).abs() > 1e-4 {
+                s.offset_y = next_y;
+                s.velocity_y = 0.0;
+                s.snap_target_y = None;
+                moved = true;
+            }
+        }
+        moved
+    }
+
+    /// Minimally scroll ancestor `ScrollConstraint`s to bring `target`'s world
+    /// bounds into view. Returns `true` iff any scroller moved.
+    pub fn reveal_node(
+        &mut self,
+        target: NodeIdx,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+    ) -> bool {
+        use nux_kernels::math::vec2d::Vec2D;
+        let t_world = transforms.world(target);
+        let t_rect = if tree.kind(target).is_layout_box() {
+            layout.solved_rect(BoxId(tree.payload(target)))
+        } else {
+            layout.leaf_solved_rect(target)
+        };
+        let tp0 = t_world * Vec2D::new(0.0, 0.0);
+        let tp1 = t_world * Vec2D::new(t_rect.width, t_rect.height);
+        let t_min_x = tp0.x.min(tp1.x);
+        let t_max_x = tp0.x.max(tp1.x);
+        let t_min_y = tp0.y.min(tp1.y);
+        let t_max_y = tp0.y.max(tp1.y);
+
+        let mut any_moved = false;
+        let mut cursor = tree.parent(target);
+        while cursor.is_some() {
+            if let Some(&sid) = self.box_to_scroll.get(&cursor)
+                && let Some(s) = self.scrolls.get_mut(sid.as_usize())
+                && s.alive
+            {
+                let v_world = transforms.world(s.owner_node);
+                let v_rect = layout.solved_rect(s.owner_box);
+                let vp0 = v_world * Vec2D::new(0.0, 0.0);
+                let vp1 = v_world * Vec2D::new(v_rect.width, v_rect.height);
+                let v_min_x = vp0.x.min(vp1.x);
+                let v_max_x = vp0.x.max(vp1.x);
+                let v_min_y = vp0.y.min(vp1.y);
+                let v_max_y = vp0.y.max(vp1.y);
+
+                if s.direction.allows_x() {
+                    let delta = if t_min_x < v_min_x {
+                        t_min_x - v_min_x
+                    } else if t_max_x > v_max_x {
+                        t_max_x - v_max_x
+                    } else {
+                        0.0
+                    };
+                    let next_x = (s.offset_x + delta).clamp(0.0, s.max_scroll_x());
+                    if (next_x - s.offset_x).abs() > 1e-4 {
+                        s.offset_x = next_x;
+                        s.velocity_x = 0.0;
+                        s.snap_target_x = None;
+                        any_moved = true;
+                    }
+                }
+                if s.direction.allows_y() {
+                    let delta = if t_min_y < v_min_y {
+                        t_min_y - v_min_y
+                    } else if t_max_y > v_max_y {
+                        t_max_y - v_max_y
+                    } else {
+                        0.0
+                    };
+                    let next_y = (s.offset_y + delta).clamp(0.0, s.max_scroll_y());
+                    if (next_y - s.offset_y).abs() > 1e-4 {
+                        s.offset_y = next_y;
+                        s.velocity_y = 0.0;
+                        s.snap_target_y = None;
+                        any_moved = true;
+                    }
+                }
+            }
+            cursor = tree.parent(cursor);
+        }
+        any_moved
+    }
 }
 
 impl Default for ScrollTable {

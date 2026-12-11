@@ -593,12 +593,19 @@ impl LayoutTable {
         border_radii(rect.width, rect.height, points, percents)
     }
 
-    /// Whether `id`'s CSS `overflow-x` or `overflow-y` clips its children.
-    pub fn box_clips_overflow(&self, id: BoxId) -> bool {
+    /// Whether `id`'s CSS `overflow-x` and `overflow-y` clip children `(clip_x, clip_y)`.
+    #[inline]
+    pub fn box_overflow_axes(&self, id: BoxId) -> (bool, bool) {
         let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
         let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
         // 0 = visible; 1 = clip, 2 = hidden, 3 = scroll.
-        ox != 0 || oy != 0
+        (ox != 0, oy != 0)
+    }
+
+    /// Whether `id`'s CSS `overflow-x` or `overflow-y` clips its children.
+    pub fn box_clips_overflow(&self, id: BoxId) -> bool {
+        let (cx, cy) = self.box_overflow_axes(id);
+        cx || cy
     }
 
     /// Ensure the cached border-box `RenderPath` for `id` is up to date (O(1) when clean).

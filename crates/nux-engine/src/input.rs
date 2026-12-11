@@ -334,12 +334,11 @@ impl InputTable {
     pub fn set_focus(&mut self, tree: &TreeTable, node: Option<NodeIdx>) -> Option<NodeIdx> {
         let valid = node.filter(|&n| {
             tree.is_idx_alive(n)
-                && !tree.flags(n).intersects(NodeFlags(
-                    NodeFlags::ASLEEP.0
-                        | NodeFlags::COLLAPSED.0
-                        | NodeFlags::HIDDEN_IN_PLACE.0
-                        | NodeFlags::LEAVING.0,
-                ))
+                && !tree.any_in_ancestry_has_flag(
+                    n,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0),
+                )
+                && tree.node_is_css_visible(n)
         });
         self.focused_node = valid;
         if let Some(n) = valid
@@ -792,10 +791,7 @@ fn hit_test_subtree(
 ) -> Option<NodeIdx> {
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
-        NodeFlags::ASLEEP.0
-            | NodeFlags::COLLAPSED.0
-            | NodeFlags::HIDDEN_IN_PLACE.0
-            | NodeFlags::LEAVING.0,
+        NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
     )) {
         return None;
     }
@@ -825,6 +821,9 @@ fn hit_test_subtree(
     }
 
     // Self hit test for pressable text runs, boxes, and text inputs.
+    if !tree.node_is_css_visible(node) {
+        return None;
+    }
     match kind {
         NodeKind::Text => {
             let text_id = TextId(tree.payload(node));
@@ -902,10 +901,7 @@ fn collect_hits_subtree(
 ) {
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
-        NodeFlags::ASLEEP.0
-            | NodeFlags::COLLAPSED.0
-            | NodeFlags::HIDDEN_IN_PLACE.0
-            | NodeFlags::LEAVING.0,
+        NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
     )) {
         return;
     }
@@ -937,6 +933,9 @@ fn collect_hits_subtree(
         child = tree.prev_sibling(child);
     }
 
+    if !tree.node_is_css_visible(node) {
+        return;
+    }
     match kind {
         NodeKind::Text => {
             let text_id = TextId(tree.payload(node));
@@ -1017,14 +1016,13 @@ fn world_to_local(world: Mat2D, point: Vec2D) -> Option<Vec2D> {
 fn collect_focusables(tree: &TreeTable, node: NodeIdx, out: &mut Vec<NodeIdx>) {
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
-        NodeFlags::ASLEEP.0
-            | NodeFlags::COLLAPSED.0
-            | NodeFlags::HIDDEN_IN_PLACE.0
-            | NodeFlags::LEAVING.0,
+        NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
     )) {
         return;
     }
-    if tree.kind(node) == NodeKind::TextInput || flags.contains(NodeFlags::HAS_FOCUS) {
+    if (tree.kind(node) == NodeKind::TextInput || flags.contains(NodeFlags::HAS_FOCUS))
+        && tree.node_is_css_visible(node)
+    {
         out.push(node);
     }
     let mut child = tree.first_child(node);

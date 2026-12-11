@@ -61,6 +61,7 @@ pub enum NodeKind {
     ScriptedInterpolator = 48,
     ScriptInput = 49,
     TextInputText = 50,
+    ComponentOrigin = 51,
 }
 
 impl NodeKind {
@@ -74,11 +75,12 @@ impl NodeKind {
             524 | 525 => return Some(Self::ScrollPhysics),
             572 => return Some(Self::TextInputText),
             603 => return Some(Self::ScriptedDrawable),
-            611 | 621 | 626 | 627 | 631 => return Some(Self::ScriptInput),
+            611 | 621 | 626 | 627 | 631 | 60008 | 60009 => return Some(Self::ScriptInput),
             637 => return Some(Self::ScriptedLayout),
             640 => return Some(Self::ScriptedPathEffect),
             647 => return Some(Self::ScriptedTransition),
             972 => return Some(Self::ScriptedInterpolator),
+            1039 => return Some(Self::ComponentOrigin),
             60001 => return Some(Self::Video),
             60002 => return Some(Self::TextDecoration),
             60005 => return Some(Self::PropertyTransition),
@@ -211,6 +213,7 @@ impl NodeFlags {
     pub const HAS_DRAG: Self = Self(1 << 8);
     pub const HAS_FOCUS: Self = Self(1 << 9);
     pub const HAS_SEMANTICS: Self = Self(1 << 10);
+    pub const VISIBILITY_EXPLICIT_VISIBLE: Self = Self(1 << 11);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -525,6 +528,26 @@ impl TreeTable {
             cursor = self.parent(cursor);
         }
         false
+    }
+
+    /// CSS `visibility` inheritance check (`docs/CSS_LAYOUT.md` §4.7): walks
+    /// from `idx` up to the root; the nearest explicit `visibility: hidden`
+    /// (`HIDDEN_IN_PLACE`) or `visibility: visible` (`VISIBILITY_EXPLICIT_VISIBLE`)
+    /// wins, defaulting to visible when neither is set.
+    #[inline]
+    pub fn node_is_css_visible(&self, idx: NodeIdx) -> bool {
+        let mut cursor = idx;
+        while cursor.is_some() {
+            let flags = self.flags(cursor);
+            if flags.contains(NodeFlags::HIDDEN_IN_PLACE) {
+                return false;
+            }
+            if flags.contains(NodeFlags::VISIBILITY_EXPLICIT_VISIBLE) {
+                return true;
+            }
+            cursor = self.parent(cursor);
+        }
+        true
     }
 
     /// Toggle the `ASLEEP` flag on `idx` in O(1). Waking marks the subtree dirty

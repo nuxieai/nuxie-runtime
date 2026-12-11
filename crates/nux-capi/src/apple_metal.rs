@@ -1974,42 +1974,54 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 drop(recording);
                 drop(dod);
             } else {
-                let artboard_cell = player.artboard.legacy_instance().map_err(|status| {
-                    ApiFailure::new(status, "player occurrence has no legacy artboard")
-                })?;
-                let mut artboard = artboard_cell.try_borrow_mut().map_err(|_| {
-                    ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
-                })?;
-                let transform = if operation.fit == NUX_RENDERER_FIT_CONTAIN_CENTER {
-                    Some(centered_contain_transform(
-                        artboard.artboard_bounds(),
-                        (state.pixel_width, state.pixel_height),
-                    )?)
-                } else if operation.fit == NUX_RENDERER_FIT_LAYOUT {
-                    Some(
-                        super::renderer_layout::layout_transform(
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    let artboard_cell = player.artboard.legacy_instance().map_err(|status| {
+                        ApiFailure::new(status, "player occurrence has no legacy artboard")
+                    })?;
+                    let mut artboard = artboard_cell.try_borrow_mut().map_err(|_| {
+                        ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
+                    })?;
+                    let transform = if operation.fit == NUX_RENDERER_FIT_CONTAIN_CENTER {
+                        Some(centered_contain_transform(
                             artboard.artboard_bounds(),
                             (state.pixel_width, state.pixel_height),
-                            operation.layout_scale_factor,
+                        )?)
+                    } else if operation.fit == NUX_RENDERER_FIT_LAYOUT {
+                        Some(
+                            super::renderer_layout::layout_transform(
+                                artboard.artboard_bounds(),
+                                (state.pixel_width, state.pixel_height),
+                                operation.layout_scale_factor,
+                            )
+                            .map_err(|message| {
+                                ApiFailure::new(NuxStatus::InvalidArgument, message)
+                            })?,
                         )
-                        .map_err(|message| ApiFailure::new(NuxStatus::InvalidArgument, message))?,
-                    )
-                } else {
-                    None
-                };
-                player
-                    .artboard
-                    .report_script_pixel_ratio(transform.as_ref());
-                session.record_ore_replay_marker();
-                let mut recording = session.make_screen_renderer(0);
-                recording.save();
-                if let Some(transform) = transform {
-                    recording.transform(transform);
+                    } else {
+                        None
+                    };
+                    player
+                        .artboard
+                        .report_script_pixel_ratio(transform.as_ref());
+                    session.record_ore_replay_marker();
+                    let mut recording = session.make_screen_renderer(0);
+                    recording.save();
+                    if let Some(transform) = transform {
+                        recording.transform(transform);
+                    }
+                    artboard.draw(recording.as_mut());
+                    recording.restore();
+                    drop(recording);
+                    drop(artboard);
                 }
-                artboard.draw(recording.as_mut());
-                recording.restore();
-                drop(recording);
-                drop(artboard);
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    return Err(ApiFailure::new(
+                        NuxStatus::RuntimeError,
+                        "player occurrence has no DOD artboard",
+                    ));
+                }
             }
             // Source takeFrame snapshots every retained resource before
             // resetting the producer. The consumer's resident tables persist

@@ -7,6 +7,7 @@ use crate::luau::{
     AnyUserData, Error, Lua, Result, Table, UserData, UserDataFields, UserDataMethods, Value,
     Vector as LuaVector,
 };
+#[cfg(feature = "legacy-runtime")]
 use nuxie_runtime::mechanical_port::source::{
     core::CoreHandle,
     custom_property::{CustomProperty, CustomPropertyKind},
@@ -338,47 +339,55 @@ impl UserData for ScriptedArtboard {
                 this.owner.artboard.retained_handle().settle_if_images_revealed();
             }
             if let Some(visitor) = visitor {
-                let current = Rc::new(RefCell::new(None));
-                let visited = lua.create_userdata(VisitedDrawable { current: current.clone() })?;
-                let failure = Rc::new(RefCell::new(None));
-                let draw_visitor: nuxie_runtime::mechanical_port::source::artboard::RuntimeDrawVisitor = {
-                    let current = current.clone();
-                    let failure = failure.clone();
-                    let renderer_userdata = renderer.clone();
-                    Rc::new(move |drawable, renderer| {
-                        if failure.borrow().is_some() {
-                            Drawable::draw_handle(drawable, renderer);
-                            return;
-                        }
-                        let previous = current.replace(Some(drawable.clone()));
-                        let result = (|| {
-                            let scripted_renderer = renderer_userdata.borrow::<ScriptedRenderer>()?;
-                            scripted_renderer.with_reborrowed_renderer(renderer, |scope| {
-                                let saves = scripted_renderer.save_count();
-                                let result = visitor.call_lent::<()>(scope, (context.clone(), visited.clone(), renderer_userdata.clone()));
-                                if result.is_err() {
-                                    scripted_renderer.restore_to(Some(scope), saves)?;
-                                }
-                                result
-                            })
-                        })();
-                        current.replace(previous);
-                        if let Err(error) = result {
-                            *failure.borrow_mut() = Some(error);
-                        }
-                    })
-                };
-                let result = scripted_renderer.bindings.with_factory(|factory| {
-                    scripted_renderer.with_renderer_mut(crate::luau::reborrow_loan(&mut loan), |renderer| {
-                        this.owner.artboard.retained_handle().draw_with_visitor(factory, renderer, draw_visitor)
-                            .map_err(|error| Error::runtime(error.to_string()))
-                    })
-                });
-                current.replace(None);
-                if let Some(error) = failure.take() {
-                    return Err(error);
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    let current = Rc::new(RefCell::new(None));
+                    let visited = lua.create_userdata(VisitedDrawable { current: current.clone() })?;
+                    let failure = Rc::new(RefCell::new(None));
+                    let draw_visitor: nuxie_runtime::mechanical_port::source::artboard::RuntimeDrawVisitor = {
+                        let current = current.clone();
+                        let failure = failure.clone();
+                        let renderer_userdata = renderer.clone();
+                        Rc::new(move |drawable, renderer| {
+                            if failure.borrow().is_some() {
+                                Drawable::draw_handle(drawable, renderer);
+                                return;
+                            }
+                            let previous = current.replace(Some(drawable.clone()));
+                            let result = (|| {
+                                let scripted_renderer = renderer_userdata.borrow::<ScriptedRenderer>()?;
+                                scripted_renderer.with_reborrowed_renderer(renderer, |scope| {
+                                    let saves = scripted_renderer.save_count();
+                                    let result = visitor.call_lent::<()>(scope, (context.clone(), visited.clone(), renderer_userdata.clone()));
+                                    if result.is_err() {
+                                        scripted_renderer.restore_to(Some(scope), saves)?;
+                                    }
+                                    result
+                                })
+                            })();
+                            current.replace(previous);
+                            if let Err(error) = result {
+                                *failure.borrow_mut() = Some(error);
+                            }
+                        })
+                    };
+                    let result = scripted_renderer.bindings.with_factory(|factory| {
+                        scripted_renderer.with_renderer_mut(crate::luau::reborrow_loan(&mut loan), |renderer| {
+                            this.owner.artboard.retained_handle().draw_with_visitor(factory, renderer, draw_visitor)
+                                .map_err(|error| Error::runtime(error.to_string()))
+                        })
+                    });
+                    current.replace(None);
+                    if let Some(error) = failure.take() {
+                        return Err(error);
+                    }
+                    return result;
                 }
-                return result;
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    let _ = (lua, visitor, context);
+                    return Err(Error::runtime("artboard draw visitor is not supported"));
+                }
             }
             scripted_renderer.bindings.with_factory(|factory| {
                 scripted_renderer.with_renderer_mut(loan, |renderer| {
@@ -393,10 +402,12 @@ impl UserData for ScriptedArtboard {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct VisitedDrawable {
     current: Rc<RefCell<Option<CoreHandle>>>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl VisitedDrawable {
     fn drawable(&self) -> Result<CoreHandle> {
         self.current
@@ -406,6 +417,7 @@ impl VisitedDrawable {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl UserData for VisitedDrawable {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("number", |_, this, key: u32| {

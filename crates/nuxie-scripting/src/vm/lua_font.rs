@@ -8,7 +8,7 @@ use crate::luau::{
 };
 use nuxie_runtime::source::{
     renderer::to_render_raw_path,
-    text::{font_hb::HbFont, raw_text::RawText},
+    text::font_hb::HbFont,
     text_engine::{Coord, Feature, FontRef},
 };
 use nuxie_runtime::{HostOwnerToken, RuntimeFontAssetOwners, ScriptFont};
@@ -205,7 +205,7 @@ impl UserData for ScriptedFont {
         );
         methods.add_method("glyphPath", |lua, this, glyph: Value| {
             let glyph = super::lua_color::required_unsigned(lua, Some(&glyph), "glyph")?;
-            let path = RawText::glyph_path(this.native()?.as_ref(), glyph as u16);
+            let path = this.native()?.get_path(glyph as u16);
             lua.create_userdata(super::lua_path::ScriptedPath::charged(
                 lua,
                 to_render_raw_path(&path),

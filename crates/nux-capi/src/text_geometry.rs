@@ -1,6 +1,7 @@
 //! Frame-qualified geometry for native editors over text runs and input occurrences.
 
 use super::*;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::runtime::{layout_component::LayoutComponent, text::text::Text};
 
 /// Copied geometry; never contains text, glyphs, or pointers into the scene.
@@ -79,6 +80,7 @@ pub const NUX_TEXT_INPUT_GEOMETRY_MIN_SIZE: usize =
 
 // Match TextInput::on_added_clean's upstream input -> layout -> content
 // relationship. Never search arbitrary ancestors and scroll an enclosing page.
+#[cfg(feature = "legacy-runtime")]
 fn input_content_scroll(
     input: &nuxie::runtime::core::CoreHandle,
 ) -> Option<nuxie::runtime::core::CoreHandle> {
@@ -163,52 +165,64 @@ pub unsafe extern "C" fn nux_player_text_input_content_offset_set(
                 }
             };
         }
-        unsafe {
-            semantic_snapshot::with_presented_field_property(
-                player,
-                snapshot,
-                node_id,
-                name,
-                true,
-                |occurrence, input| {
-                    let Some(scroll) = input_content_scroll(input) else {
-                        return NuxStatus::NotFound;
-                    };
-                    scroll
-                        .with_mut(|value| {
-                            let Some(scroll) = value.as_scroll_constraint_mut() else {
-                                return NuxStatus::NotFound;
-                            };
-                            let x = if scroll.base.constrains_horizontal() {
-                                -offset_x
-                            } else {
-                                0.0
-                            };
-                            let y = if scroll.base.constrains_vertical() {
-                                -offset_y
-                            } else {
-                                0.0
-                            };
-                            if scroll.authored_scroll_offset_x() == x
-                                && scroll.authored_scroll_offset_y() == y
-                            {
-                                return NuxStatus::Ok;
-                            }
-                            if let Err(status) = occurrence.invalidate_render() {
-                                return status;
-                            }
-                            scroll.stop_physics();
-                            scroll.set_authored_scroll_offset_x(x);
-                            scroll.set_authored_scroll_offset_y(y);
-                            NuxStatus::Ok
-                        })
-                        .unwrap_or(NuxStatus::NotFound)
-                },
-            )
+        #[cfg(feature = "legacy-runtime")]
+        {
+            unsafe {
+                semantic_snapshot::with_presented_field_property(
+                    player,
+                    snapshot,
+                    node_id,
+                    name,
+                    true,
+                    |occurrence, input| {
+                        let Some(scroll) = input_content_scroll(input) else {
+                            return NuxStatus::NotFound;
+                        };
+                        scroll
+                            .with_mut(|value| {
+                                let Some(scroll) = value.as_scroll_constraint_mut() else {
+                                    return NuxStatus::NotFound;
+                                };
+                                let x = if scroll.base.constrains_horizontal() {
+                                    -offset_x
+                                } else {
+                                    0.0
+                                };
+                                let y = if scroll.base.constrains_vertical() {
+                                    -offset_y
+                                } else {
+                                    0.0
+                                };
+                                if scroll.authored_scroll_offset_x() == x
+                                    && scroll.authored_scroll_offset_y() == y
+                                {
+                                    return NuxStatus::Ok;
+                                }
+                                if let Err(status) = occurrence.invalidate_render() {
+                                    return status;
+                                }
+                                scroll.stop_physics();
+                                scroll.set_authored_scroll_offset_x(x);
+                                scroll.set_authored_scroll_offset_y(y);
+                                NuxStatus::Ok
+                            })
+                            .unwrap_or(NuxStatus::NotFound)
+                    },
+                )
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            if validity != NuxStatus::Ok {
+                validity
+            } else {
+                NuxStatus::NotFound
+            }
         }
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn nearest_layout_geometry(
     owner: &nuxie::runtime::core::CoreHandle,
 ) -> Result<Option<([f32; 6], [f32; 4])>, NuxStatus> {
@@ -321,158 +335,166 @@ pub unsafe extern "C" fn nux_player_text_input_geometry(
             return write_caller_struct(out_geometry, &value, NUX_TEXT_INPUT_GEOMETRY_MIN_SIZE)
                 .map_or_else(|status| status, |()| NuxStatus::Ok);
         }
-        semantic_snapshot::with_presented_field_property(
-            player,
-            snapshot,
-            node_id,
-            name,
-            false,
-            |occurrence, input| {
-                use nuxie::runtime::{
-                    math::vec2d::Vec2D, semantic::semantic_provider::root_transform_point,
-                    text::text_input::TextInput,
-                };
-                let Some((mut value, mut world, artboard)) = input
-                    .with_downcast_mut::<TextInput, _>(|input| {
-                        let world = input.base.world_transform();
-                        let artboard = input.base.artboard_handle();
-                        let bounds = input.local_bounds();
-                        let baseline = input
-                            .raw_text_input()
-                            .shape()
-                            .ordered_lines()
-                            .first()
-                            .map(|line| line.y());
-                        (
-                            NuxTextInputGeometry {
-                                struct_size: std::mem::size_of::<NuxTextInputGeometry>() as u32,
-                                render_revision: occurrence.render_revision.get(),
-                                min_x: bounds.min_x,
-                                min_y: bounds.min_y,
-                                max_x: bounds.max_x,
-                                max_y: bounds.max_y,
-                                has_first_baseline: u32::from(baseline.is_some()),
-                                first_baseline: baseline.unwrap_or(0.0),
-                                obscured: u32::from(input.base.obscured()),
-                                multiline: u32::from(input.base.multiline()),
-                                ..Default::default()
-                            },
-                            world,
-                            artboard,
-                        )
-                    })
-                else {
-                    return NuxStatus::NotFound;
-                };
-                let Some(artboard) = artboard else {
-                    return NuxStatus::NotFound;
-                };
-                let scroll_layout = input_content_scroll(input).and_then(|scroll| {
-                    scroll.with(|value| {
-                        let scroll = value.as_scroll_constraint()?;
-                        Some((
-                            scroll.content_handle()?,
-                            scroll.viewport_handle()?,
-                            scroll.clamped_offset_x() * scroll.base.strength(),
-                            scroll.clamped_offset_y() * scroll.base.strength(),
-                        ))
-                    })?
-                });
-                let layout = if let Some((content, viewport, x, y)) = scroll_layout {
-                    let Some(transform) = content
-                        .with(|value| {
-                            value
-                                .as_transform_component()
-                                .map(|value| value.world_transform())
+        #[cfg(feature = "legacy-runtime")]
+        {
+            semantic_snapshot::with_presented_field_property(
+                player,
+                snapshot,
+                node_id,
+                name,
+                false,
+                |occurrence, input| {
+                    use nuxie::runtime::{
+                        math::vec2d::Vec2D, semantic::semantic_provider::root_transform_point,
+                        text::text_input::TextInput,
+                    };
+                    let Some((mut value, mut world, artboard)) = input
+                        .with_downcast_mut::<TextInput, _>(|input| {
+                            let world = input.base.world_transform();
+                            let artboard = input.base.artboard_handle();
+                            let bounds = input.local_bounds();
+                            let baseline = input
+                                .raw_text_input()
+                                .shape()
+                                .ordered_lines()
+                                .first()
+                                .map(|line| line.y());
+                            (
+                                NuxTextInputGeometry {
+                                    struct_size: std::mem::size_of::<NuxTextInputGeometry>() as u32,
+                                    render_revision: occurrence.render_revision.get(),
+                                    min_x: bounds.min_x,
+                                    min_y: bounds.min_y,
+                                    max_x: bounds.max_x,
+                                    max_y: bounds.max_y,
+                                    has_first_baseline: u32::from(baseline.is_some()),
+                                    first_baseline: baseline.unwrap_or(0.0),
+                                    obscured: u32::from(input.base.obscured()),
+                                    multiline: u32::from(input.base.multiline()),
+                                    ..Default::default()
+                                },
+                                world,
+                                artboard,
+                            )
                         })
-                        .flatten()
                     else {
                         return NuxStatus::NotFound;
                     };
-                    let delta = transform * Vec2D::new(x, y) - transform * Vec2D::new(0.0, 0.0);
-                    // Preserve all authored rotation/scale and nested placement.
-                    world[4] -= delta.x;
-                    world[5] -= delta.y;
-                    Ok(viewport.with_downcast::<LayoutComponent, _>(|layout| {
-                        let bounds = layout.local_bounds();
-                        (
-                            *layout.shape_world_transform().values(),
-                            [bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y],
-                        )
-                    }))
-                } else {
-                    nearest_layout_geometry(input)
-                };
-                let points = [
-                    Vec2D::new(0.0, 0.0),
-                    Vec2D::new(1.0, 0.0),
-                    Vec2D::new(0.0, 1.0),
-                ]
-                .map(|point| root_transform_point(&artboard, world * point));
-                let [Some(origin), Some(x), Some(y)] = points else {
-                    return NuxStatus::NotFound;
-                };
-                value.world_transform = [
-                    x.x - origin.x,
-                    x.y - origin.y,
-                    y.x - origin.x,
-                    y.y - origin.y,
-                    origin.x,
-                    origin.y,
-                ];
-                match layout {
-                    Ok(Some((transform, bounds))) => {
-                        let [a, b, c, d, tx, ty] = transform;
-                        let points = [(tx, ty), (tx + a, ty + b), (tx + c, ty + d)]
-                            .map(|(x, y)| root_transform_point(&artboard, Vec2D::new(x, y)));
-                        let [Some(origin), Some(x), Some(y)] = points else {
+                    let Some(artboard) = artboard else {
+                        return NuxStatus::NotFound;
+                    };
+                    let scroll_layout = input_content_scroll(input).and_then(|scroll| {
+                        scroll.with(|value| {
+                            let scroll = value.as_scroll_constraint()?;
+                            Some((
+                                scroll.content_handle()?,
+                                scroll.viewport_handle()?,
+                                scroll.clamped_offset_x() * scroll.base.strength(),
+                                scroll.clamped_offset_y() * scroll.base.strength(),
+                            ))
+                        })?
+                    });
+                    let layout = if let Some((content, viewport, x, y)) = scroll_layout {
+                        let Some(transform) = content
+                            .with(|value| {
+                                value
+                                    .as_transform_component()
+                                    .map(|value| value.world_transform())
+                            })
+                            .flatten()
+                        else {
                             return NuxStatus::NotFound;
                         };
-                        value.has_layout_ancestor = 1;
-                        value.layout_ancestor_transform = [
-                            x.x - origin.x,
-                            x.y - origin.y,
-                            y.x - origin.x,
-                            y.y - origin.y,
-                            origin.x,
-                            origin.y,
-                        ];
-                        [
-                            value.layout_ancestor_min_x,
-                            value.layout_ancestor_min_y,
-                            value.layout_ancestor_max_x,
-                            value.layout_ancestor_max_y,
-                        ] = bounds;
+                        let delta = transform * Vec2D::new(x, y) - transform * Vec2D::new(0.0, 0.0);
+                        // Preserve all authored rotation/scale and nested placement.
+                        world[4] -= delta.x;
+                        world[5] -= delta.y;
+                        Ok(viewport.with_downcast::<LayoutComponent, _>(|layout| {
+                            let bounds = layout.local_bounds();
+                            (
+                                *layout.shape_world_transform().values(),
+                                [bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y],
+                            )
+                        }))
+                    } else {
+                        nearest_layout_geometry(input)
+                    };
+                    let points = [
+                        Vec2D::new(0.0, 0.0),
+                        Vec2D::new(1.0, 0.0),
+                        Vec2D::new(0.0, 1.0),
+                    ]
+                    .map(|point| root_transform_point(&artboard, world * point));
+                    let [Some(origin), Some(x), Some(y)] = points else {
+                        return NuxStatus::NotFound;
+                    };
+                    value.world_transform = [
+                        x.x - origin.x,
+                        x.y - origin.y,
+                        y.x - origin.x,
+                        y.y - origin.y,
+                        origin.x,
+                        origin.y,
+                    ];
+                    match layout {
+                        Ok(Some((transform, bounds))) => {
+                            let [a, b, c, d, tx, ty] = transform;
+                            let points = [(tx, ty), (tx + a, ty + b), (tx + c, ty + d)]
+                                .map(|(x, y)| root_transform_point(&artboard, Vec2D::new(x, y)));
+                            let [Some(origin), Some(x), Some(y)] = points else {
+                                return NuxStatus::NotFound;
+                            };
+                            value.has_layout_ancestor = 1;
+                            value.layout_ancestor_transform = [
+                                x.x - origin.x,
+                                x.y - origin.y,
+                                y.x - origin.x,
+                                y.y - origin.y,
+                                origin.x,
+                                origin.y,
+                            ];
+                            [
+                                value.layout_ancestor_min_x,
+                                value.layout_ancestor_min_y,
+                                value.layout_ancestor_max_x,
+                                value.layout_ancestor_max_y,
+                            ] = bounds;
+                        }
+                        Ok(None) => {}
+                        Err(status) => return status,
                     }
-                    Ok(None) => {}
-                    Err(status) => return status,
-                }
-                if !value
-                    .world_transform
-                    .iter()
-                    .chain(&value.layout_ancestor_transform)
-                    .chain(
-                        [
-                            value.min_x,
-                            value.min_y,
-                            value.max_x,
-                            value.max_y,
-                            value.first_baseline,
-                            value.layout_ancestor_min_x,
-                            value.layout_ancestor_min_y,
-                            value.layout_ancestor_max_x,
-                            value.layout_ancestor_max_y,
-                        ]
-                        .iter(),
-                    )
-                    .all(|value| value.is_finite())
-                {
-                    return NuxStatus::RuntimeError;
-                }
-                write_caller_struct(out_geometry, &value, NUX_TEXT_INPUT_GEOMETRY_MIN_SIZE)
-                    .map_or_else(|status| status, |()| NuxStatus::Ok)
-            },
-        )
+                    if !value
+                        .world_transform
+                        .iter()
+                        .chain(&value.layout_ancestor_transform)
+                        .chain(
+                            [
+                                value.min_x,
+                                value.min_y,
+                                value.max_x,
+                                value.max_y,
+                                value.first_baseline,
+                                value.layout_ancestor_min_x,
+                                value.layout_ancestor_min_y,
+                                value.layout_ancestor_max_x,
+                                value.layout_ancestor_max_y,
+                            ]
+                            .iter(),
+                        )
+                        .all(|value| value.is_finite())
+                    {
+                        return NuxStatus::RuntimeError;
+                    }
+                    write_caller_struct(out_geometry, &value, NUX_TEXT_INPUT_GEOMETRY_MIN_SIZE)
+                        .map_or_else(|status| status, |()| NuxStatus::Ok)
+                },
+            )
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (node_id, name, out_geometry);
+            semantic_snapshot::nux_player_validate_semantic_snapshot(player, snapshot)
+        }
     })
 }
 
@@ -565,67 +587,74 @@ pub unsafe extern "C" fn nux_player_text_run_geometry(
             }
             .map_or_else(|status| status, |()| NuxStatus::Ok);
         }
-        let owner = match data_binding::root_text_owner(&player.artboard, &name) {
-            Ok(owner) => owner,
-            Err(status) => return status,
-        };
-        let Some(mut value) = owner.with_downcast::<Text, _>(|text| {
-            let world = text.base.world_transform();
-            let content = world * text.internal_transform();
-            let bounds = text.local_bounds();
-            let first_baseline = text.first_baseline();
-            NuxTextRunGeometry {
-                struct_size: std::mem::size_of::<NuxTextRunGeometry>() as u32,
-                render_revision: step.scheduling.render_revision,
-                world_transform: *world.values(),
-                content_transform: *content.values(),
-                min_x: bounds.min_x,
-                min_y: bounds.min_y,
-                max_x: bounds.max_x,
-                max_y: bounds.max_y,
-                has_first_baseline: u32::from(first_baseline.is_some()),
-                first_baseline: first_baseline.unwrap_or(0.0),
-                ..Default::default()
-            }
-        }) else {
-            return NuxStatus::NotFound;
-        };
-        match nearest_layout_geometry(&owner) {
-            Ok(Some((transform, bounds))) => {
-                value.has_layout_ancestor = 1;
-                value.layout_ancestor_transform = transform;
-                [
-                    value.layout_ancestor_min_x,
-                    value.layout_ancestor_min_y,
-                    value.layout_ancestor_max_x,
-                    value.layout_ancestor_max_y,
-                ] = bounds;
-            }
-            Ok(None) => {}
-            Err(status) => return status,
-        }
-        if !value
-            .world_transform
-            .iter()
-            .chain(&value.content_transform)
-            .chain([value.min_x, value.min_y, value.max_x, value.max_y].iter())
-            .chain(std::iter::once(&value.first_baseline))
-            .chain(&value.layout_ancestor_transform)
-            .chain(
-                [
-                    value.layout_ancestor_min_x,
-                    value.layout_ancestor_min_y,
-                    value.layout_ancestor_max_x,
-                    value.layout_ancestor_max_y,
-                ]
-                .iter(),
-            )
-            .all(|number| number.is_finite())
+        #[cfg(feature = "legacy-runtime")]
         {
-            return NuxStatus::RuntimeError;
+            let owner = match data_binding::root_text_owner(&player.artboard, &name) {
+                Ok(owner) => owner,
+                Err(status) => return status,
+            };
+            let Some(mut value) = owner.with_downcast::<Text, _>(|text| {
+                let world = text.base.world_transform();
+                let content = world * text.internal_transform();
+                let bounds = text.local_bounds();
+                let first_baseline = text.first_baseline();
+                NuxTextRunGeometry {
+                    struct_size: std::mem::size_of::<NuxTextRunGeometry>() as u32,
+                    render_revision: step.scheduling.render_revision,
+                    world_transform: *world.values(),
+                    content_transform: *content.values(),
+                    min_x: bounds.min_x,
+                    min_y: bounds.min_y,
+                    max_x: bounds.max_x,
+                    max_y: bounds.max_y,
+                    has_first_baseline: u32::from(first_baseline.is_some()),
+                    first_baseline: first_baseline.unwrap_or(0.0),
+                    ..Default::default()
+                }
+            }) else {
+                return NuxStatus::NotFound;
+            };
+            match nearest_layout_geometry(&owner) {
+                Ok(Some((transform, bounds))) => {
+                    value.has_layout_ancestor = 1;
+                    value.layout_ancestor_transform = transform;
+                    [
+                        value.layout_ancestor_min_x,
+                        value.layout_ancestor_min_y,
+                        value.layout_ancestor_max_x,
+                        value.layout_ancestor_max_y,
+                    ] = bounds;
+                }
+                Ok(None) => {}
+                Err(status) => return status,
+            }
+            if !value
+                .world_transform
+                .iter()
+                .chain(&value.content_transform)
+                .chain([value.min_x, value.min_y, value.max_x, value.max_y].iter())
+                .chain(std::iter::once(&value.first_baseline))
+                .chain(&value.layout_ancestor_transform)
+                .chain(
+                    [
+                        value.layout_ancestor_min_x,
+                        value.layout_ancestor_min_y,
+                        value.layout_ancestor_max_x,
+                        value.layout_ancestor_max_y,
+                    ]
+                    .iter(),
+                )
+                .all(|number| number.is_finite())
+            {
+                return NuxStatus::RuntimeError;
+            }
+            unsafe { write_caller_struct(out_geometry, &value, NUX_TEXT_RUN_GEOMETRY_MIN_SIZE) }
+                .map_or_else(|status| status, |()| NuxStatus::Ok)
         }
-        unsafe { write_caller_struct(out_geometry, &value, NUX_TEXT_RUN_GEOMETRY_MIN_SIZE) }
-            .map_or_else(|status| status, |()| NuxStatus::Ok)
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
+        }
     })
 }
 

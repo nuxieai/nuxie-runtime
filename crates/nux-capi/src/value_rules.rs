@@ -69,6 +69,7 @@ impl Default for NuxValueRuleReportView {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn copied(view: NuxStringView, bytes: &mut usize) -> Result<String, NuxStatus> {
     *bytes = bytes
         .checked_add(view.len)
@@ -79,6 +80,7 @@ fn copied(view: NuxStringView, bytes: &mut usize) -> Result<String, NuxStatus> {
     with_utf8_view(view, str::to_owned)
 }
 
+#[cfg(feature = "legacy-runtime")]
 unsafe fn rule(
     entry: &NuxValueRule,
     bytes: &mut usize,
@@ -222,15 +224,6 @@ pub unsafe extern "C" fn nux_file_set_value_rules_with_result(
     // Installation publishes only a diagnostic, with no new file handle.
     let no_file_out = ptr::null_mut::<*mut NuxFile>();
     ffi_guard_with_handle_result(no_file_out, out_result, HandleKind::File, || {
-        let install_error = |error: nuxie::RuntimeValuePolicyError| {
-            if let nuxie::RuntimeValuePolicyError::InvalidPattern { code } = &error
-                && !out_result.is_null()
-            {
-                publish_result(out_result, NuxStatus::InvalidArgument, "invalid pattern");
-                unsafe { (**out_result).code = bounded_diagnostic_bytes(code) };
-            }
-            value_policy::status(error)
-        };
         let _call = match enter_handle(file, HandleKind::File) {
             Ok(guard) => guard,
             Err(status) => return status,
@@ -244,42 +237,64 @@ pub unsafe extern "C" fn nux_file_set_value_rules_with_result(
         if count != 0 && entries.is_null() {
             return NuxStatus::NullArgument;
         }
-        let entries = if count == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(entries, count) }
-        };
-        let mut bytes = count.saturating_mul(std::mem::size_of::<NuxValueRule>());
-        let owned = match entries
-            .iter()
-            .map(|entry| unsafe { rule(entry, &mut bytes) })
-            .collect::<Result<Vec<_>, _>>()
+        #[cfg(feature = "legacy-runtime")]
         {
-            Ok(owned) => owned,
-            Err(status) => return status,
-        };
-        let Ok(mut slot) = file.view_model_catalog.value_policy.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        if let Some(policy) = slot.as_mut() {
-            return policy
-                .set_rules(&owned)
-                .map_or_else(install_error, |()| NuxStatus::Ok);
-        }
-        let Ok(legacy_file) = file.legacy_file() else {
-            return NuxStatus::InvalidArgument;
-        };
-        let mut policy = nuxie::RuntimeValuePolicy::new(legacy_file.clone());
-        match policy.set_rules(&owned) {
-            Ok(()) => {
-                *slot = Some(policy);
-                NuxStatus::Ok
+            let install_error = |error: nuxie::RuntimeValuePolicyError| {
+                if let nuxie::RuntimeValuePolicyError::InvalidPattern { code } = &error
+                    && !out_result.is_null()
+                {
+                    publish_result(out_result, NuxStatus::InvalidArgument, "invalid pattern");
+                    unsafe { (**out_result).code = bounded_diagnostic_bytes(code) };
+                }
+                value_policy::status(error)
+            };
+            let entries = if count == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(entries, count) }
+            };
+            let mut bytes = count.saturating_mul(std::mem::size_of::<NuxValueRule>());
+            let owned = match entries
+                .iter()
+                .map(|entry| unsafe { rule(entry, &mut bytes) })
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(owned) => owned,
+                Err(status) => return status,
+            };
+            let Ok(mut slot) = file.view_model_catalog.value_policy.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            if let Some(policy) = slot.as_mut() {
+                return policy
+                    .set_rules(&owned)
+                    .map_or_else(install_error, |()| NuxStatus::Ok);
             }
-            Err(error) => install_error(error),
+            let Ok(legacy_file) = file.legacy_file() else {
+                return NuxStatus::InvalidArgument;
+            };
+            let mut policy = nuxie::RuntimeValuePolicy::new(legacy_file.clone());
+            match policy.set_rules(&owned) {
+                Ok(()) => {
+                    *slot = Some(policy);
+                    NuxStatus::Ok
+                }
+                Err(error) => install_error(error),
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (file, entries, out_result);
+            if count == 0 {
+                NuxStatus::Ok
+            } else {
+                NuxStatus::InvalidArgument
+            }
         }
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(super) unsafe fn report_view(
     report: &nuxie::RuntimeValueRuleReport,
     origin: u32,
@@ -330,10 +345,18 @@ pub unsafe extern "C" fn nux_player_step_result_rule_report(
         if result.status != NuxStatus::Ok {
             return result.status;
         }
-        let Some(report) = result.rule_reports.get(index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe { report_view(report, NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME, 0, out) }
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(report) = result.rule_reports.get(index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe { report_view(report, NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME, 0, out) }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (index, out);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -365,16 +388,24 @@ pub unsafe extern "C" fn nux_player_step_result_rule_report_list_item(
         if result.status != NuxStatus::Ok {
             return result.status;
         }
-        let Some(report) = result.rule_reports.get(report_index) else {
-            return NuxStatus::NotFound;
-        };
-        let RuntimeViewModelChangeValue::List(items) = &report.attempted else {
-            return NuxStatus::InvalidArgument;
-        };
-        let Some(identity) = items.get(item_index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe { *out_identity = *identity };
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(report) = result.rule_reports.get(report_index) else {
+                return NuxStatus::NotFound;
+            };
+            let RuntimeViewModelChangeValue::List(items) = &report.attempted else {
+                return NuxStatus::InvalidArgument;
+            };
+            let Some(identity) = items.get(item_index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe { *out_identity = *identity };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (report_index, item_index);
+            NuxStatus::NotFound
+        }
     })
 }

@@ -34,10 +34,17 @@ fn shader_error(error: ShaderAssetError) -> Error {
 }
 
 /// Backend target selection over the actual translated ShaderAsset owner.
+#[cfg(feature = "legacy-runtime")]
 pub(crate) struct ShaderAsset {
     asset: nuxie_runtime::mechanical_port::source::core::CoreHandle,
     _standalone_arena: Option<nuxie_runtime::mechanical_port::source::core::CoreArena>,
 }
+#[cfg(not(feature = "legacy-runtime"))]
+#[derive(Debug)]
+pub(crate) struct ShaderAsset {
+    encoded_payload: Vec<u8>,
+}
+#[cfg(feature = "legacy-runtime")]
 impl std::fmt::Debug for ShaderAsset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShaderAsset")
@@ -45,11 +52,31 @@ impl std::fmt::Debug for ShaderAsset {
             .finish_non_exhaustive()
     }
 }
+#[cfg(feature = "legacy-runtime")]
 type NativeShaderAsset = nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset;
 impl ShaderAsset {
+    #[cfg(feature = "legacy-runtime")]
     pub(crate) fn native_handle(&self) -> nuxie_runtime::source::core::CoreHandle {
         self.asset.clone()
     }
+    #[cfg(not(feature = "legacy-runtime"))]
+    pub(crate) fn decode(name: &str, payload: &[u8]) -> Result<Self> {
+        if payload.is_empty() {
+            return Err(Error::runtime(format!(
+                "ShaderAsset '{name}' neutral decode failed"
+            )));
+        }
+        if payload.len() > MAX_RSTB_BYTES {
+            return Err(Error::runtime("ShaderAsset exceeds the host byte limit"));
+        }
+        let _ = nuxie_render_api::shader_asset::RstbIndex::parse(payload).map_err(|err| {
+            Error::runtime(format!("ShaderAsset '{name}' neutral decode failed: {err}"))
+        })?;
+        Ok(Self {
+            encoded_payload: payload.to_vec(),
+        })
+    }
+    #[cfg(feature = "legacy-runtime")]
     pub(crate) fn decode(name: &str, payload: &[u8]) -> Result<Self> {
         use nuxie_runtime::mechanical_port::source::{
             core::CoreArena, factory::RuntimeFactoryHandle,
@@ -72,6 +99,7 @@ impl ShaderAsset {
         result._standalone_arena = Some(arena);
         Ok(result)
     }
+    #[cfg(feature = "legacy-runtime")]
     pub(crate) fn from_native(
         asset: nuxie_runtime::mechanical_port::source::core::CoreHandle,
     ) -> Result<Self> {
@@ -105,6 +133,19 @@ impl ShaderAsset {
             _standalone_arena: None,
         })
     }
+    fn asset_id(&self) -> Result<u32> {
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| asset.base.asset_id())
+                .ok_or_else(|| Error::runtime("missing native ShaderAsset"))
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            Ok(0)
+        }
+    }
+
     pub(crate) fn decode_webgpu(&self, name: &str) -> Result<GpuCanvasShader> {
         let wgsl = self.variant(WGSL_SOURCE_TARGET).ok_or_else(|| {
             Error::runtime(format!(
@@ -120,9 +161,7 @@ impl ShaderAsset {
             name,
             &wgsl,
             &binding_map,
-            self.asset
-                .with_downcast::<NativeShaderAsset, _>(|asset| asset.base.asset_id())
-                .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?,
+            self.asset_id()?,
             self.texture_sampler_pairs(),
             self.entry_bindings()?,
         )
@@ -161,10 +200,7 @@ impl ShaderAsset {
             entry_binding_bytes: self.entry_bindings()?,
             vertex_gl_fixup_bytes: std::sync::Arc::from(vertex_fixup),
             fragment_gl_fixup_bytes: std::sync::Arc::from(fragment_fixup),
-            shader_asset_id: self
-                .asset
-                .with_downcast::<NativeShaderAsset, _>(|asset| asset.base.asset_id())
-                .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?,
+            shader_asset_id: self.asset_id()?,
             texture_sampler_pairs: self.texture_sampler_pairs(),
         })
     }
@@ -228,12 +264,15 @@ impl ShaderAsset {
                 "ShaderAsset '{name}' has no verified provenance for Android WGSL"
             ))
         })?;
+        #[cfg(feature = "legacy-runtime")]
         let authorized = self
             .asset
             .with_downcast::<NativeShaderAsset, _>(|asset| {
                 provenance.authorizes_artifact(asset.encoded_payload())
             })
             .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?;
+        #[cfg(not(feature = "legacy-runtime"))]
+        let authorized = provenance.authorizes_artifact(&self.encoded_payload);
         if !authorized {
             return Err(Error::runtime(format!(
                 "ShaderAsset '{name}' Android WGSL provenance does not authorize this artifact"
@@ -255,17 +294,25 @@ impl ShaderAsset {
                 "ShaderAsset '{name}' has no verified provenance for Vulkan SPIR-V"
             ))
         })?;
-        self.asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| {
-                GpuCanvasVulkanSpirVShader::decode(
-                    name,
-                    asset.encoded_payload(),
-                    provenance,
-                    asset.base.asset_id(),
-                )
-            })
-            .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?
-            .map_err(shader_error)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| {
+                    GpuCanvasVulkanSpirVShader::decode(
+                        name,
+                        asset.encoded_payload(),
+                        provenance,
+                        asset.base.asset_id(),
+                    )
+                })
+                .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?
+                .map_err(shader_error)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            GpuCanvasVulkanSpirVShader::decode(name, &self.encoded_payload, provenance, 0)
+                .map_err(shader_error)
+        }
     }
 
     #[cfg(any(feature = "apple-authored-msl", test))]
@@ -279,63 +326,110 @@ impl ShaderAsset {
                 "ShaderAsset '{name}' has no verified provenance for Apple Metal"
             ))
         })?;
-        self.asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| {
-                GpuCanvasAppleMetalShader::decode(
-                    name,
-                    asset.encoded_payload(),
-                    provenance,
-                    asset.base.asset_id(),
-                )
-            })
-            .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?
-            .map_err(shader_error)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| {
+                    GpuCanvasAppleMetalShader::decode(
+                        name,
+                        asset.encoded_payload(),
+                        provenance,
+                        asset.base.asset_id(),
+                    )
+                })
+                .ok_or_else(|| Error::runtime("missing native ShaderAsset"))?
+                .map_err(shader_error)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            GpuCanvasAppleMetalShader::decode(name, &self.encoded_payload, provenance, 0)
+                .map_err(shader_error)
+        }
     }
 
     /// The supplemental reflection section of the envelope, as the render
     /// API reads it.
     #[cfg(test)]
     fn supplemental_reflection(&self) -> Option<Vec<u8>> {
-        self.asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| {
-                nuxie_render_api::shader_asset::RstbIndex::parse(asset.encoded_payload())
-                    .ok()?
-                    .supplemental_reflection()
-                    .map(<[u8]>::to_vec)
-            })
-            .flatten()
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| {
+                    nuxie_render_api::shader_asset::RstbIndex::parse(asset.encoded_payload())
+                        .ok()?
+                        .supplemental_reflection()
+                        .map(<[u8]>::to_vec)
+                })
+                .flatten()
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            nuxie_render_api::shader_asset::RstbIndex::parse(&self.encoded_payload)
+                .ok()?
+                .supplemental_reflection()
+                .map(<[u8]>::to_vec)
+        }
     }
 
     fn variant(&self, target: u8) -> Option<Vec<u8>> {
-        self.asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| {
-                let bytes = asset.find_shader(target);
-                (!bytes.is_empty()).then(|| bytes.to_vec())
-            })
-            .flatten()
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| {
+                    let bytes = asset.find_shader(target);
+                    (!bytes.is_empty()).then(|| bytes.to_vec())
+                })
+                .flatten()
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            nuxie_render_api::shader_asset::RstbIndex::parse(&self.encoded_payload)
+                .ok()?
+                .variant(target)
+                .filter(|b| !b.is_empty())
+                .map(<[u8]>::to_vec)
+        }
     }
     fn entry_bindings(&self) -> Result<std::sync::Arc<[u8]>> {
-        self.asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| {
-                std::sync::Arc::from(asset.entry_bindings())
-            })
-            .ok_or_else(|| Error::runtime("missing native ShaderAsset"))
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| {
+                    std::sync::Arc::from(asset.entry_bindings())
+                })
+                .ok_or_else(|| Error::runtime("missing native ShaderAsset"))
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let index = nuxie_render_api::shader_asset::RstbIndex::parse(&self.encoded_payload)
+                .map_err(shader_error)?;
+            Ok(std::sync::Arc::from(index.entry_bindings()))
+        }
     }
     fn texture_sampler_pairs(&self) -> Vec<GpuCanvasShaderTextureSamplerPair> {
-        self.asset
-            .with_downcast::<NativeShaderAsset, _>(|asset| {
-                asset
-                    .texture_sampler_pairs()
-                    .iter()
-                    .map(|pair| GpuCanvasShaderTextureSamplerPair {
-                        texture_group: pair.tex_group,
-                        texture_binding: pair.tex_binding,
-                        sampler_group: pair.samp_group,
-                        sampler_binding: pair.samp_binding,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.asset
+                .with_downcast::<NativeShaderAsset, _>(|asset| {
+                    asset
+                        .texture_sampler_pairs()
+                        .iter()
+                        .map(|pair| GpuCanvasShaderTextureSamplerPair {
+                            texture_group: pair.tex_group,
+                            texture_binding: pair.tex_binding,
+                            sampler_group: pair.samp_group,
+                            sampler_binding: pair.samp_binding,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            nuxie_render_api::shader_asset::RstbIndex::parse(&self.encoded_payload)
+                .map(|index| index.texture_sampler_pairs().to_vec())
+                .unwrap_or_default()
+        }
     }
 }
 
@@ -343,6 +437,7 @@ impl ShaderAsset {
 /// entry container parses and before the first module is created. Parse the
 /// original variant here, not the host's filtered entry list, so per-entry
 /// targets also report entries that do not produce vertex/fragment modules.
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn observe_shader_asset_modules(
     asset: &nuxie_runtime::source::core::CoreHandle,
     profile: GpuCanvasShaderProfile,

@@ -2,7 +2,9 @@
 
 use super::player_driver::read_scene_object;
 use super::*;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::page_player::scene_object_handle;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::runtime::semantic::{
     semantic_data::SemanticData,
     semantic_manager::{RuntimeSemanticManagerHandle, SemanticManager},
@@ -13,10 +15,54 @@ use nuxie::runtime::semantic::{
     semantic_state::SemanticState,
 };
 
+#[cfg(not(feature = "legacy-runtime"))]
+#[derive(Clone, Debug)]
+struct SemanticsDiffNode {
+    id: u32,
+    role: u32,
+    parent_id: i32,
+    sibling_index: u32,
+    state_flags: u32,
+    trait_flags: u32,
+    heading_level: u32,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    label: String,
+    hint: String,
+    value: String,
+}
+
+#[cfg(not(feature = "legacy-runtime"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollBounds {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+#[cfg(not(feature = "legacy-runtime"))]
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollRegion {
+    bounds: ScrollBounds,
+    can_scroll: u32,
+    parent: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    range_x: f32,
+    range_y: f32,
+}
+
+#[cfg(not(feature = "legacy-runtime"))]
+const SEMANTIC_STATE_OBSCURED: u32 = 1 << 7;
+
 const MAX_NODES: usize = 16_384;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Property used by either supported editable endpoint, not by a display run.
+#[cfg(feature = "legacy-runtime")]
 fn editable_string_key(object: &nuxie::runtime::core::CoreHandle) -> Option<i32> {
     use nuxie::runtime::{
         core::CoreType,
@@ -38,6 +84,7 @@ fn editable_string_key(object: &nuxie::runtime::core::CoreHandle) -> Option<i32>
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn is_within_field(
     input: &nuxie::runtime::core::CoreHandle,
     field: &nuxie::runtime::core::CoreHandle,
@@ -64,6 +111,7 @@ fn is_within_field(
 
 /// Resolve an editable value in the field's own occurrence.
 /// The caller must first validate its presented snapshot and field node id.
+#[cfg(feature = "legacy-runtime")]
 fn field_string_property(
     node: &SemanticNodeRef,
     name: &str,
@@ -127,6 +175,7 @@ fn field_string_property(
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn field_data(node: &SemanticNodeRef) -> Result<nuxie::runtime::core::CoreHandle, NuxStatus> {
     let manager = node.borrow().manager().ok_or(NuxStatus::NotFound)?;
     let mut current = Some(node.clone());
@@ -151,6 +200,7 @@ fn field_data(node: &SemanticNodeRef) -> Result<nuxie::runtime::core::CoreHandle
         .ok_or(NuxStatus::NotFound)
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn eligible_data(node: &SemanticNodeRef) -> Result<nuxie::runtime::core::CoreHandle, NuxStatus> {
     if !SemanticNode::is_action_eligible(node) {
         return Err(NuxStatus::NotFound);
@@ -161,6 +211,7 @@ fn eligible_data(node: &SemanticNodeRef) -> Result<nuxie::runtime::core::CoreHan
         .ok_or(NuxStatus::NotFound)
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(super) unsafe fn with_presented_field_property(
     player: *const NuxPlayer,
     snapshot: *const NuxSemanticSnapshot,
@@ -239,62 +290,76 @@ pub unsafe extern "C" fn nux_player_field_view_model_instance(
             return NuxStatus::NullArgument;
         }
         unsafe { *out_instance = ptr::null_mut() };
-        unsafe {
-            with_presented_field_property(
-                player,
-                snapshot,
-                node_id,
-                name,
-                false,
-                |occurrence, property| {
-                    use nuxie::runtime::{
-                        artboard::Artboard, data_bind::data_context::DataContext,
-                    };
-                    let owner = property
-                        .with(|property| {
-                            property
-                                .as_component()
-                                .and_then(|component| component.artboard_handle())
-                        })
-                        .flatten()
-                        .and_then(|artboard| {
-                            artboard
-                                .with_downcast::<Artboard, _>(|artboard| {
-                                    artboard.data_context().and_then(|context| {
-                                        context.with_context(DataContext::main_view_model_instance)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            unsafe {
+                with_presented_field_property(
+                    player,
+                    snapshot,
+                    node_id,
+                    name,
+                    false,
+                    |occurrence, property| {
+                        use nuxie::runtime::{
+                            artboard::Artboard, data_bind::data_context::DataContext,
+                        };
+                        let owner = property
+                            .with(|property| {
+                                property
+                                    .as_component()
+                                    .and_then(|component| component.artboard_handle())
+                            })
+                            .flatten()
+                            .and_then(|artboard| {
+                                artboard
+                                    .with_downcast::<Artboard, _>(|artboard| {
+                                        artboard.data_context().and_then(|context| {
+                                            context
+                                                .with_context(DataContext::main_view_model_instance)
+                                        })
                                     })
-                                })
-                                .flatten()
-                        });
-                    let Some(owner) = owner else {
-                        return NuxStatus::NotFound;
-                    };
-                    let Ok(artboard_cell) = occurrence.legacy_instance() else {
-                        return NuxStatus::NotFound;
-                    };
-                    let file = artboard_cell.borrow().native_file();
-                    let Some(owner) =
-                        RuntimeOwnedViewModelInstance::from_native(file.clone(), owner)
-                    else {
-                        return NuxStatus::NotFound;
-                    };
-                    let player = &*player;
-                    let handle = Box::into_raw(Box::new(NuxViewModelInstance {
-                        schema_index: owner.view_model_index(),
-                        identity: owner.instance_identity(),
-                        instance: RuntimeOwnedViewModelHandle::new(owner),
-                        file,
-                        view_model_catalog: Arc::clone(&player.view_model_catalog),
-                        owner_thread: player.owner_thread,
-                        file_provenance: Arc::clone(&player.file_provenance),
-                        binding_provenance: Some(Arc::clone(&player.provenance)),
-                        provenance: Arc::new(()),
-                    }));
-                    register_handle(handle, HandleKind::ViewModel, player.owner_thread);
-                    *out_instance = handle;
-                    NuxStatus::Ok
-                },
-            )
+                                    .flatten()
+                            });
+                        let Some(owner) = owner else {
+                            return NuxStatus::NotFound;
+                        };
+                        let Ok(artboard_cell) = occurrence.legacy_instance() else {
+                            return NuxStatus::NotFound;
+                        };
+                        let file = artboard_cell.borrow().native_file();
+                        let Some(owner) =
+                            RuntimeOwnedViewModelInstance::from_native(file.clone(), owner)
+                        else {
+                            return NuxStatus::NotFound;
+                        };
+                        let player = &*player;
+                        let handle = Box::into_raw(Box::new(NuxViewModelInstance {
+                            schema_index: owner.view_model_index(),
+                            identity: owner.instance_identity(),
+                            instance: RuntimeOwnedViewModelHandle::new(owner),
+                            file,
+                            view_model_catalog: Arc::clone(&player.view_model_catalog),
+                            owner_thread: player.owner_thread,
+                            file_provenance: Arc::clone(&player.file_provenance),
+                            binding_provenance: Some(Arc::clone(&player.provenance)),
+                            provenance: Arc::new(()),
+                        }));
+                        register_handle(handle, HandleKind::ViewModel, player.owner_thread);
+                        *out_instance = handle;
+                        NuxStatus::Ok
+                    },
+                )
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (node_id, name);
+            let validity = unsafe { nux_player_validate_semantic_snapshot(player, snapshot) };
+            if validity != NuxStatus::Ok {
+                validity
+            } else {
+                NuxStatus::NotFound
+            }
         }
     })
 }
@@ -328,30 +393,50 @@ pub unsafe extern "C" fn nux_player_field_string_copy(
         unsafe {
             *out_length = 0;
         }
-        unsafe {
-            with_presented_field_property(player, snapshot, node_id, name, false, |_, property| {
-                use nuxie::runtime::generated::core_registry::CoreRegistry;
-                let Some(key) = editable_string_key(property) else {
-                    return NuxStatus::NotFound;
-                };
-                let Some(value) = CoreRegistry::get_string_handle(property, key) else {
-                    return NuxStatus::NotFound;
-                };
-                if value.len() > 1024 * 1024 {
-                    return NuxStatus::LimitExceeded;
-                }
-                *out_length = value.len();
-                if buffer.is_null() && capacity == 0 {
-                    return NuxStatus::Ok;
-                }
-                if capacity < value.len() {
-                    return NuxStatus::LimitExceeded;
-                }
-                if !value.is_empty() {
-                    ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
-                }
-                NuxStatus::Ok
-            })
+        #[cfg(feature = "legacy-runtime")]
+        {
+            unsafe {
+                with_presented_field_property(
+                    player,
+                    snapshot,
+                    node_id,
+                    name,
+                    false,
+                    |_, property| {
+                        use nuxie::runtime::generated::core_registry::CoreRegistry;
+                        let Some(key) = editable_string_key(property) else {
+                            return NuxStatus::NotFound;
+                        };
+                        let Some(value) = CoreRegistry::get_string_handle(property, key) else {
+                            return NuxStatus::NotFound;
+                        };
+                        if value.len() > 1024 * 1024 {
+                            return NuxStatus::LimitExceeded;
+                        }
+                        *out_length = value.len();
+                        if buffer.is_null() && capacity == 0 {
+                            return NuxStatus::Ok;
+                        }
+                        if capacity < value.len() {
+                            return NuxStatus::LimitExceeded;
+                        }
+                        if !value.is_empty() {
+                            ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
+                        }
+                        NuxStatus::Ok
+                    },
+                )
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (node_id, name);
+            let validity = unsafe { nux_player_validate_semantic_snapshot(player, snapshot) };
+            if validity != NuxStatus::Ok {
+                validity
+            } else {
+                NuxStatus::NotFound
+            }
         }
     })
 }
@@ -375,34 +460,47 @@ pub unsafe extern "C" fn nux_player_field_string_set(
             Ok(value) => value,
             Err(status) => return status,
         };
-        unsafe {
-            with_presented_field_property(
-                player,
-                snapshot,
-                node_id,
-                name,
-                true,
-                |occurrence, property| {
-                    use nuxie::runtime::generated::core_registry::CoreRegistry;
-                    let Some(key) = editable_string_key(property) else {
-                        return NuxStatus::NotFound;
-                    };
-                    let Some(before) = CoreRegistry::get_string_handle(property, key) else {
-                        return NuxStatus::NotFound;
-                    };
-                    if before == value {
-                        return NuxStatus::Ok;
-                    }
-                    if let Err(status) = occurrence.invalidate_render() {
-                        return status;
-                    }
-                    if CoreRegistry::set_string_handle(property, key, value) {
-                        NuxStatus::Ok
-                    } else {
-                        NuxStatus::RuntimeError
-                    }
-                },
-            )
+        #[cfg(feature = "legacy-runtime")]
+        {
+            unsafe {
+                with_presented_field_property(
+                    player,
+                    snapshot,
+                    node_id,
+                    name,
+                    true,
+                    |occurrence, property| {
+                        use nuxie::runtime::generated::core_registry::CoreRegistry;
+                        let Some(key) = editable_string_key(property) else {
+                            return NuxStatus::NotFound;
+                        };
+                        let Some(before) = CoreRegistry::get_string_handle(property, key) else {
+                            return NuxStatus::NotFound;
+                        };
+                        if before == value {
+                            return NuxStatus::Ok;
+                        }
+                        if let Err(status) = occurrence.invalidate_render() {
+                            return status;
+                        }
+                        if CoreRegistry::set_string_handle(property, key, value) {
+                            NuxStatus::Ok
+                        } else {
+                            NuxStatus::RuntimeError
+                        }
+                    },
+                )
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (node_id, name, value);
+            let validity = unsafe { nux_player_validate_semantic_snapshot(player, snapshot) };
+            if validity != NuxStatus::Ok {
+                validity
+            } else {
+                NuxStatus::NotFound
+            }
         }
     })
 }
@@ -421,6 +519,7 @@ pub struct NuxSemanticSnapshot {
     regions: Vec<ScrollRegion>,
     /// Each region's scroll constraint, beside `regions`, so at most
     /// `MAX_SCROLL_REGIONS` too.
+    #[cfg(feature = "legacy-runtime")]
     region_constraints: Vec<nuxie::runtime::core::CoreHandle>,
     /// DOD scroll region handles parallel to `regions` for `DodOccurrence`.
     dod_scroll_ids: Vec<nuxie::engine::ScrollId>,
@@ -535,7 +634,17 @@ fn copy_nodes(nodes: &[SemanticsDiffNode]) -> Result<Vec<SemanticsDiffNode>, Nux
             max_y: node.max_y,
             label: node.label.clone(),
             hint: node.hint.clone(),
-            value: if node.state_flags & SemanticState::OBSCURED.0 != 0 {
+            value: if node.state_flags & {
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    SemanticState::OBSCURED.0
+                }
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    SEMANTIC_STATE_OBSCURED
+                }
+            } != 0
+            {
                 String::new()
             } else {
                 node.value.clone()
@@ -563,17 +672,24 @@ pub unsafe extern "C" fn nux_player_enable_semantics(player: *mut NuxPlayer) -> 
             dod.semantics_enabled = true;
             return NuxStatus::Ok;
         }
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let artboard = artboard_cell.borrow().native_handle();
-        if artboard.with_artboard(|artboard| artboard.semantic_manager().is_none()) {
-            artboard.build_semantic_tree(
-                Some(RuntimeSemanticManagerHandle::new(SemanticManager::new())),
-                None,
-            );
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let artboard = artboard_cell.borrow().native_handle();
+            if artboard.with_artboard(|artboard| artboard.semantic_manager().is_none()) {
+                artboard.build_semantic_tree(
+                    Some(RuntimeSemanticManagerHandle::new(SemanticManager::new())),
+                    None,
+                );
+            }
+            NuxStatus::Ok
         }
-        NuxStatus::Ok
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
+        }
     })
 }
 
@@ -671,7 +787,15 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
             let regions: Vec<ScrollRegion> = engine_regions
                 .into_iter()
                 .map(|r| ScrollRegion {
+                    #[cfg(feature = "legacy-runtime")]
                     bounds: nuxie::runtime::semantic::semantic_snapshot::Bounds {
+                        min_x: r.bounds.min_x,
+                        min_y: r.bounds.min_y,
+                        max_x: r.bounds.max_x,
+                        max_y: r.bounds.max_y,
+                    },
+                    #[cfg(not(feature = "legacy-runtime"))]
+                    bounds: ScrollBounds {
                         min_x: r.bounds.min_x,
                         min_y: r.bounds.min_y,
                         max_x: r.bounds.max_x,
@@ -693,6 +817,7 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
                 actions,
                 node_regions,
                 regions,
+                #[cfg(feature = "legacy-runtime")]
                 region_constraints: Vec::new(),
                 dod_scroll_ids,
             }));
@@ -700,97 +825,105 @@ pub unsafe extern "C" fn nux_player_semantic_snapshot(
             unsafe { *out_snapshot = snapshot };
             return NuxStatus::Ok;
         }
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let artboard = artboard_cell.borrow().native_handle();
-        let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager()) else {
-            return NuxStatus::NotFound;
-        };
-        use nuxie::runtime::semantic::semantic_provider::{
-            SemanticGeometryError, validate_semantic_geometry,
-        };
-        if let Err(error) = validate_semantic_geometry(&artboard.core_handle()) {
-            return match error {
-                SemanticGeometryError::LimitExceeded => NuxStatus::LimitExceeded,
-                SemanticGeometryError::InvalidPath => NuxStatus::RuntimeError,
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::RuntimeError;
             };
-        }
-        let captured = manager.with_semantic_manager_mut(|manager| {
-            let nodes = copy_nodes(manager.snapshot())?;
-            Ok::<_, NuxStatus>((nodes, manager.version()))
-        });
-        let (nodes, tree_version) = match captured {
-            Ok(captured) => captured,
-            Err(status) => return status,
-        };
-        let actions = nodes
-            .iter()
-            .map(|node| {
-                let Some(node) =
-                    manager.with_semantic_manager(|manager| manager.node_by_id(node.id))
-                else {
-                    return 0;
+            let artboard = artboard_cell.borrow().native_handle();
+            let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager())
+            else {
+                return NuxStatus::NotFound;
+            };
+            use nuxie::runtime::semantic::semantic_provider::{
+                SemanticGeometryError, validate_semantic_geometry,
+            };
+            if let Err(error) = validate_semantic_geometry(&artboard.core_handle()) {
+                return match error {
+                    SemanticGeometryError::LimitExceeded => NuxStatus::LimitExceeded,
+                    SemanticGeometryError::InvalidPath => NuxStatus::RuntimeError,
                 };
-                let Ok(data) = eligible_data(&node) else {
-                    return 0;
-                };
-                data.with_downcast::<SemanticData, _>(|data| {
-                    (0..3)
-                        .filter(|action| data.supports_semantic_action(*action))
-                        .fold(0u32, |mask, action| mask | (1 << action))
-                })
-                .unwrap_or(0)
-            })
-            .collect();
-        let lists_regions = match takes_pointers(player) {
-            Ok(takes) => takes,
-            Err(status) => return status,
-        };
-        let regions = if lists_regions {
-            // Past the region limit, or a viewport's clips past the geometry
-            // budget: the capture fails as a node's geometry fails it above.
-            match ScrollRegions::collect(&artboard.core_handle()) {
-                Ok(regions) => regions,
-                Err(
-                    ScrollRegionsError::TooMany
-                    | ScrollRegionsError::Geometry(SemanticGeometryError::LimitExceeded),
-                ) => return NuxStatus::LimitExceeded,
-                Err(ScrollRegionsError::Geometry(SemanticGeometryError::InvalidPath)) => {
-                    return NuxStatus::RuntimeError;
-                }
             }
-        } else {
-            ScrollRegions::default()
-        };
-        let node_regions = nodes
-            .iter()
-            .map(|node| {
-                let owner = manager
-                    .with_semantic_manager(|manager| manager.node_by_id(node.id))
-                    .and_then(|node| {
-                        let node = node.borrow();
-                        node.core_owner
-                            .clone()
-                            .or_else(|| node.boundary_artboard.clone())
-                    });
-                owner.map_or(-1, |owner| regions.region_of(&owner))
-            })
-            .collect();
-        let snapshot = Box::into_raw(Box::new(NuxSemanticSnapshot {
-            occurrence: Rc::downgrade(&player.artboard),
-            render_revision: revision,
-            tree_version,
-            nodes,
-            actions,
-            node_regions,
-            regions: regions.regions().to_vec(),
-            region_constraints: regions.constraints().to_vec(),
-            dod_scroll_ids: Vec::new(),
-        }));
-        register_handle(snapshot, HandleKind::SemanticSnapshot, player.owner_thread);
-        unsafe { *out_snapshot = snapshot };
-        NuxStatus::Ok
+            let captured = manager.with_semantic_manager_mut(|manager| {
+                let nodes = copy_nodes(manager.snapshot())?;
+                Ok::<_, NuxStatus>((nodes, manager.version()))
+            });
+            let (nodes, tree_version) = match captured {
+                Ok(captured) => captured,
+                Err(status) => return status,
+            };
+            let actions = nodes
+                .iter()
+                .map(|node| {
+                    let Some(node) =
+                        manager.with_semantic_manager(|manager| manager.node_by_id(node.id))
+                    else {
+                        return 0;
+                    };
+                    let Ok(data) = eligible_data(&node) else {
+                        return 0;
+                    };
+                    data.with_downcast::<SemanticData, _>(|data| {
+                        (0..3)
+                            .filter(|action| data.supports_semantic_action(*action))
+                            .fold(0u32, |mask, action| mask | (1 << action))
+                    })
+                    .unwrap_or(0)
+                })
+                .collect();
+            let lists_regions = match takes_pointers(player) {
+                Ok(takes) => takes,
+                Err(status) => return status,
+            };
+            let regions = if lists_regions {
+                // Past the region limit, or a viewport's clips past the geometry
+                // budget: the capture fails as a node's geometry fails it above.
+                match ScrollRegions::collect(&artboard.core_handle()) {
+                    Ok(regions) => regions,
+                    Err(
+                        ScrollRegionsError::TooMany
+                        | ScrollRegionsError::Geometry(SemanticGeometryError::LimitExceeded),
+                    ) => return NuxStatus::LimitExceeded,
+                    Err(ScrollRegionsError::Geometry(SemanticGeometryError::InvalidPath)) => {
+                        return NuxStatus::RuntimeError;
+                    }
+                }
+            } else {
+                ScrollRegions::default()
+            };
+            let node_regions = nodes
+                .iter()
+                .map(|node| {
+                    let owner = manager
+                        .with_semantic_manager(|manager| manager.node_by_id(node.id))
+                        .and_then(|node| {
+                            let node = node.borrow();
+                            node.core_owner
+                                .clone()
+                                .or_else(|| node.boundary_artboard.clone())
+                        });
+                    owner.map_or(-1, |owner| regions.region_of(&owner))
+                })
+                .collect();
+            let snapshot = Box::into_raw(Box::new(NuxSemanticSnapshot {
+                occurrence: Rc::downgrade(&player.artboard),
+                render_revision: revision,
+                tree_version,
+                nodes,
+                actions,
+                node_regions,
+                regions: regions.regions().to_vec(),
+                region_constraints: regions.constraints().to_vec(),
+                dod_scroll_ids: Vec::new(),
+            }));
+            register_handle(snapshot, HandleKind::SemanticSnapshot, player.owner_thread);
+            unsafe { *out_snapshot = snapshot };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
+        }
     })
 }
 
@@ -870,6 +1003,7 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_object(
     object: *const NuxSceneObject,
     out_node_id: *mut u32,
 ) -> NuxStatus {
+    #[cfg(feature = "legacy-runtime")]
     use nuxie::runtime::core::CoreType;
     ffi_guard(NuxStatus::RuntimeError, || {
         if out_node_id.is_null() {
@@ -911,59 +1045,66 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_object(
             unsafe { *out_node_id = id };
             return NuxStatus::Ok;
         }
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let artboard = artboard_cell.borrow();
-        let Ok(owner) = scene_object_handle(&artboard, &object) else {
-            return NuxStatus::NotFound;
-        };
-        // An object's own node is its first SemanticData child's, as a
-        // nested artboard finds the node it hangs under.
-        let Some(data) = owner
-            .with(|owner| {
-                owner.as_node().and_then(|node| {
-                    node.children()
-                        .iter()
-                        .find(|child| child.is_type_of(SemanticData::TYPE_KEY))
-                        .cloned()
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let artboard = artboard_cell.borrow();
+            let Ok(owner) = scene_object_handle(&artboard, &object) else {
+                return NuxStatus::NotFound;
+            };
+            // An object's own node is its first SemanticData child's, as a
+            // nested artboard finds the node it hangs under.
+            let Some(data) = owner
+                .with(|owner| {
+                    owner.as_node().and_then(|node| {
+                        node.children()
+                            .iter()
+                            .find(|child| child.is_type_of(SemanticData::TYPE_KEY))
+                            .cloned()
+                    })
                 })
-            })
-            .flatten()
-        else {
-            return NuxStatus::NotFound;
-        };
-        // Read, not made: a record with no node yet has none to pair.
-        let id = data
-            .with_downcast::<SemanticData, _>(SemanticData::semantic_id)
-            .unwrap_or(0);
-        let Some(manager) = artboard
-            .native_handle()
-            .with_artboard(|artboard| artboard.semantic_manager())
-        else {
-            return NuxStatus::NotFound;
-        };
-        let found = manager.with_semantic_manager(|manager| {
-            // The validation above checks the render revision, not the tree.
-            if manager.version() != snapshot.tree_version {
-                return Err(NuxStatus::HandleMismatch);
+                .flatten()
+            else {
+                return NuxStatus::NotFound;
+            };
+            // Read, not made: a record with no node yet has none to pair.
+            let id = data
+                .with_downcast::<SemanticData, _>(SemanticData::semantic_id)
+                .unwrap_or(0);
+            let Some(manager) = artboard
+                .native_handle()
+                .with_artboard(|artboard| artboard.semantic_manager())
+            else {
+                return NuxStatus::NotFound;
+            };
+            let found = manager.with_semantic_manager(|manager| {
+                // The validation above checks the render revision, not the tree.
+                if manager.version() != snapshot.tree_version {
+                    return Err(NuxStatus::HandleMismatch);
+                }
+                Ok(id != 0
+                    && snapshot.nodes.iter().any(|node| node.id == id)
+                    && manager.node_by_id(id).is_some_and(|node| {
+                        node.borrow()
+                            .semantic_data
+                            .as_ref()
+                            .is_some_and(|owned| owned.identity_key() == data.identity_key())
+                    }))
+            });
+            match found {
+                Err(status) => status,
+                Ok(false) => NuxStatus::NotFound,
+                Ok(true) => {
+                    unsafe { *out_node_id = id };
+                    NuxStatus::Ok
+                }
             }
-            Ok(id != 0
-                && snapshot.nodes.iter().any(|node| node.id == id)
-                && manager.node_by_id(id).is_some_and(|node| {
-                    node.borrow()
-                        .semantic_data
-                        .as_ref()
-                        .is_some_and(|owned| owned.identity_key() == data.identity_key())
-                }))
-        });
-        match found {
-            Err(status) => status,
-            Ok(false) => NuxStatus::NotFound,
-            Ok(true) => {
-                unsafe { *out_node_id = id };
-                NuxStatus::Ok
-            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
         }
     })
 }
@@ -1027,61 +1168,69 @@ pub unsafe extern "C" fn nux_player_semantic_node_for_text_run(
                 }
             };
         }
-        let owner = match data_binding::root_text_owner(&player.artboard, &name) {
-            Ok(owner) => owner,
-            Err(status) => return status,
-        };
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let artboard = artboard_cell.borrow().native_handle();
-        let mut owners = std::collections::HashSet::new();
-        let mut ancestor = Some(owner);
-        while let Some(owner) = ancestor {
-            if !owners.insert(owner.identity_key()) {
-                return NuxStatus::InvalidArgument;
-            }
-            ancestor = owner
-                .with(|object| {
-                    object
-                        .as_component()
-                        .and_then(|component| component.parent_handle())
-                })
-                .flatten();
-        }
-        let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager()) else {
-            return NuxStatus::NotFound;
-        };
-        let matches = manager.with_semantic_manager(|manager| {
-            if manager.version() != snapshot.tree_version {
-                return Err(NuxStatus::HandleMismatch);
-            }
-            Ok(snapshot
-                .nodes
-                .iter()
-                .filter_map(|captured| {
-                    if captured.role != NUX_SEMANTIC_ROLE_TEXT_FIELD {
-                        return None;
-                    }
-                    let node = manager.node_by_id(captured.id)?;
-                    node.borrow()
-                        .core_owner
-                        .as_ref()
-                        .is_some_and(|owner| owners.contains(&owner.identity_key()))
-                        .then_some(captured.id)
-                })
-                .collect::<Vec<_>>())
-        });
-        match matches {
-            Err(status) => status,
-            Ok(ids) if ids.len() > 1 => NuxStatus::InvalidArgument,
-            Ok(ids) => match ids.first() {
-                Some(id) => {
-                    unsafe { *out_node_id = *id };
-                    NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let owner = match data_binding::root_text_owner(&player.artboard, &name) {
+                Ok(owner) => owner,
+                Err(status) => return status,
+            };
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let artboard = artboard_cell.borrow().native_handle();
+            let mut owners = std::collections::HashSet::new();
+            let mut ancestor = Some(owner);
+            while let Some(owner) = ancestor {
+                if !owners.insert(owner.identity_key()) {
+                    return NuxStatus::InvalidArgument;
                 }
-                None => NuxStatus::NotFound,
-            },
+                ancestor = owner
+                    .with(|object| {
+                        object
+                            .as_component()
+                            .and_then(|component| component.parent_handle())
+                    })
+                    .flatten();
+            }
+            let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager())
+            else {
+                return NuxStatus::NotFound;
+            };
+            let matches = manager.with_semantic_manager(|manager| {
+                if manager.version() != snapshot.tree_version {
+                    return Err(NuxStatus::HandleMismatch);
+                }
+                Ok(snapshot
+                    .nodes
+                    .iter()
+                    .filter_map(|captured| {
+                        if captured.role != NUX_SEMANTIC_ROLE_TEXT_FIELD {
+                            return None;
+                        }
+                        let node = manager.node_by_id(captured.id)?;
+                        node.borrow()
+                            .core_owner
+                            .as_ref()
+                            .is_some_and(|owner| owners.contains(&owner.identity_key()))
+                            .then_some(captured.id)
+                    })
+                    .collect::<Vec<_>>())
+            });
+            match matches {
+                Err(status) => status,
+                Ok(ids) if ids.len() > 1 => NuxStatus::InvalidArgument,
+                Ok(ids) => match ids.first() {
+                    Some(id) => {
+                        unsafe { *out_node_id = *id };
+                        NuxStatus::Ok
+                    }
+                    None => NuxStatus::NotFound,
+                },
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
         }
     })
 }
@@ -1134,44 +1283,52 @@ pub unsafe extern "C" fn nux_player_queue_semantic_action(
                 Some(false) | None => NuxStatus::NotFound,
             };
         }
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let artboard = artboard_cell.borrow().native_handle();
-        let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager()) else {
-            return NuxStatus::NotFound;
-        };
-        let node = manager.with_semantic_manager_mut(|manager| {
-            manager.snapshot();
-            if manager.version() != snapshot.tree_version {
-                return Err(NuxStatus::HandleMismatch);
-            }
-            manager.node_by_id(node_id).ok_or(NuxStatus::NotFound)
-        });
-        let node = match node {
-            Ok(node) => node,
-            Err(status) => return status,
-        };
-        let data = match eligible_data(&node) {
-            Ok(data) => data,
-            Err(status) => return status,
-        };
-        data.with_downcast::<SemanticData, _>(|data| {
-            if !data.supports_semantic_action(action as u8) {
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
                 return NuxStatus::NotFound;
-            }
-            if let Err(status) = player.artboard.invalidate_render() {
-                return status;
-            }
-            match action {
-                0 => data.fire_semantic_tap(),
-                1 => data.fire_semantic_increase(),
-                2 => data.fire_semantic_decrease(),
-                _ => unreachable!(),
-            }
-            NuxStatus::Ok
-        })
-        .unwrap_or(NuxStatus::NotFound)
+            };
+            let artboard = artboard_cell.borrow().native_handle();
+            let Some(manager) = artboard.with_artboard(|artboard| artboard.semantic_manager())
+            else {
+                return NuxStatus::NotFound;
+            };
+            let node = manager.with_semantic_manager_mut(|manager| {
+                manager.snapshot();
+                if manager.version() != snapshot.tree_version {
+                    return Err(NuxStatus::HandleMismatch);
+                }
+                manager.node_by_id(node_id).ok_or(NuxStatus::NotFound)
+            });
+            let node = match node {
+                Ok(node) => node,
+                Err(status) => return status,
+            };
+            let data = match eligible_data(&node) {
+                Ok(data) => data,
+                Err(status) => return status,
+            };
+            data.with_downcast::<SemanticData, _>(|data| {
+                if !data.supports_semantic_action(action as u8) {
+                    return NuxStatus::NotFound;
+                }
+                if let Err(status) = player.artboard.invalidate_render() {
+                    return status;
+                }
+                match action {
+                    0 => data.fire_semantic_tap(),
+                    1 => data.fire_semantic_increase(),
+                    2 => data.fire_semantic_decrease(),
+                    _ => unreachable!(),
+                }
+                NuxStatus::Ok
+            })
+            .unwrap_or(NuxStatus::NotFound)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -1185,11 +1342,18 @@ fn takes_pointers(player: &NuxPlayer) -> Result<bool, NuxStatus> {
     if player.artboard.dod.is_some() {
         return Ok(true);
     }
-    player
-        .instance
-        .try_borrow()
-        .map(|instance| matches!(&*instance, Playback::StateMachine(_)))
-        .map_err(|_| NuxStatus::ReentrantCall)
+    #[cfg(feature = "legacy-runtime")]
+    {
+        player
+            .instance
+            .try_borrow()
+            .map(|instance| matches!(&*instance, Playback::StateMachine(_)))
+            .map_err(|_| NuxStatus::ReentrantCall)
+    }
+    #[cfg(not(feature = "legacy-runtime"))]
+    {
+        Ok(false)
+    }
 }
 
 /// Run `move_content` on a presented capture's occurrence and fold whether
@@ -1288,32 +1452,40 @@ pub unsafe extern "C" fn nux_player_reveal_semantic_node(
                     .ok_or(NuxStatus::NotFound)?;
                 return Ok(moved);
             }
-            let artboard = player.artboard.legacy_instance()?.borrow().native_handle();
-            let manager = artboard
-                .with_artboard(|artboard| artboard.semantic_manager())
-                .ok_or(NuxStatus::NotFound)?;
-            let node = manager.with_semantic_manager_mut(|manager| {
-                manager.snapshot();
-                if manager.version() != snapshot.tree_version {
-                    return Err(NuxStatus::HandleMismatch);
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let artboard = player.artboard.legacy_instance()?.borrow().native_handle();
+                let manager = artboard
+                    .with_artboard(|artboard| artboard.semantic_manager())
+                    .ok_or(NuxStatus::NotFound)?;
+                let node = manager.with_semantic_manager_mut(|manager| {
+                    manager.snapshot();
+                    if manager.version() != snapshot.tree_version {
+                        return Err(NuxStatus::HandleMismatch);
+                    }
+                    manager.node_by_id(node_id).ok_or(NuxStatus::NotFound)
+                })?;
+                if !SemanticNode::is_reveal_eligible(&node) || node.borrow().semantic_data.is_none()
+                {
+                    return Err(NuxStatus::NotFound);
                 }
-                manager.node_by_id(node_id).ok_or(NuxStatus::NotFound)
-            })?;
-            if !SemanticNode::is_reveal_eligible(&node) || node.borrow().semantic_data.is_none() {
-                return Err(NuxStatus::NotFound);
+                // A static player advances by no time on each step, so a move
+                // it animated would never arrive; it moves at once instead. The
+                // player read is the one the call was sent to, also with a
+                // capture another player took.
+                let animate = !matches!(
+                    &*player
+                        .instance
+                        .try_borrow()
+                        .map_err(|_| NuxStatus::ReentrantCall)?,
+                    Playback::StaticArtboard
+                );
+                Ok(semantic_reveal(&node, animate))
             }
-            // A static player advances by no time on each step, so a move
-            // it animated would never arrive; it moves at once instead. The
-            // player read is the one the call was sent to, also with a
-            // capture another player took.
-            let animate = !matches!(
-                &*player
-                    .instance
-                    .try_borrow()
-                    .map_err(|_| NuxStatus::ReentrantCall)?,
-                Playback::StaticArtboard
-            );
-            Ok(semantic_reveal(&node, animate))
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                Err(NuxStatus::NotFound)
+            }
         })
     })
 }
@@ -1369,19 +1541,27 @@ pub unsafe extern "C" fn nux_player_scroll_region_by(
                         .map_err(|_| NuxStatus::ReentrantCall)?;
                     return Ok(dod.player.scene.scroll_region_by(scroll_id, dx, dy));
                 }
-                let constraint = snapshot
-                    .region_constraints
-                    .get(region as usize)
-                    .ok_or(NuxStatus::NotFound)?;
-                constraint
-                    .with_mut(|object| {
-                        object.as_scroll_constraint_mut().map(|scroll| {
-                            scroll
-                                .scroll_content_by(nuxie::runtime::math::vec2d::Vec2D::new(dx, dy))
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    let constraint = snapshot
+                        .region_constraints
+                        .get(region as usize)
+                        .ok_or(NuxStatus::NotFound)?;
+                    constraint
+                        .with_mut(|object| {
+                            object.as_scroll_constraint_mut().map(|scroll| {
+                                scroll.scroll_content_by(nuxie::runtime::math::vec2d::Vec2D::new(
+                                    dx, dy,
+                                ))
+                            })
                         })
-                    })
-                    .flatten()
-                    .ok_or(NuxStatus::NotFound)
+                        .flatten()
+                        .ok_or(NuxStatus::NotFound)
+                }
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    Err(NuxStatus::NotFound)
+                }
             })
         }
     })

@@ -6,12 +6,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# Legacy Rive OOP port (`mechanical_port/`). Enabled by default for workspace
+# tests and editor crates until editor cutover completes; disabled in shipping
+# `nux-capi`, Apple XCFramework, and Android runtime builds.
+legacy-runtime = ["dep:i_overlay", "dep:regress", "dep:url"]
 # Upstream editor stroke guard and conservative pending-change classification;
 # no shipped build enables this feature.
-editor = []
+editor = ["legacy-runtime"]
 # Host test observability only; does not enable upstream TESTING behavior.
-policy-pass-counter = []
-testing = [] # Upstream TESTING observations; test harnesses only.
+policy-pass-counter = ["legacy-runtime"]
+testing = ["legacy-runtime"] # Upstream TESTING observations; test harnesses only.
 # Shared test-only scene builders (src/test_support); never in a shipping build.
 # They construct artboards through the testing-only constructors.
 test-support = ["testing"]
@@ -24,7 +28,7 @@ strict-fp = ["nux-kernels/strict-fp", "nuxie-scripting/strict-fp"]
 # Unlike `tools`, it enables none of the other editor-only behavior (such as
 # running unsigned scripts), so a host can swap one artboard and still play
 # files the way shipping builds do.
-artboard-replace = []
+artboard-replace = ["legacy-runtime"]
 tools = ["artboard-replace", "nux-kernels/tools", "nuxie-render-api/tools"]
 # Optional upstream dictionary segmentation; no language is enabled by default.
 text-dict-thai = ["nuxie-render-api/text-dict-thai"]
@@ -34,7 +38,7 @@ text-dict-burmese = ["nuxie-render-api/text-dict-burmese"]
 text-dict-compressed = ["nuxie-render-api/text-dict-compressed"]
 threading = []
 # WITH_RIVE_SCRIPTNET: compiled capability only; providers remain host opt-in.
-scriptnet = ["dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:dispatch2", "dep:web-time"]
+scriptnet = ["legacy-runtime", "dep:objc2", "dep:objc2-foundation", "dep:block2", "dep:dispatch2", "dep:web-time"]
 # Mirrors upstream WITH_RIVE_TEST_SIGNATURE, independently of WITH_RIVE_TOOLS.
 # Accepts the public sample signing key; never enable in a shipping build.
 test-script-signature = []
@@ -45,15 +49,15 @@ test-script-signature = []
 # hosts install source::set_engine_clock before file import or text-input
 # pointer-down.
 js-host-seed = ["dep:js-sys", "dep:wasm-bindgen"]
-default = ["js-host-seed"]
+default = ["js-host-seed", "legacy-runtime"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 bytemuck = { version = "1.24", features = ["derive"] }
-regress = "=0.12.0"
-url = "=2.5.8"
+regress = { version = "=0.12.0", optional = true }
+url = { version = "=2.5.8", optional = true }
 harfrust = "0.12"
 nux-kernels = { path = "../nux-kernels" }
 nuxie-script-signature = { path = "../nuxie-script-signature" }
@@ -69,7 +73,7 @@ taffy = { version = "=0.15.0", default-features = false, features = ["std", "taf
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 unicode-bidi = "0.3.18"
 unicode-script = "0.5.8"
-i_overlay = { version = "=8.1.1", default-features = false }
+i_overlay = { version = "=8.1.1", default-features = false, optional = true }
 
 [dev-dependencies]
 # Upstream's unit tests build with TESTING and WITH_RIVE_TOOLS, so this

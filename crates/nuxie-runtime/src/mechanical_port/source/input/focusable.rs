@@ -1,3 +1,4 @@
+#[cfg(feature = "legacy-runtime")]
 use crate::mechanical_port::source::{
     animation::listener_invocation::ListenerInvocation, core::CoreHandle,
     semantic::semantic_snapshot::Bounds,
@@ -304,6 +305,7 @@ impl Key {
         self.0 as u32
     }
 }
+#[cfg(feature = "legacy-runtime")]
 pub trait Focusable {
     fn focusable_artboard(&self) -> Option<CoreHandle> {
         None

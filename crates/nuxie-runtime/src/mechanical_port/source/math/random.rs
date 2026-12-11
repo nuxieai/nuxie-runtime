@@ -34,12 +34,22 @@ thread_local! {
 /// The Rust host exposes this through its runtime-services adapter, while
 /// owners without a services reference (notably scroll physics) read the same
 /// process-wide value as upstream `File::deterministicMode`.
+#[cfg(feature = "legacy-runtime")]
 pub fn set_runtime_deterministic_mode(enabled: bool) {
     crate::mechanical_port::source::file::File::set_deterministic_mode(enabled);
 }
 
+#[cfg(not(feature = "legacy-runtime"))]
+pub fn set_runtime_deterministic_mode(_enabled: bool) {}
+
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn runtime_deterministic_mode() -> bool {
     crate::mechanical_port::source::file::File::deterministic_mode()
+}
+
+#[cfg(not(feature = "legacy-runtime"))]
+pub(crate) fn runtime_deterministic_mode() -> bool {
+    false
 }
 
 impl RandomProvider {

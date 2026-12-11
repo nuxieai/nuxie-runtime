@@ -30,7 +30,7 @@ use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TY
 use crate::script::{
     ScriptAdvanceStats, ScriptArtboardTemplate, ScriptError, ScriptInputValue, ScriptProtocol,
     ScriptTable, TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_COLOR,
-    TYPE_SCRIPT_INPUT_STRING,
+    TYPE_SCRIPT_INPUT_IMAGE, TYPE_SCRIPT_INPUT_STRING, TYPE_SCRIPT_INPUT_VIDEO,
 };
 use crate::scroll::{
     ScrollAdvanceStats, ScrollPhysicsKind, ScrollTable, SwipeReport, TYPE_DRAG_SOURCE,
@@ -58,6 +58,8 @@ pub const PROP_LAYOUT_HEIGHT: u16 = 8;
 pub const PROP_NODE_X_ALT: u16 = 9;
 pub const PROP_NODE_Y_ALT: u16 = 10;
 pub const PROP_ARTBOARD_ORIGIN_X: u16 = 11;
+pub const PROP_COMPONENT_ORIGIN_X: u16 = 1040;
+pub const PROP_COMPONENT_ORIGIN_Y: u16 = 1041;
 pub const PROP_ARTBOARD_ORIGIN_Y: u16 = 12;
 pub const PROP_NODE_X: u16 = 13;
 pub const PROP_NODE_Y: u16 = 14;
@@ -657,6 +659,8 @@ impl Scene {
             width,
             height,
         );
+        self.scripts
+            .register_image_asset(name.clone(), Rc::clone(&image));
         self.videos.register_named_poster(asset_id, name, image);
         self.mark_all_media_leaves_dirty();
     }
@@ -1454,36 +1458,20 @@ impl Scene {
         false
     }
 
-    /// Whether `slot` is live, not sleeping/collapsed/hidden-in-place, and has
-    /// non-zero effective opacity along its ancestor chain.
+    /// Whether `slot` is live, not sleeping/collapsed/leaving, and visible
+    /// under CSS `visibility` inheritance (`docs/CSS_LAYOUT.md` §4.7).
     pub fn node_is_drawn(&self, slot: u32) -> bool {
-        let mut cursor = NodeIdx(slot);
-        if !self.tree.is_idx_alive(cursor) {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
             return false;
         }
-        while cursor.is_some() {
-            let flags = self.tree.flags(cursor);
-            if flags.intersects(NodeFlags(
-                NodeFlags::ASLEEP.0
-                    | NodeFlags::COLLAPSED.0
-                    | NodeFlags::HIDDEN_IN_PLACE.0
-                    | NodeFlags::LEAVING.0,
-            )) {
-                return false;
-            }
-            if self
-                .transforms
-                .opacity
-                .get(cursor.as_usize())
-                .copied()
-                .unwrap_or(1.0)
-                <= 0.0
-            {
-                return false;
-            }
-            cursor = self.tree.parent(cursor);
+        if self.tree.any_in_ancestry_has_flag(
+            idx,
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0),
+        ) {
+            return false;
         }
-        true
+        self.tree.node_is_css_visible(idx)
     }
 
     /// Laid-out world-space AABB for `slot` (`Box`, `Root`, `Text`, `Image`,
@@ -2824,18 +2812,61 @@ impl Scene {
             self.rigs
                 .sync_bone_offsets(&mut self.tree, &mut self.transforms)
         };
-        let transforms_updated = self
+        if self.flights.has_active() {
+            self.flights.mark_lifted_dirty_for_rest(&mut self.tree);
+        }
+        let mut transforms_updated = self
             .transforms
             .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        // If a newly started Layout-mode (`size_mode == 1`) flight just resolved
+        // its initial endpoint rects after the first layout pass, apply its size
+        // barrier and re-solve once so takeoff lays out at the interpolated size.
+        if self.flights.has_active()
+            && self.flights.capture_pending_layout_endpoints(
+                &self.tree,
+                &self.layout,
+                &self.transforms,
+            )
+        {
+            self.flights
+                .apply_size_barrier(&self.tree, &mut self.layout);
+            let layout_takeoff = self.layout.solve(
+                &mut self.tree,
+                &mut self.transforms,
+                &mut self.texts,
+                &mut self.media,
+                &mut self.videos,
+                &mut self.scripts,
+            );
+            if layout_takeoff.taffy_ran {
+                layout.styles_synced = layout
+                    .styles_synced
+                    .saturating_add(layout_takeoff.styles_synced);
+                layout.children_synced = layout
+                    .children_synced
+                    .saturating_add(layout_takeoff.children_synced);
+                layout.rects_changed = layout
+                    .rects_changed
+                    .saturating_add(layout_takeoff.rects_changed);
+                layout.taffy_ran = true;
+            }
+            transforms_updated = transforms_updated.saturating_add(
+                self.transforms
+                    .update_dirty(&mut self.tree, &mut self.walk_scratch),
+            );
+        }
         // Barriers 3 & 4 (Pose + Settle): sample awake flight endpoints and propagate lifted poses.
         if self.flights.has_active() {
-            self.flights.apply_pose_and_settle(
+            let lift_changed = self.flights.apply_pose_and_settle(
                 dt,
                 &mut self.tree,
                 &self.layout,
                 &mut self.transforms,
                 &mut self.walk_scratch,
             );
+            if lift_changed {
+                self.draw_order.mark_all_dirty();
+            }
         }
         let mut rig = if self.rigs.is_empty() {
             RigSolveStats::default()
@@ -3635,6 +3666,8 @@ impl Scene {
                                     }
                                     TYPE_SCRIPT_INPUT_COLOR => ScriptInputValue::Color(0xFF1D_1D1D),
                                     TYPE_SCRIPT_INPUT_ARTBOARD => ScriptInputValue::Artboard(None),
+                                    TYPE_SCRIPT_INPUT_IMAGE => ScriptInputValue::Image(None),
+                                    TYPE_SCRIPT_INPUT_VIDEO => ScriptInputValue::Video(None),
                                     _ => ScriptInputValue::Number(0.0),
                                 };
                                 let slot_id = self.scripts.alloc_input_slot(owner_script, initial);
@@ -3701,6 +3734,9 @@ impl Scene {
                             if let Some(flags) = self.tree.flags.get_mut(node_id.idx.as_usize()) {
                                 flags.insert(NodeFlags::HAS_FOCUS);
                             }
+                        }
+                        NodeKind::ComponentOrigin => {
+                            self.tree.set_payload(node_id.idx, parent_idx.0);
                         }
                         NodeKind::SemanticData => {
                             let sem_id = self.semantics.alloc_semantic(node_id.idx, parent_idx);
@@ -3950,6 +3986,11 @@ impl Scene {
                             let ctx = self.tree.stacking_ctx(idx);
                             self.tree.set_sleep(idx, asleep);
                             self.mark_stacking_ctx_dirty(ctx);
+                            let parent = self.tree.parent(idx);
+                            if parent.is_some() && self.tree.kind(parent).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent)));
+                            }
                         }
                     }
                 }
@@ -3981,10 +4022,12 @@ impl Scene {
                         &mut self.layout,
                         &self.transforms,
                     );
+                    self.draw_order.mark_all_dirty();
                 }
                 CommandRecord::EndFlights => {
                     self.flights
                         .end_surface_flights(&self.tree, &mut self.layout);
+                    self.draw_order.mark_all_dirty();
                     self.tree.mark_dirty(
                         NodeIdx::ROOT,
                         DirtyBits(DirtyBits::WORLD_TRANSFORM.0 | DirtyBits::OPACITY.0),
@@ -4211,6 +4254,18 @@ impl Scene {
             NodeKind::CssStyle => {
                 let owner_box = BoxId(self.tree.payload(idx));
                 let changed = self.layout.set_css_property(owner_box, property, value);
+                if property == css_keys::VISIBILITY {
+                    let owner_node = self.tree.parent(idx);
+                    let is_hidden = self.layout.is_css_hidden(owner_box);
+                    if owner_node.is_some()
+                        && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
+                    {
+                        flags.set(NodeFlags::HIDDEN_IN_PLACE, is_hidden);
+                        flags.set(NodeFlags::VISIBILITY_EXPLICIT_VISIBLE, !is_hidden);
+                    }
+                    let ctx = self.tree.stacking_ctx(idx);
+                    self.mark_stacking_ctx_dirty(ctx);
+                }
                 if changed {
                     if matches!(
                         property,
@@ -4228,19 +4283,6 @@ impl Scene {
                         {
                             flags.set(NodeFlags::PRESSABLE, self.layout.is_pressable(owner_box));
                         }
-                    }
-                    if property == css_keys::VISIBILITY {
-                        let owner_node = self.tree.parent(idx);
-                        if owner_node.is_some()
-                            && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
-                        {
-                            flags.set(
-                                NodeFlags::HIDDEN_IN_PLACE,
-                                self.layout.is_css_hidden(owner_box),
-                            );
-                        }
-                        let ctx = self.tree.stacking_ctx(idx);
-                        self.mark_stacking_ctx_dirty(ctx);
                     }
                     if matches!(
                         property,
@@ -4544,6 +4586,34 @@ impl Scene {
             NodeKind::LiveStepUnit => {
                 let uid = self.tree.payload(idx);
                 return self.flights.set_unit_property(uid, property, value);
+            }
+            NodeKind::ComponentOrigin => {
+                let owner = NodeIdx(self.tree.payload(idx));
+                if owner.is_some() && self.tree.is_idx_alive(owner) {
+                    let oi = owner.as_usize();
+                    match (property, value) {
+                        (PROP_COMPONENT_ORIGIN_X, BorrowedValue::Number(v)) => {
+                            if let Some(slot) = self.transforms.origin_x.get_mut(oi)
+                                && slot.to_bits() != v.to_bits()
+                            {
+                                *slot = v;
+                                self.tree.mark_dirty(owner, DirtyBits::LOCAL_TRANSFORM);
+                                return true;
+                            }
+                        }
+                        (PROP_COMPONENT_ORIGIN_Y, BorrowedValue::Number(v)) => {
+                            if let Some(slot) = self.transforms.origin_y.get_mut(oi)
+                                && slot.to_bits() != v.to_bits()
+                            {
+                                *slot = v;
+                                self.tree.mark_dirty(owner, DirtyBits::LOCAL_TRANSFORM);
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return false;
             }
             _ => {}
         }

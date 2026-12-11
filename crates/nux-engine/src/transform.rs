@@ -194,10 +194,29 @@ impl TransformTable {
                 let rotation = self.rotation.get(i).copied().unwrap_or(0.0);
                 let scale_x = self.scale_x.get(i).copied().unwrap_or(1.0);
                 let scale_y = self.scale_y.get(i).copied().unwrap_or(1.0);
+                let origin_x = self.origin_x.get(i).copied().unwrap_or(0.0);
+                let origin_y = self.origin_y.get(i).copied().unwrap_or(0.0);
+                let px = origin_x * self.width.get(i).copied().unwrap_or(0.0);
+                let py = origin_y * self.height.get(i).copied().unwrap_or(0.0);
 
-                // Matches TransformComponent::update_transform_state bit-for-bit,
-                // with a zero-rotation fast path that avoids trig and `-0.0`.
-                let local = if rotation == 0.0 {
+                // Matches LayoutComponent::build_own_transform_sized bit-for-bit:
+                // T(x, y) * T(px, py) * R(rotation) * S(scale_x, scale_y) * T(-px, -py),
+                // with a zero-rotation / zero-pivot fast path that avoids trig and `-0.0`.
+                let local = if (px != 0.0 || py != 0.0)
+                    && (rotation != 0.0 || scale_x != 1.0 || scale_y != 1.0)
+                {
+                    let mut rs = if rotation == 0.0 {
+                        Mat2D::new(scale_x, 0.0, 0.0, scale_y, 0.0, 0.0)
+                    } else {
+                        let mut m = Mat2D::from_rotation(rotation);
+                        m.scale_by_values(scale_x, scale_y);
+                        m
+                    };
+                    rs = Mat2D::from_translate(px + x, py + y)
+                        * rs
+                        * Mat2D::from_translate(-px, -py);
+                    rs
+                } else if rotation == 0.0 {
                     Mat2D::new(scale_x, 0.0, 0.0, scale_y, x, y)
                 } else {
                     let mut m = Mat2D::from_rotation(rotation);

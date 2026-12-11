@@ -19,7 +19,8 @@ use std::rc::Rc;
 use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, path_types::PathDirection, raw_path::RawPath};
 use nuxie_luau_vm::{Function, HostError, Limits, Table, Value, Vm};
 use nuxie_render_api::{
-    BlendMode, ColorInt, Factory, FillRule, Mat2D as RenderMat2D, RenderPaintStyle, Renderer,
+    BlendMode, ColorInt, Factory, FillRule, Mat2D as RenderMat2D, RenderImage, RenderPaintStyle,
+    Renderer,
 };
 
 use crate::id::{NodeIdx, ScriptId};
@@ -32,6 +33,8 @@ pub const TYPE_SCRIPT_INPUT_ARTBOARD: u16 = 621;
 pub const TYPE_SCRIPT_INPUT_COLOR: u16 = 626;
 pub const TYPE_SCRIPT_INPUT_STRING: u16 = 627;
 pub const TYPE_SCRIPT_INPUT_BOOLEAN: u16 = 631;
+pub const TYPE_SCRIPT_INPUT_IMAGE: u16 = 60008;
+pub const TYPE_SCRIPT_INPUT_VIDEO: u16 = 60009;
 pub const TYPE_SCRIPTED_LAYOUT: u16 = 637;
 pub const TYPE_SCRIPTED_PATH_EFFECT: u16 = 640;
 pub const TYPE_SCRIPTED_TRANSITION_CONDITION: u16 = 647;
@@ -44,6 +47,8 @@ pub const PROP_CUSTOM_STRING_VALUE: u16 = 246;
 pub const PROP_CUSTOM_COLOR_VALUE: u16 = 836;
 pub const PROP_SCRIPTED_DRAWABLE_ASSET_ID: u16 = 848;
 pub const PROP_SCRIPT_INPUT_ARTBOARD_ID: u16 = 876;
+pub const PROP_SCRIPT_INPUT_IMAGE_ASSET_ID: u16 = 60048;
+pub const PROP_SCRIPT_INPUT_VIDEO_ASSET_ID: u16 = 60049;
 pub const PROP_SCRIPTED_PATH_EFFECT_ASSET_ID: u16 = 912;
 pub const PROP_SCRIPTED_TRANSITION_ASSET_ID: u16 = 931;
 pub const PROP_SCRIPTED_INTERPOLATOR_ASSET_ID: u16 = 1015;
@@ -68,6 +73,8 @@ pub enum ScriptInputValue {
     String(String),
     Color(ColorInt),
     Artboard(Option<String>),
+    Image(Option<String>),
+    Video(Option<String>),
 }
 
 /// Immediate draw command emitted by a `ScriptedDrawable::draw(self, renderer)` callback.
@@ -123,6 +130,7 @@ pub trait ExternalScriptInstance {
     fn set_string(&mut self, name: &str, value: &str);
     fn set_color(&mut self, name: &str, value: ColorInt);
     fn set_artboard(&mut self, name: &str, template: Option<ScriptArtboardTemplate>);
+    fn set_image(&mut self, _name: &str, _image: Option<Rc<dyn RenderImage>>) {}
     fn init(&mut self) -> Result<bool, ScriptError>;
     fn advance(&mut self, dt: f32) -> Result<bool, ScriptError>;
     fn evaluate_condition(&mut self) -> Result<bool, ScriptError> {
@@ -229,6 +237,7 @@ pub struct ScriptTable {
     path_pool: Rc<RefCell<Vec<RawPath>>>,
     artboard_templates: Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
     artboard_instances: Rc<RefCell<Vec<crate::scene::Scene>>>,
+    image_assets: Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
     renderer_table: Option<Table>,
 
     assets: HashMap<u32, ScriptAsset>,
@@ -250,6 +259,7 @@ impl ScriptTable {
             path_pool: Rc::new(RefCell::new(Vec::new())),
             artboard_templates: Rc::new(RefCell::new(HashMap::new())),
             artboard_instances: Rc::new(RefCell::new(Vec::new())),
+            image_assets: Rc::new(RefCell::new(HashMap::new())),
             renderer_table: None,
             assets: HashMap::new(),
             scripts: Vec::new(),
@@ -285,6 +295,27 @@ impl ScriptTable {
         self.artboard_templates
             .borrow_mut()
             .insert(template.name.clone(), template);
+    }
+
+    /// Register or update a decoded image asset by name for `ScriptInputImage`,
+    /// pushing it into any already-live external script instances bound to `name`.
+    pub fn register_image_asset(&mut self, name: String, image: Rc<dyn RenderImage>) {
+        self.image_assets
+            .borrow_mut()
+            .insert(name.clone(), Rc::clone(&image));
+        for s in &mut self.scripts {
+            if !s.alive {
+                continue;
+            }
+            let Some(ext) = s.external.as_mut() else {
+                continue;
+            };
+            for (input_name, val) in &s.inputs {
+                if matches!(val, ScriptInputValue::Image(Some(bound)) if bound == &name) {
+                    ext.set_image(input_name, Some(Rc::clone(&image)));
+                }
+            }
+        }
     }
 
     /// Re-initialize every live script that binds at least one `ScriptInputArtboard`
@@ -553,6 +584,26 @@ impl ScriptTable {
                 slot.value = next;
                 ch
             }
+            (PROP_SCRIPT_INPUT_IMAGE_ASSET_ID, BorrowedValue::Asset(name)) => {
+                let next = if name.is_empty() {
+                    ScriptInputValue::Image(None)
+                } else {
+                    ScriptInputValue::Image(Some(name.to_owned()))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (PROP_SCRIPT_INPUT_VIDEO_ASSET_ID, BorrowedValue::Asset(name)) => {
+                let next = if name.is_empty() {
+                    ScriptInputValue::Video(None)
+                } else {
+                    ScriptInputValue::Video(Some(name.to_owned()))
+                };
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
             _ => false,
         };
         if changed && !slot.name.is_empty() {
@@ -567,12 +618,13 @@ impl ScriptTable {
     /// Write a named input value into a script's `self` table directly.
     pub fn write_script_input(&mut self, id: ScriptId, name: &str, value: ScriptInputValue) {
         let templates = Rc::clone(&self.artboard_templates);
+        let images = Rc::clone(&self.image_assets);
         let instances = Rc::clone(&self.artboard_instances);
         let draw_cmds = Rc::clone(&self.draw_cmds);
         if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
             s.inputs.insert(name.to_owned(), value.clone());
             if let Some(ext) = s.external.as_mut() {
-                apply_external_input(ext.as_mut(), name, &value, &templates);
+                apply_external_input(ext.as_mut(), name, &value, &templates, &images);
             } else if let Some(methods) = s.methods.as_ref() {
                 let tbl = methods.self_table.clone();
                 if let Some(vm) = self.vm.as_mut() {
@@ -932,11 +984,12 @@ impl ScriptTable {
 
         if let Some(mut backend) = self.external_backend.take() {
             let templates = Rc::clone(&self.artboard_templates);
+            let images = Rc::clone(&self.image_assets);
             let res = backend
                 .instantiate(asset_id, &name, &bytecode, protocol)
                 .and_then(|mut inst| {
                     for (k, v) in &inputs_snapshot {
-                        apply_external_input(inst.as_mut(), k, v, &templates);
+                        apply_external_input(inst.as_mut(), k, v, &templates, &images);
                     }
                     let ok = inst.init()?;
                     if ok { Ok(Some(inst)) } else { Ok(None) }
@@ -1426,7 +1479,9 @@ fn set_table_input(
         ScriptInputValue::Bool(b) => table.set(vm, name, *b),
         ScriptInputValue::String(s) => table.set(vm, name, s.as_str()),
         ScriptInputValue::Color(c) => table.set(vm, name, f64::from(*c)),
-        ScriptInputValue::Artboard(None) => table.set(vm, name, Value::Nil),
+        ScriptInputValue::Artboard(None)
+        | ScriptInputValue::Image(_)
+        | ScriptInputValue::Video(_) => table.set(vm, name, Value::Nil),
         ScriptInputValue::Artboard(Some(ab_name)) => {
             let ab_tbl = vm.create_table()?;
             let tpl_map = Rc::clone(templates);
@@ -1443,6 +1498,7 @@ fn set_table_input(
                     for batch in &tpl.init_batches {
                         let _ = sub.apply_command_buffer(batch);
                     }
+                    sub.refresh_layout();
                     let inst_id = {
                         let mut pool = inst_pool.borrow_mut();
                         let id = pool.len();
@@ -1503,6 +1559,7 @@ fn apply_external_input(
     name: &str,
     value: &ScriptInputValue,
     templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
+    images: &Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
 ) {
     match value {
         ScriptInputValue::Number(v) => ext.set_number(name, *v),
@@ -1515,5 +1572,12 @@ fn apply_external_input(
                 .and_then(|n| templates.borrow().get(n).cloned());
             ext.set_artboard(name, tpl);
         }
+        ScriptInputValue::Image(opt_name) => {
+            let img = opt_name
+                .as_deref()
+                .and_then(|n| images.borrow().get(n).cloned());
+            ext.set_image(name, img);
+        }
+        ScriptInputValue::Video(_) => {}
     }
 }

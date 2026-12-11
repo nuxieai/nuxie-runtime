@@ -305,10 +305,24 @@ impl DrawOrder {
         }
     }
 
+    /// Mark every alive stacking context dirty (used when surface flights begin
+    /// or end so lifted subtrees move out of and back into ancestor clips).
+    pub fn mark_all_dirty(&mut self) {
+        for i in 0..self.ctxs.len() {
+            let cid = StackingCtxId(i as u32);
+            self.mark_dirty(cid);
+        }
+    }
+
     /// Rebuild only stacking contexts whose `dirty == true` by walking their
     /// local subtree down to child stacking-context boundaries, sorting child
     /// stacking contexts by `(fadeOutside == 3, z_index, above_rank)`.
-    pub fn rebuild_dirty(&mut self, tree: &TreeTable, layout: &LayoutTable) -> usize {
+    pub fn rebuild_dirty(
+        &mut self,
+        tree: &TreeTable,
+        layout: &LayoutTable,
+        flights: &FlightTable,
+    ) -> usize {
         if self.dirty_ctxs.is_empty() {
             return 0;
         }
@@ -370,6 +384,7 @@ impl DrawOrder {
             collect_subtree_ops(
                 tree,
                 layout,
+                flights,
                 &self.ctxs,
                 &self.owner_to_clips,
                 &self.clips,
@@ -429,7 +444,7 @@ impl DrawOrder {
         renderer: &mut dyn Renderer,
         factory: &mut dyn Factory,
     ) -> DrawStats {
-        let ctxs_rebuilt = self.rebuild_dirty(tree, layout);
+        let ctxs_rebuilt = self.rebuild_dirty(tree, layout, flights);
         let mut stats = DrawStats {
             ctxs_rebuilt,
             ..DrawStats::default()
@@ -450,7 +465,56 @@ impl DrawOrder {
             factory,
             &mut stats,
         );
+        // Emit lifted in-place surface flight subtrees on top at the root level,
+        // escaping any ancestor `overflow="hidden"` / `ClippingShape` clips.
+        if flights.has_active() {
+            let lifted = flights.active_surface_lifted_nodes();
+            for node in lifted {
+                if !tree.is_idx_alive(node) {
+                    continue;
+                }
+                let mut ops = Vec::new();
+                collect_lifted_node_ops(
+                    tree,
+                    layout,
+                    &self.owner_to_clips,
+                    &self.clips,
+                    node,
+                    &mut ops,
+                );
+                self.execute_ops(
+                    &ops, tree, transforms, layout, shapes, texts, media, videos, scripts, input,
+                    flights, renderer, factory, &mut stats,
+                );
+            }
+        }
         stats
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_ops(
+        &mut self,
+        ops: &[DrawOp],
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &mut LayoutTable,
+        shapes: &mut ShapeTable,
+        texts: &TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+        stats: &mut DrawStats,
+    ) {
+        for &op in ops {
+            self.execute_op(
+                op, tree, transforms, layout, shapes, texts, media, videos, scripts, input,
+                flights, renderer, factory, stats,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -484,129 +548,126 @@ impl DrawOrder {
             else {
                 break;
             };
-            match op {
-                DrawOp::BoxPaint { node, box_id } => {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP)
-                        || flags.intersects(NodeFlags::COLLAPSED)
-                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
+            self.execute_op(
+                op, tree, transforms, layout, shapes, texts, media, videos, scripts, input,
+                flights, renderer, factory, stats,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_op(
+        &mut self,
+        op: DrawOp,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &mut LayoutTable,
+        shapes: &mut ShapeTable,
+        texts: &TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+        stats: &mut DrawStats,
+    ) {
+        match op {
+            DrawOp::BoxPaint { node, box_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let pressed = input.pressed_node() == Some(node);
+                let press_opacity = if pressed {
+                    layout.press_opacity(box_id).unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                let flight_override = flights.render_override(node);
+                let base_opacity = if let Some(fo) = flight_override.and_then(|o| o.opacity) {
+                    fo
+                } else if layout.fade_outside(box_id) >= 2 {
+                    transforms
+                        .opacity
+                        .get(node.as_usize())
+                        .copied()
+                        .unwrap_or(1.0)
+                } else {
+                    transforms.render_opacity(node)
+                };
+                let flight_shadow = flight_override.and_then(|o| o.shadow);
+                let opacity = base_opacity * press_opacity;
+                if opacity <= 0.0 {
+                    return;
+                }
+                let press_bg = if pressed {
+                    layout.press_bg_color(box_id)
+                } else {
+                    None
+                };
+                let paint_count = layout.box_paints(box_id).len();
+                if paint_count == 0 && press_bg.is_none() {
+                    return;
+                }
+                let rect = layout.solved_rect(box_id);
+                for pi in 0..paint_count {
+                    if let Some(&paint_id) = layout.box_paints(box_id).get(pi)
+                        && shapes.paint(paint_id).is_some_and(|p| p.visible)
                     {
+                        shapes.sync_box_gradient_size(paint_id, rect.width, rect.height);
+                        shapes.ensure_paint_opacity(paint_id, opacity, factory);
+                    }
+                }
+                let mut world = transforms.world(node);
+                if pressed
+                    && let Some(ps) = layout.press_scale(box_id)
+                    && (ps - 1.0).abs() > 1e-6
+                {
+                    let cx = rect.width * 0.5;
+                    let cy = rect.height * 0.5;
+                    let scale_about_center =
+                        Mat2D::new(ps, 0.0, 0.0, ps, cx * (1.0 - ps), cy * (1.0 - ps));
+                    world = world * scale_about_center;
+                }
+                layout.ensure_box_render_path(box_id, factory);
+                let mut drew_any = false;
+                for pi in 0..paint_count {
+                    let Some(&paint_id) = layout.box_paints(box_id).get(pi) else {
+                        continue;
+                    };
+                    let Some(paint) = shapes.paint(paint_id) else {
+                        continue;
+                    };
+                    if !paint.visible {
                         continue;
                     }
-                    let pressed = input.pressed_node() == Some(node);
-                    let press_opacity = if pressed {
-                        layout.press_opacity(box_id).unwrap_or(1.0)
-                    } else {
-                        1.0
-                    };
-                    let flight_override = flights.render_override(node);
-                    let base_opacity = if let Some(fo) = flight_override.and_then(|o| o.opacity) {
-                        fo
-                    } else if layout.fade_outside(box_id) >= 2 {
-                        transforms
-                            .opacity
-                            .get(node.as_usize())
-                            .copied()
-                            .unwrap_or(1.0)
-                    } else {
-                        transforms.render_opacity(node)
-                    };
-                    let flight_shadow = flight_override.and_then(|o| o.shadow);
-                    let opacity = base_opacity * press_opacity;
-                    if opacity <= 0.0 {
+                    let Some(render_paint) = paint.render_paint.as_deref() else {
                         continue;
-                    }
-                    let press_bg = if pressed {
-                        layout.press_bg_color(box_id)
-                    } else {
-                        None
                     };
-                    let paint_count = layout.box_paints(box_id).len();
-                    if paint_count == 0 && press_bg.is_none() {
-                        continue;
-                    }
-                    let rect = layout.solved_rect(box_id);
-                    for pi in 0..paint_count {
-                        if let Some(&paint_id) = layout.box_paints(box_id).get(pi)
-                            && shapes.paint(paint_id).is_some_and(|p| p.visible)
-                        {
-                            shapes.sync_box_gradient_size(paint_id, rect.width, rect.height);
-                            shapes.ensure_paint_opacity(paint_id, opacity, factory);
-                        }
-                    }
-                    let mut world = transforms.world(node);
-                    if pressed
-                        && let Some(ps) = layout.press_scale(box_id)
-                        && (ps - 1.0).abs() > 1e-6
-                    {
-                        let cx = rect.width * 0.5;
-                        let cy = rect.height * 0.5;
-                        let scale_about_center =
-                            Mat2D::new(ps, 0.0, 0.0, ps, cx * (1.0 - ps), cy * (1.0 - ps));
-                        world = world * scale_about_center;
-                    }
-                    layout.ensure_box_render_path(box_id, factory);
-                    let mut drew_any = false;
-                    for pi in 0..paint_count {
-                        let Some(&paint_id) = layout.box_paints(box_id).get(pi) else {
-                            continue;
-                        };
-                        let Some(paint) = shapes.paint(paint_id) else {
-                            continue;
-                        };
-                        if !paint.visible {
+                    let is_outer_shadow =
+                        paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
+                    if is_outer_shadow && let Some(fs) = flight_shadow {
+                        let modulated = color_modulate_opacity(fs.color, opacity);
+                        if (modulated >> 24) == 0 {
                             continue;
                         }
-                        let Some(render_paint) = paint.render_paint.as_deref() else {
-                            continue;
+                        let fp = self
+                            .flight_shadow_paint
+                            .get_or_insert_with(|| factory.make_render_paint());
+                        fp.style(RenderPaintStyle::Fill);
+                        fp.color(modulated);
+                        fp.blend_mode(BlendMode::SrcOver);
+                        fp.feather(fs.blur);
+                        let paint_world = if fs.offset_x != 0.0 || fs.offset_y != 0.0 {
+                            world * Mat2D::from_translate(fs.offset_x, fs.offset_y)
+                        } else {
+                            world
                         };
-                        let is_outer_shadow =
-                            paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
-                        if is_outer_shadow && let Some(fs) = flight_shadow {
-                            let modulated = color_modulate_opacity(fs.color, opacity);
-                            if (modulated >> 24) == 0 {
-                                continue;
-                            }
-                            let fp = self
-                                .flight_shadow_paint
-                                .get_or_insert_with(|| factory.make_render_paint());
-                            fp.style(RenderPaintStyle::Fill);
-                            fp.color(modulated);
-                            fp.blend_mode(BlendMode::SrcOver);
-                            fp.feather(fs.blur);
-                            let paint_world = if fs.offset_x != 0.0 || fs.offset_y != 0.0 {
-                                world * Mat2D::from_translate(fs.offset_x, fs.offset_y)
-                            } else {
-                                world
-                            };
-                            let spread = paint.shadow_spread;
-                            if spread.abs() > 1e-4 {
-                                layout.build_box_path_with_spread(
-                                    box_id,
-                                    spread,
-                                    &mut self.shadow_spread_raw,
-                                );
-                                let srp = self
-                                    .shadow_spread_rp
-                                    .get_or_insert_with(|| factory.make_empty_render_path());
-                                srp.rewind();
-                                srp.fill_rule(FillRule::NonZero);
-                                srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
-                                renderer.save();
-                                renderer.transform(RenderMat2D(*paint_world.values()));
-                                renderer.draw_path(srp.as_ref(), fp.as_ref());
-                                renderer.restore();
-                                drew_any = true;
-                            } else if let Some(render_path) = layout.box_render_path(box_id) {
-                                renderer.save();
-                                renderer.transform(RenderMat2D(*paint_world.values()));
-                                renderer.draw_path(render_path, fp.as_ref());
-                                renderer.restore();
-                                drew_any = true;
-                            }
-                            continue;
-                        }
-                        let paint_world = apply_feather_offset(world, paint.feather);
                         let spread = paint.shadow_spread;
                         if spread.abs() > 1e-4 {
                             layout.build_box_path_with_spread(
@@ -622,109 +683,195 @@ impl DrawOrder {
                             srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
                             renderer.save();
                             renderer.transform(RenderMat2D(*paint_world.values()));
-                            renderer.draw_path(srp.as_ref(), render_paint);
+                            renderer.draw_path(srp.as_ref(), fp.as_ref());
                             renderer.restore();
                             drew_any = true;
                         } else if let Some(render_path) = layout.box_render_path(box_id) {
                             renderer.save();
                             renderer.transform(RenderMat2D(*paint_world.values()));
-                            renderer.draw_path(render_path, render_paint);
+                            renderer.draw_path(render_path, fp.as_ref());
                             renderer.restore();
                             drew_any = true;
                         }
+                        continue;
                     }
-                    if let Some(bg_color) = press_bg
-                        && let Some(render_path) = layout.box_render_path(box_id)
-                    {
-                        let overlay = self
-                            .pressed_overlay_paint
-                            .get_or_insert_with(|| factory.make_render_paint());
-                        overlay.style(RenderPaintStyle::Fill);
-                        overlay.color(color_modulate_opacity(bg_color, opacity));
-                        overlay.blend_mode(BlendMode::SrcOver);
+                    let paint_world = apply_feather_offset(world, paint.feather);
+                    let spread = paint.shadow_spread;
+                    if spread.abs() > 1e-4 {
+                        layout.build_box_path_with_spread(
+                            box_id,
+                            spread,
+                            &mut self.shadow_spread_raw,
+                        );
+                        let srp = self
+                            .shadow_spread_rp
+                            .get_or_insert_with(|| factory.make_empty_render_path());
+                        srp.rewind();
+                        srp.fill_rule(FillRule::NonZero);
+                        srp.add_raw_path(self.shadow_spread_raw.as_render_path_ref());
                         renderer.save();
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.draw_path(render_path, overlay.as_ref());
+                        renderer.transform(RenderMat2D(*paint_world.values()));
+                        renderer.draw_path(srp.as_ref(), render_paint);
+                        renderer.restore();
+                        drew_any = true;
+                    } else if let Some(render_path) = layout.box_render_path(box_id) {
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*paint_world.values()));
+                        renderer.draw_path(render_path, render_paint);
                         renderer.restore();
                         drew_any = true;
                     }
-                    if drew_any {
-                        stats.boxes_drawn = stats.boxes_drawn.saturating_add(1);
-                    }
                 }
-                DrawOp::PushClipBox { node, box_id } => {
+                if let Some(bg_color) = press_bg
+                    && let Some(render_path) = layout.box_render_path(box_id)
+                {
+                    let overlay = self
+                        .pressed_overlay_paint
+                        .get_or_insert_with(|| factory.make_render_paint());
+                    overlay.style(RenderPaintStyle::Fill);
+                    overlay.color(color_modulate_opacity(bg_color, opacity));
+                    overlay.blend_mode(BlendMode::SrcOver);
                     renderer.save();
-                    let world = transforms.world(node);
-                    layout.ensure_box_render_path(box_id, factory);
-                    if let Some(clip_rp) = layout.box_render_path(box_id) {
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.clip_path(clip_rp);
-                        let mut inv = Mat2D::default();
-                        if world.invert(&mut inv) {
-                            renderer.transform(RenderMat2D(*inv.values()));
-                        }
-                    }
-                    stats.clips_pushed = stats.clips_pushed.saturating_add(1);
-                }
-                DrawOp::PushShapeClip {
-                    source_node,
-                    source_shape_id,
-                } => {
-                    renderer.save();
-                    if let Some(shape) = shapes.shape(source_shape_id)
-                        && let Some(clip_rp) = shape.render_path.as_deref()
-                    {
-                        let world = transforms.world(source_node);
-                        renderer.transform(RenderMat2D(*world.values()));
-                        renderer.clip_path(clip_rp);
-                        let mut inv = Mat2D::default();
-                        if world.invert(&mut inv) {
-                            renderer.transform(RenderMat2D(*inv.values()));
-                        }
-                    }
-                    stats.clips_pushed = stats.clips_pushed.saturating_add(1);
-                }
-                DrawOp::PopClip => {
+                    renderer.transform(RenderMat2D(*world.values()));
+                    renderer.draw_path(render_path, overlay.as_ref());
                     renderer.restore();
+                    drew_any = true;
                 }
-                DrawOp::Shape { node, shape_id } => {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP)
-                        || flags.intersects(NodeFlags::COLLAPSED)
-                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
-                    {
-                        continue;
+                if drew_any {
+                    stats.boxes_drawn = stats.boxes_drawn.saturating_add(1);
+                }
+            }
+            DrawOp::PushClipBox { node, box_id } => {
+                renderer.save();
+                let world = transforms.world(node);
+                layout.ensure_box_render_path(box_id, factory);
+                if let Some(clip_rp) = layout.box_render_path(box_id) {
+                    renderer.transform(RenderMat2D(*world.values()));
+                    renderer.clip_path(clip_rp);
+                    let mut inv = Mat2D::default();
+                    if world.invert(&mut inv) {
+                        renderer.transform(RenderMat2D(*inv.values()));
                     }
-                    let opacity = transforms.render_opacity(node);
-                    if opacity <= 0.0 {
-                        continue;
+                }
+                stats.clips_pushed = stats.clips_pushed.saturating_add(1);
+            }
+            DrawOp::PushShapeClip {
+                source_node,
+                source_shape_id,
+            } => {
+                renderer.save();
+                if let Some(shape) = shapes.shape(source_shape_id)
+                    && let Some(clip_rp) = shape.render_path.as_deref()
+                {
+                    let world = transforms.world(source_node);
+                    renderer.transform(RenderMat2D(*world.values()));
+                    renderer.clip_path(clip_rp);
+                    let mut inv = Mat2D::default();
+                    if world.invert(&mut inv) {
+                        renderer.transform(RenderMat2D(*inv.values()));
                     }
-                    let paint_count = shapes.shape(shape_id).map_or(0, |s| s.paints.len());
-                    if paint_count == 0 {
-                        continue;
-                    }
-                    let world = transforms.world(node);
+                }
+                stats.clips_pushed = stats.clips_pushed.saturating_add(1);
+            }
+            DrawOp::PopClip => {
+                renderer.restore();
+            }
+            DrawOp::Shape { node, shape_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = transforms.render_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let paint_count = shapes.shape(shape_id).map_or(0, |s| s.paints.len());
+                if paint_count == 0 {
+                    return;
+                }
+                let world = transforms.world(node);
 
-                    for pi in 0..paint_count {
-                        let Some(paint_id) = shapes
-                            .shape(shape_id)
-                            .and_then(|s| s.paints.get(pi).copied())
-                        else {
-                            continue;
-                        };
+                for pi in 0..paint_count {
+                    let Some(paint_id) = shapes
+                        .shape(shape_id)
+                        .and_then(|s| s.paints.get(pi).copied())
+                    else {
+                        continue;
+                    };
+                    if shapes.paint(paint_id).is_some_and(|p| p.visible) {
+                        shapes.ensure_paint_opacity(paint_id, opacity, factory);
+                    }
+                }
+
+                let Some(shape) = shapes.shape(shape_id) else {
+                    return;
+                };
+                let Some(base_render_path) = shape.render_path.as_deref() else {
+                    return;
+                };
+                let mut drew_any = false;
+                for &paint_id in &shape.paints {
+                    let Some(paint) = shapes.paint(paint_id) else {
+                        continue;
+                    };
+                    if !paint.visible {
+                        continue;
+                    }
+                    let Some(render_paint) = paint.render_paint.as_deref() else {
+                        continue;
+                    };
+                    let rp = paint
+                        .effect_render_path
+                        .as_deref()
+                        .unwrap_or(base_render_path);
+                    let paint_world = apply_feather_offset(world, paint.feather);
+                    renderer.save();
+                    renderer.transform(RenderMat2D(*paint_world.values()));
+                    renderer.draw_path(rp, render_paint);
+                    renderer.restore();
+                    drew_any = true;
+                }
+                if drew_any {
+                    stats.shapes_drawn = stats.shapes_drawn.saturating_add(1);
+                }
+            }
+            DrawOp::Text { node, text_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = transforms.render_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let Some(text) = texts.text(text_id) else {
+                    return;
+                };
+                if text.render_styles.is_empty() {
+                    return;
+                }
+                let world = transforms.world(node);
+                let mut drew_any = false;
+                for rs in &text.render_styles {
+                    if !rs.has_glyphs {
+                        continue;
+                    }
+                    let Some(render_path) = rs.render_path.as_deref() else {
+                        continue;
+                    };
+                    let paints = texts.style_paints(rs.style_id);
+                    for &paint_id in paints {
                         if shapes.paint(paint_id).is_some_and(|p| p.visible) {
                             shapes.ensure_paint_opacity(paint_id, opacity, factory);
                         }
                     }
-
-                    let Some(shape) = shapes.shape(shape_id) else {
-                        continue;
-                    };
-                    let Some(base_render_path) = shape.render_path.as_deref() else {
-                        continue;
-                    };
-                    let mut drew_any = false;
-                    for &paint_id in &shape.paints {
+                    for &paint_id in paints {
                         let Some(paint) = shapes.paint(paint_id) else {
                             continue;
                         };
@@ -734,159 +881,90 @@ impl DrawOrder {
                         let Some(render_paint) = paint.render_paint.as_deref() else {
                             continue;
                         };
-                        let rp = paint
-                            .effect_render_path
-                            .as_deref()
-                            .unwrap_or(base_render_path);
-                        let paint_world = apply_feather_offset(world, paint.feather);
                         renderer.save();
-                        renderer.transform(RenderMat2D(*paint_world.values()));
-                        renderer.draw_path(rp, render_paint);
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.draw_path(render_path, render_paint);
                         renderer.restore();
                         drew_any = true;
                     }
-                    if drew_any {
-                        stats.shapes_drawn = stats.shapes_drawn.saturating_add(1);
-                    }
                 }
-                DrawOp::Text { node, text_id } => {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP)
-                        || flags.intersects(NodeFlags::COLLAPSED)
-                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
-                    {
-                        continue;
-                    }
-                    let opacity = transforms.render_opacity(node);
-                    if opacity <= 0.0 {
-                        continue;
-                    }
-                    let Some(text) = texts.text(text_id) else {
-                        continue;
-                    };
-                    if text.render_styles.is_empty() {
-                        continue;
-                    }
-                    let world = transforms.world(node);
-                    let mut drew_any = false;
-                    for rs in &text.render_styles {
-                        if !rs.has_glyphs {
-                            continue;
-                        }
-                        let Some(render_path) = rs.render_path.as_deref() else {
-                            continue;
-                        };
-                        let paints = texts.style_paints(rs.style_id);
-                        for &paint_id in paints {
-                            if shapes.paint(paint_id).is_some_and(|p| p.visible) {
-                                shapes.ensure_paint_opacity(paint_id, opacity, factory);
-                            }
-                        }
-                        for &paint_id in paints {
-                            let Some(paint) = shapes.paint(paint_id) else {
-                                continue;
-                            };
-                            if !paint.visible {
-                                continue;
-                            }
-                            let Some(render_paint) = paint.render_paint.as_deref() else {
-                                continue;
-                            };
-                            renderer.save();
-                            renderer.transform(RenderMat2D(*world.values()));
-                            renderer.draw_path(render_path, render_paint);
-                            renderer.restore();
-                            drew_any = true;
-                        }
-                    }
-                    if drew_any {
-                        stats.texts_drawn = stats.texts_drawn.saturating_add(1);
-                    }
+                if drew_any {
+                    stats.texts_drawn = stats.texts_drawn.saturating_add(1);
                 }
-                DrawOp::Image { node, image_id } => {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP)
-                        || flags.intersects(NodeFlags::COLLAPSED)
-                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
-                    {
-                        continue;
-                    }
-                    let opacity = transforms.render_opacity(node);
-                    if opacity <= 0.0 {
-                        continue;
-                    }
-                    let Some(entry) = media.image(image_id) else {
-                        continue;
-                    };
-                    let world = transforms.world(node);
-                    let Some((render_image, xform)) = media.draw_transform(image_id, world) else {
-                        continue;
-                    };
-                    renderer.save();
-                    renderer.transform(RenderMat2D(*xform.values()));
-                    renderer.draw_image(
-                        Some(render_image),
-                        entry.sampler,
-                        entry.blend_mode,
-                        opacity,
-                    );
-                    renderer.restore();
-                    stats.images_drawn = stats.images_drawn.saturating_add(1);
+            }
+            DrawOp::Image { node, image_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
                 }
-                DrawOp::Video { node, video_id } => {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP)
-                        || flags.intersects(NodeFlags::COLLAPSED)
-                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
-                    {
-                        continue;
-                    }
-                    let opacity = transforms.render_opacity(node);
-                    if opacity <= 0.0 {
-                        continue;
-                    }
-                    let Some(entry) = videos.video(video_id) else {
-                        continue;
-                    };
-                    let world = transforms.world(node);
-                    let Some((render_image, xform)) = videos.draw_transform(video_id, world) else {
-                        continue;
-                    };
-                    renderer.save();
-                    renderer.transform(RenderMat2D(*xform.values()));
-                    renderer.draw_image(
-                        Some(render_image),
-                        entry.sampler,
-                        entry.blend_mode,
-                        opacity,
-                    );
-                    renderer.restore();
-                    stats.videos_drawn = stats.videos_drawn.saturating_add(1);
+                let opacity = transforms.render_opacity(node);
+                if opacity <= 0.0 {
+                    return;
                 }
-                DrawOp::Scripted { node, script_id } => {
-                    let flags = tree.flags(node);
-                    if flags.intersects(NodeFlags::ASLEEP)
-                        || flags.intersects(NodeFlags::COLLAPSED)
-                        || flags.intersects(NodeFlags::HIDDEN_IN_PLACE)
-                    {
-                        continue;
-                    }
-                    let opacity = transforms.render_opacity(node);
-                    if opacity <= 0.0 {
-                        continue;
-                    }
-                    let world = transforms.world(node);
-                    let cmds = scripts.draw_script(script_id, world, opacity, renderer, factory);
-                    if cmds > 0 {
-                        stats.scripts_drawn = stats.scripts_drawn.saturating_add(1);
-                    }
+                let Some(entry) = media.image(image_id) else {
+                    return;
+                };
+                let world = transforms.world(node);
+                let Some((render_image, xform)) = media.draw_transform(image_id, world) else {
+                    return;
+                };
+                renderer.save();
+                renderer.transform(RenderMat2D(*xform.values()));
+                renderer.draw_image(Some(render_image), entry.sampler, entry.blend_mode, opacity);
+                renderer.restore();
+                stats.images_drawn = stats.images_drawn.saturating_add(1);
+            }
+            DrawOp::Video { node, video_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
                 }
-                DrawOp::ChildCtx(child_ctx) => {
-                    self.draw_ctx(
-                        child_ctx, tree, transforms, layout, shapes, texts, media, videos, scripts,
-                        input, flights, renderer, factory, stats,
-                    );
+                let opacity = transforms.render_opacity(node);
+                if opacity <= 0.0 {
+                    return;
                 }
+                let Some(entry) = videos.video(video_id) else {
+                    return;
+                };
+                let world = transforms.world(node);
+                let Some((render_image, xform)) = videos.draw_transform(video_id, world) else {
+                    return;
+                };
+                renderer.save();
+                renderer.transform(RenderMat2D(*xform.values()));
+                renderer.draw_image(Some(render_image), entry.sampler, entry.blend_mode, opacity);
+                renderer.restore();
+                stats.videos_drawn = stats.videos_drawn.saturating_add(1);
+            }
+            DrawOp::Scripted { node, script_id } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = transforms.render_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let world = transforms.world(node);
+                let cmds = scripts.draw_script(script_id, world, opacity, renderer, factory);
+                if cmds > 0 {
+                    stats.scripts_drawn = stats.scripts_drawn.saturating_add(1);
+                }
+            }
+            DrawOp::ChildCtx(child_ctx) => {
+                self.draw_ctx(
+                    child_ctx, tree, transforms, layout, shapes, texts, media, videos, scripts,
+                    input, flights, renderer, factory, stats,
+                );
             }
         }
     }
@@ -962,6 +1040,7 @@ fn push_node_shape_clips(
 fn collect_subtree_ops(
     tree: &TreeTable,
     layout: &LayoutTable,
+    flights: &FlightTable,
     ctxs: &[StackingCtx],
     owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
@@ -974,7 +1053,10 @@ fn collect_subtree_ops(
     let mut child = tree.first_child(parent);
     while child.is_some() {
         let flags = tree.flags(child);
-        if !flags.intersects(NodeFlags::ASLEEP) && !flags.intersects(NodeFlags::COLLAPSED) {
+        if !flags.intersects(NodeFlags::ASLEEP)
+            && !flags.intersects(NodeFlags::COLLAPSED)
+            && !flights.is_surface_lifted(child)
+        {
             let child_ctx = tree.stacking_ctx(child);
             if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
                 if let Some(c) = ctxs.get(child_ctx.as_usize()).filter(|c| c.alive) {
@@ -1081,6 +1163,7 @@ fn collect_subtree_ops(
                     collect_subtree_ops(
                         tree,
                         layout,
+                        flights,
                         ctxs,
                         owner_to_clips,
                         clips,
@@ -1100,5 +1183,80 @@ fn collect_subtree_ops(
             }
         }
         child = tree.next_sibling(child);
+    }
+}
+
+fn collect_lifted_node_ops(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
+    clips: &[ClipEntry],
+    node: NodeIdx,
+    out: &mut Vec<DrawOp>,
+) {
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags::ASLEEP) || flags.intersects(NodeFlags::COLLAPSED) {
+        return;
+    }
+    let kind = tree.kind(node);
+    let pushed_clip = kind == NodeKind::Box
+        && (flags.contains(NodeFlags::CLIPS)
+            || layout.box_clips_overflow(BoxId(tree.payload(node))));
+    if kind == NodeKind::Box {
+        let box_id = BoxId(tree.payload(node));
+        if !layout.box_paints(box_id).is_empty() || layout.press_bg_color(box_id).is_some() {
+            out.push(DrawOp::BoxPaint { node, box_id });
+        }
+    }
+    if pushed_clip {
+        out.push(DrawOp::PushClipBox {
+            node,
+            box_id: BoxId(tree.payload(node)),
+        });
+    }
+    let shape_clips = push_node_shape_clips(owner_to_clips, clips, tree, node, out);
+    match kind {
+        NodeKind::Shape => {
+            out.push(DrawOp::Shape {
+                node,
+                shape_id: ShapeId(tree.payload(node)),
+            });
+        }
+        NodeKind::Text => {
+            out.push(DrawOp::Text {
+                node,
+                text_id: TextId(tree.payload(node)),
+            });
+        }
+        NodeKind::Image => {
+            out.push(DrawOp::Image {
+                node,
+                image_id: ImageId(tree.payload(node)),
+            });
+        }
+        NodeKind::Video => {
+            out.push(DrawOp::Video {
+                node,
+                video_id: VideoId(tree.payload(node)),
+            });
+        }
+        NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
+            out.push(DrawOp::Scripted {
+                node,
+                script_id: ScriptId(tree.payload(node)),
+            });
+        }
+        _ => {}
+    }
+    let mut child = tree.first_child(node);
+    while child.is_some() {
+        collect_lifted_node_ops(tree, layout, owner_to_clips, clips, child, out);
+        child = tree.next_sibling(child);
+    }
+    for _ in 0..shape_clips {
+        out.push(DrawOp::PopClip);
+    }
+    if pushed_clip {
+        out.push(DrawOp::PopClip);
     }
 }

@@ -1258,6 +1258,10 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
         }
     }
 
+    fn set_image(&mut self, name: &str, image: Option<Rc<dyn nuxie_render_api::RenderImage>>) {
+        let _ = self.inner.set_image_input(name, image);
+    }
+
     fn init(&mut self) -> std::result::Result<bool, nux_engine::ScriptError> {
         if !self
             .inner
@@ -1346,6 +1350,7 @@ impl EngineScriptArtboard {
         for batch in &template.init_batches {
             let _ = scene.apply_command_buffer(batch);
         }
+        scene.refresh_layout();
         Self {
             template,
             scene: Rc::new(RefCell::new(scene)),

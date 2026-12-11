@@ -587,6 +587,13 @@ impl LayoutTable {
         }
     }
 
+    #[inline]
+    pub fn has_flight_size_override(&self, id: BoxId) -> bool {
+        self.flight_size_overrides
+            .iter()
+            .any(|(bid, _, _)| *bid == id)
+    }
+
     /// Override physical corner radii `[tl, tr, br, bl]` for a flying box.
     pub fn set_flight_corner_override(&mut self, id: BoxId, corners: [f32; 4]) {
         if !self.is_alive(id) {
@@ -953,7 +960,10 @@ impl LayoutTable {
             self.children_scratch.clear();
             let mut child = tree.first_child(owner_node);
             while child.is_some() {
-                if !tree.flags(child).intersects(NodeFlags::LEAVING) {
+                if !tree
+                    .flags(child)
+                    .intersects(NodeFlags(NodeFlags::LEAVING.0 | NodeFlags::ASLEEP.0))
+                {
                     match tree.kind(child) {
                         NodeKind::Box => {
                             let child_box = BoxId(tree.payload(child));
@@ -1169,6 +1179,22 @@ impl LayoutTable {
                         {
                             if let Some(dirty) = self.box_path_dirty.get_mut(bi) {
                                 *dirty = true;
+                            }
+                            let ni = node.as_usize();
+                            if let Some(w_slot) = transforms.width.get_mut(ni) {
+                                *w_slot = new_rect.width;
+                            }
+                            if let Some(h_slot) = transforms.height.get_mut(ni) {
+                                *h_slot = new_rect.height;
+                            }
+                            let has_pivot = transforms.origin_x.get(ni).copied().unwrap_or(0.0)
+                                != 0.0
+                                || transforms.origin_y.get(ni).copied().unwrap_or(0.0) != 0.0;
+                            let has_rs = transforms.rotation.get(ni).copied().unwrap_or(0.0) != 0.0
+                                || transforms.scale_x.get(ni).copied().unwrap_or(1.0) != 1.0
+                                || transforms.scale_y.get(ni).copied().unwrap_or(1.0) != 1.0;
+                            if has_pivot && has_rs {
+                                tree.mark_dirty(node, DirtyBits::LOCAL_TRANSFORM);
                             }
                         }
                         if let Some(slot) = self.solved_rect.get_mut(bi) {
@@ -1420,6 +1446,8 @@ impl LayoutTable {
         let role = self.role.get(bi).copied().unwrap_or(CssRole::Box);
 
         if role == CssRole::Artboard {
+            style.box_sizing = taffy::BoxSizing::BorderBox;
+            style.display = taffy::Display::Block;
             if root_w.is_finite() && root_w > 0.0 {
                 style.size.width = Dimension::length(root_w);
             }

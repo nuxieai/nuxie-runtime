@@ -364,7 +364,7 @@ impl EngineAssetStore {
 /// DOD runtime file owning artboard definitions and named/indexed assets.
 #[derive(Clone)]
 pub struct EngineFile {
-    artboards: Vec<EngineArtboardDef>,
+    artboards: Rc<RefCell<Vec<EngineArtboardDef>>>,
     assets: Rc<RefCell<EngineAssetStore>>,
 }
 
@@ -376,7 +376,9 @@ impl EngineFile {
             return Err(PlayerError::InvalidSize);
         }
         Ok(Self {
-            artboards: vec![EngineArtboardDef::empty("main", width, height)],
+            artboards: Rc::new(RefCell::new(vec![EngineArtboardDef::empty(
+                "main", width, height,
+            )])),
             assets: Rc::new(RefCell::new(EngineAssetStore::default())),
         })
     }
@@ -385,7 +387,7 @@ impl EngineFile {
     /// by `nux-riv-convert`).
     pub fn from_artboards(artboards: Vec<EngineArtboardDef>) -> Self {
         Self {
-            artboards,
+            artboards: Rc::new(RefCell::new(artboards)),
             assets: Rc::new(RefCell::new(EngineAssetStore::default())),
         }
     }
@@ -400,23 +402,29 @@ impl EngineFile {
         if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
             return Err(PlayerError::InvalidSize);
         }
-        let idx = self.artboards.len();
-        self.artboards
-            .push(EngineArtboardDef::empty(name, width, height));
+        let mut artboards = self.artboards.borrow_mut();
+        let idx = artboards.len();
+        artboards.push(EngineArtboardDef::empty(name, width, height));
         Ok(idx)
     }
 
     #[inline]
     pub fn artboard_count(&self) -> usize {
-        self.artboards.len()
+        self.artboards.borrow().len()
     }
 
-    pub fn artboard(&self, index: usize) -> Option<&EngineArtboardDef> {
-        self.artboards.get(index)
+    pub fn artboard(&self, index: usize) -> Option<EngineArtboardDef> {
+        self.artboards.borrow().get(index).cloned()
     }
 
     pub fn artboard_index_by_name(&self, name: &str) -> Option<usize> {
-        self.artboards.iter().position(|a| a.name == name)
+        self.artboards.borrow().iter().position(|a| a.name == name)
+    }
+
+    /// Push all currently registered file assets (fonts, images, placeholders,
+    /// videos, artboard templates, scripts) into `scene`.
+    pub fn sync_into_scene(&self, scene: &mut Scene) {
+        self.assets.borrow().sync_into_scene(scene);
     }
 
     /// Set a fallback font used when a `TextStyle` does not name a specific font asset.
@@ -587,7 +595,8 @@ impl EngineFile {
         artboard_index: usize,
         batches: Vec<Vec<u8>>,
     ) -> bool {
-        let Some(def) = self.artboards.get_mut(artboard_index) else {
+        let mut artboards = self.artboards.borrow_mut();
+        let Some(def) = artboards.get_mut(artboard_index) else {
             return false;
         };
         let template = ScriptArtboardTemplate {
@@ -597,6 +606,7 @@ impl EngineFile {
             init_batches: batches.clone(),
         };
         def.init_nxcb = batches.into_iter().next().unwrap_or_default();
+        drop(artboards);
         self.assets
             .borrow_mut()
             .register_artboard_template(template);
@@ -639,11 +649,15 @@ impl EngineFile {
         artboard_index: usize,
         script_backend: Option<Box<dyn crate::script::ExternalScriptBackend>>,
     ) -> Result<EnginePlayer, PlayerError> {
-        let Some(def) = self.artboards.get(artboard_index) else {
-            return Err(PlayerError::ArtboardOutOfRange {
-                index: artboard_index,
-                count: self.artboards.len(),
-            });
+        let def = {
+            let artboards = self.artboards.borrow();
+            let Some(def) = artboards.get(artboard_index) else {
+                return Err(PlayerError::ArtboardOutOfRange {
+                    index: artboard_index,
+                    count: artboards.len(),
+                });
+            };
+            def.clone()
         };
         let mut scene = Scene::with_size(def.width, def.height);
         if let Some(backend) = script_backend {
@@ -817,6 +831,12 @@ impl<'a> EngineWriter<'a> {
         changed
     }
 
+    /// Sync any late-registered file assets (such as runtime image/video
+    /// placeholders registered during a driver round) into the scene immediately.
+    pub fn sync_file_assets(&mut self, file: &EngineFile) {
+        file.sync_into_scene(self.scene);
+    }
+
     #[inline]
     pub fn scene(&self) -> &Scene {
         self.scene
@@ -870,6 +890,13 @@ impl EnginePlayer {
     pub fn refresh_layout(&mut self) {
         self.sync_assets();
         self.scene.refresh_layout();
+    }
+
+    /// Pull late-arriving assets and re-initialize every live script that binds
+    /// a `ScriptInputArtboard` so cached artboard instances reflect updated templates.
+    pub fn refresh_script_input_artboards(&mut self) -> bool {
+        self.sync_assets();
+        self.scene.refresh_script_input_artboards()
     }
 
     /// Return a copy of `NXCB` batches recorded for this player (used when committing
@@ -1796,5 +1823,109 @@ mod tests {
         assert_eq!(out.presses[1].object, Some(ObjectRef::Id(32)));
         assert_eq!(out.presses[1].text.as_deref(), Some("hi!"));
         assert_eq!(player.scene.node_command_id(slot32), Some(32));
+    }
+
+    #[test]
+    fn component_origin_pivot_visibility_override_artboard_block_and_shared_artboards() {
+        use crate::nxcb::NxcbBuilder;
+        use crate::scene::{
+            PROP_COMPONENT_ORIGIN_X, PROP_COMPONENT_ORIGIN_Y, PROP_SCALE_X, PROP_SCALE_Y,
+            TYPE_LAYOUT_COMPONENT,
+        };
+        use nux_kernels::css_layout::keys as css_keys;
+
+        // 1. Artboard defaults to CSS Block so a width-auto child stretches to 342px.
+        // 2. ComponentOrigin (1039) with origin=(0.5, 0.5) pivots scale=2 around box center.
+        // 3. CSS visibility:visible child inside visibility:hidden wrapper is drawn and hit.
+        let mut file = EngineFile::new_empty(342.0, 200.0).expect("empty file");
+        let file_clone = file.clone();
+        let mut player = file.instantiate(0).expect("player");
+        let mut b = NxcbBuilder::new();
+        // Auto-width block child (id 1) of root artboard -> stretches to 342x40.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            // Scaled box (id 3): 20x20 at (0, 40) with ComponentOrigin(0.5, 0.5) & scale=2
+            // -> drawn world AABB is [-10, 30] x [30, 70].
+            .create(
+                3,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 20.0)
+            .set_number(ObjectRef::Id(3), PROP_SCALE_X, 2.0)
+            .set_number(ObjectRef::Id(3), PROP_SCALE_Y, 2.0)
+            .create(5, 1039, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(5), PROP_COMPONENT_ORIGIN_X, 0.5)
+            .set_number(ObjectRef::Id(5), PROP_COMPONENT_ORIGIN_Y, 0.5)
+            // Visibility: hidden wrapper (id 6) containing visible child (id 8).
+            .create(
+                6,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(7, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(6)), None)
+            .set_unsigned(ObjectRef::Id(7), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(7), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(7), css_keys::VISIBILITY, 1)
+            .create(8, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(6)), None)
+            .create(9, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(8)), None)
+            .set_unsigned(ObjectRef::Id(9), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(9), css_keys::WIDTH_KIND + 1, 12.0)
+            .set_unsigned(ObjectRef::Id(9), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(9), css_keys::HEIGHT_KIND + 1, 12.0)
+            .set_unsigned(ObjectRef::Id(9), css_keys::VISIBILITY, 0);
+
+        player.apply_command_buffer(&b.finish()).expect("apply");
+        player.refresh_layout();
+
+        let s1 = player.scene.command_slot(1).expect("s1");
+        let s3 = player.scene.command_slot(3).expect("s3");
+        let s6 = player.scene.command_slot(6).expect("s6");
+        let s8 = player.scene.command_slot(8).expect("s8");
+
+        let r1 = player.scene.node_layout_rect(s1).expect("r1");
+        assert!(
+            (r1.width - 342.0).abs() < 0.5,
+            "Artboard block default should stretch width-auto child to 342, got {r1:?}"
+        );
+
+        let b3 = player.scene.node_world_bounds(s3).expect("b3");
+        assert!(
+            (b3.min_x - (-10.0)).abs() < 0.1
+                && (b3.max_x - 30.0).abs() < 0.1
+                && (b3.min_y - 30.0).abs() < 0.1
+                && (b3.max_y - 70.0).abs() < 0.1,
+            "ComponentOrigin(0.5, 0.5) scale=2 must pivot about center: {b3:?}"
+        );
+
+        assert!(
+            !player.scene.node_is_drawn(s6),
+            "visibility:hidden wrapper is not drawn"
+        );
+        assert!(
+            player.scene.node_is_drawn(s8),
+            "visibility:visible child inside hidden wrapper IS drawn"
+        );
+        let hits = player.scene.hit_test_nodes_with_bounds(6.0, 66.0);
+        assert!(
+            hits.iter().any(|(slot, _)| *slot == s8) && !hits.iter().any(|(slot, _)| *slot == s6),
+            "hit test must return visible child s8={s8} and skip hidden wrapper s6={s6}: {hits:?}"
+        );
+
+        // 4. Shared artboard list across cloned EngineFile handles.
+        let idx = file
+            .add_empty_artboard("card", 100.0, 80.0)
+            .expect("add artboard");
+        assert_eq!(file_clone.artboard_index_by_name("card"), Some(idx));
     }
 }

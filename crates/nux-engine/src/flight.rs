@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use nux_kernels::math::mat2d::Mat2D;
+use nux_kernels::math::{mat2d::Mat2D, vec2d::Vec2D};
 use nuxie_render_api::ColorInt;
 
 use crate::id::{BoxId, NodeIdx};
@@ -202,8 +202,11 @@ struct ActiveSurfaceFlight {
     to_row_root: Option<NodeIdx>,
     last_from: WorldRect,
     last_to: WorldRect,
+    from_override: Option<WorldRect>,
+    live_end: Option<WorldRect>,
     has_from: bool,
     has_to: bool,
+    currently_lifted: bool,
     render_override: FlightRenderOverride,
 }
 
@@ -261,11 +264,30 @@ impl FlightTable {
         self.active_keyed.len()
     }
 
+    /// Whether `node` is currently lifted by an active in-place surface flight.
+    #[inline]
+    pub fn is_surface_lifted(&self, node: NodeIdx) -> bool {
+        self.active_surface
+            .iter()
+            .any(|f| f.currently_lifted && f.element == node)
+    }
+
+    /// Return all node indices currently lifted by an active in-place surface flight, in flight order.
+    pub fn active_surface_lifted_nodes(&self) -> Vec<NodeIdx> {
+        let mut out = Vec::with_capacity(self.active_surface.len());
+        for f in &self.active_surface {
+            if f.currently_lifted && !out.contains(&f.element) {
+                out.push(f.element);
+            }
+        }
+        out
+    }
+
     /// Return all node indices currently lifted by an active surface or keyed flight.
     pub fn active_lifted_nodes(&self) -> Vec<NodeIdx> {
         let mut out = Vec::with_capacity(self.active_surface.len() + self.active_keyed.len());
         for f in &self.active_surface {
-            if !out.contains(&f.element) {
+            if f.currently_lifted && !out.contains(&f.element) {
                 out.push(f.element);
             }
         }
@@ -275,6 +297,22 @@ impl FlightTable {
             }
         }
         out
+    }
+
+    /// Mark all currently lifted flight elements dirty so `TransformTable::update_dirty`
+    /// restores their resting `world` and `render_opacity` before endpoints are re-sampled.
+    pub fn mark_lifted_dirty_for_rest(&self, tree: &mut TreeTable) {
+        let bits = DirtyBits(DirtyBits::WORLD_TRANSFORM.0 | DirtyBits::OPACITY.0);
+        for f in &self.active_surface {
+            if f.currently_lifted && tree.is_idx_alive(f.element) {
+                tree.mark_dirty(f.element, bits);
+            }
+        }
+        for k in &self.active_keyed {
+            if tree.is_idx_alive(k.node) {
+                tree.mark_dirty(k.node, bits);
+            }
+        }
     }
 
     #[inline]
@@ -578,10 +616,23 @@ impl FlightTable {
         layout: &mut LayoutTable,
         transforms: &TransformTable,
     ) {
+        let mut interrupted_live: HashMap<NodeIdx, WorldRect> = HashMap::new();
+        for prev in &self.active_surface {
+            if prev.currently_lifted
+                && let Some(live) = prev.live_end
+            {
+                interrupted_live.insert(prev.element, live);
+            }
+        }
         self.end_surface_flights(tree, layout);
+        let _ = transforms;
         for &f in flights {
-            let from_rect = sample_world_rect(f.from, tree, layout, transforms);
-            let to_rect = sample_world_rect(f.to, tree, layout, transforms);
+            let from_override = interrupted_live
+                .get(&f.element)
+                .or_else(|| interrupted_live.get(&f.from))
+                .copied();
+            // Defer non-interrupted endpoint capture until after layout + transform
+            // settle so newly created or newly woken rows never seed stale/0x0 rects.
             self.active_surface.push(ActiveSurfaceFlight {
                 record_slot: f.record_slot,
                 element: f.element,
@@ -590,10 +641,13 @@ impl FlightTable {
                 _anchor: f.anchor,
                 from_row_root: f.from_row_root,
                 to_row_root: f.to_row_root,
-                last_from: from_rect.unwrap_or_default(),
-                last_to: to_rect.unwrap_or_default(),
-                has_from: from_rect.is_some(),
-                has_to: to_rect.is_some(),
+                last_from: from_override.unwrap_or_default(),
+                last_to: WorldRect::default(),
+                from_override,
+                live_end: None,
+                has_from: from_override.is_some(),
+                has_to: false,
+                currently_lifted: false,
                 render_override: FlightRenderOverride {
                     opacity: None,
                     shadow: None,
@@ -762,9 +816,55 @@ impl FlightTable {
         }
     }
 
+    /// Capture any newly laid-out endpoints for active surface flights whose
+    /// `has_from` or `has_to` was still `false` at `BeginFlights` time (e.g.
+    /// when `Detail` was created in the same batch as `BeginFlights`).
+    /// Returns `true` if at least one Layout-mode (`size_mode == 1`) flight now
+    /// has both endpoints and needs `apply_size_barrier` + layout re-solve.
+    pub fn capture_pending_layout_endpoints(
+        &mut self,
+        tree: &TreeTable,
+        layout: &LayoutTable,
+        transforms: &TransformTable,
+    ) -> bool {
+        let mut needs_layout_pass = false;
+        for f in &mut self.active_surface {
+            let Some(rec) = self.records.get(f.record_slot as usize).filter(|r| r.alive) else {
+                continue;
+            };
+            let was_ready = f.has_from && f.has_to;
+            if !f.has_from
+                && let Some(rect) = sample_world_rect_stopping_before(
+                    f.from,
+                    f.from_row_root,
+                    tree,
+                    layout,
+                    transforms,
+                )
+                && (rec.size_mode == 0 || rect.width > 0.0 || rect.height > 0.0)
+            {
+                f.last_from = rect;
+                f.has_from = true;
+            }
+            if !f.has_to
+                && let Some(rect) =
+                    sample_world_rect_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
+                && (rec.size_mode == 0 || rect.width > 0.0 || rect.height > 0.0)
+            {
+                f.last_to = rect;
+                f.has_to = true;
+            }
+            if !was_ready && f.has_from && f.has_to && rec.size_mode == 1 {
+                needs_layout_pass = true;
+            }
+        }
+        needs_layout_pass
+    }
+
     /// Barriers 3 & 4 (Pose + Settle): sample awake endpoints, write lifted world
     /// transforms & render overrides, advance keyed spring flights, and settle
-    /// descendants of every flying element.
+    /// descendants of every flying element. Returns `true` if the set of lifted
+    /// surface elements changed (requiring stacking-context draw order refresh).
     pub fn apply_pose_and_settle(
         &mut self,
         dt: f32,
@@ -772,13 +872,14 @@ impl FlightTable {
         layout: &LayoutTable,
         transforms: &mut TransformTable,
         walk_scratch: &mut Vec<(NodeIdx, bool, bool)>,
-    ) {
+    ) -> bool {
         if !self.has_active() {
-            return;
+            return false;
         }
 
         // 1. In-place surface flights (`BeginFlights`).
         let mut lifted_nodes: Vec<NodeIdx> = Vec::new();
+        let mut lift_set_changed = false;
         for f in &mut self.active_surface {
             let Some(rec) = self.records.get(f.record_slot as usize).filter(|r| r.alive) else {
                 continue;
@@ -786,13 +887,33 @@ impl FlightTable {
             if !tree.is_idx_alive(f.element) {
                 continue;
             }
-            // Update endpoint snapshots only when awake (retaining last settled pose when asleep).
+            let was_lifted = f.currently_lifted;
+            let from_has_size_hold = rec.size_mode == 1
+                && tree.kind(f.from).is_layout_box()
+                && layout.has_flight_size_override(BoxId(tree.payload(f.from)));
+            let to_has_size_hold = rec.size_mode == 1
+                && tree.kind(f.to).is_layout_box()
+                && layout.has_flight_size_override(BoxId(tree.payload(f.to)));
             let from_asleep = f
                 .from_row_root
                 .is_some_and(|r| tree.flags(r).intersects(NodeFlags::ASLEEP))
                 || tree.flags(f.from).intersects(NodeFlags::ASLEEP);
-            if !from_asleep && let Some(rect) = sample_world_rect(f.from, tree, layout, transforms)
+            if let Some(over) = f.from_override {
+                f.last_from = over;
+                f.has_from = true;
+            } else if !from_asleep
+                && let Some(mut rect) = sample_world_rect_stopping_before(
+                    f.from,
+                    f.from_row_root,
+                    tree,
+                    layout,
+                    transforms,
+                )
             {
+                if from_has_size_hold && f.has_from {
+                    rect.width = f.last_from.width;
+                    rect.height = f.last_from.height;
+                }
                 f.last_from = rect;
                 f.has_from = true;
             }
@@ -800,11 +921,23 @@ impl FlightTable {
                 .to_row_root
                 .is_some_and(|r| tree.flags(r).intersects(NodeFlags::ASLEEP))
                 || tree.flags(f.to).intersects(NodeFlags::ASLEEP);
-            if !to_asleep && let Some(rect) = sample_world_rect(f.to, tree, layout, transforms) {
+            if !to_asleep
+                && let Some(mut rect) =
+                    sample_world_rect_stopping_before(f.to, f.to_row_root, tree, layout, transforms)
+            {
+                if to_has_size_hold && f.has_to {
+                    rect.width = f.last_to.width;
+                    rect.height = f.last_to.height;
+                }
                 f.last_to = rect;
                 f.has_to = true;
             }
             if !f.has_from || !f.has_to {
+                f.currently_lifted = false;
+                if was_lifted {
+                    lift_set_changed = true;
+                }
+                self.render_overrides.remove(&f.element);
                 continue;
             }
 
@@ -815,28 +948,37 @@ impl FlightTable {
             let target_h = lerp(f.last_from.height, f.last_to.height, p);
 
             let elem_rect = node_size(f.element, tree, layout);
+            if rec.size_mode == 0 && (elem_rect.0 <= 1e-4 || elem_rect.1 <= 1e-4) {
+                f.currently_lifted = false;
+                if was_lifted {
+                    lift_set_changed = true;
+                }
+                self.render_overrides.remove(&f.element);
+                continue;
+            }
             let (sx, sy) = if rec.size_mode == 0 {
-                let sx = if elem_rect.0 > 1e-4 {
-                    target_w / elem_rect.0
-                } else {
-                    1.0
-                };
-                let sy = if elem_rect.1 > 1e-4 {
-                    target_h / elem_rect.1
-                } else {
-                    1.0
-                };
-                (sx, sy)
+                (target_w / elem_rect.0, target_h / elem_rect.1)
             } else {
                 (1.0, 1.0)
             };
 
+            f.currently_lifted = true;
+            if !was_lifted {
+                lift_set_changed = true;
+            }
+            let ancestor_opacity = lerp(f.last_from.opacity, f.last_to.opacity, p);
+            f.live_end = Some(WorldRect {
+                x: target_x,
+                y: target_y,
+                width: target_w,
+                height: target_h,
+                opacity: ancestor_opacity,
+            });
             let lifted = Mat2D::new(sx, 0.0, 0.0, sy, target_x, target_y);
             if let Some(slot) = transforms.world.get_mut(f.element.as_usize()) {
                 *slot = lifted;
             }
-            let blended_opacity =
-                (lerp(f.last_from.opacity, f.last_to.opacity, p) * rec.fade).clamp(0.0, 1.0);
+            let blended_opacity = (ancestor_opacity * rec.fade).clamp(0.0, 1.0);
             if let Some(op) = transforms.render_opacity.get_mut(f.element.as_usize()) {
                 *op = blended_opacity;
             }
@@ -904,6 +1046,7 @@ impl FlightTable {
         for node in lifted_nodes {
             propagate_lifted_descendants(node, tree, transforms, walk_scratch);
         }
+        lift_set_changed
     }
 }
 
@@ -940,19 +1083,53 @@ pub fn sample_world_rect(
     layout: &LayoutTable,
     transforms: &TransformTable,
 ) -> Option<WorldRect> {
+    sample_world_rect_stopping_before(node, None, tree, layout, transforms)
+}
+
+/// Sample a node's settled world-space bounding rectangle, accumulating
+/// ancestor opacity up to (but excluding) `stop_before` so a row root's own
+/// crossfade opacity does not double-multiply into `LiveFlight.fade`.
+fn sample_world_rect_stopping_before(
+    node: NodeIdx,
+    stop_before: Option<NodeIdx>,
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+) -> Option<WorldRect> {
     if !tree.is_idx_alive(node) {
         return None;
     }
     let world = transforms.world(node);
     let (w, h) = node_size(node, tree, layout);
-    let sx = world[0].hypot(world[1]);
-    let sy = world[2].hypot(world[3]);
+    let c0 = world * Vec2D::new(0.0, 0.0);
+    let c1 = world * Vec2D::new(w, 0.0);
+    let c2 = world * Vec2D::new(0.0, h);
+    let c3 = world * Vec2D::new(w, h);
+    let min_x = c0.x.min(c1.x).min(c2.x).min(c3.x);
+    let min_y = c0.y.min(c1.y).min(c2.y).min(c3.y);
+    let max_x = c0.x.max(c1.x).max(c2.x).max(c3.x);
+    let max_y = c0.y.max(c1.y).max(c2.y).max(c3.y);
+    let opacity = if let Some(stop) = stop_before {
+        let mut op = 1.0f32;
+        let mut cursor = node;
+        while cursor.is_some() && cursor != stop {
+            op *= transforms
+                .opacity
+                .get(cursor.as_usize())
+                .copied()
+                .unwrap_or(1.0);
+            cursor = tree.parent(cursor);
+        }
+        op
+    } else {
+        transforms.render_opacity(node)
+    };
     Some(WorldRect {
-        x: world[4],
-        y: world[5],
-        width: w * sx,
-        height: h * sy,
-        opacity: transforms.render_opacity(node),
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0.0),
+        height: (max_y - min_y).max(0.0),
+        opacity,
     })
 }
 

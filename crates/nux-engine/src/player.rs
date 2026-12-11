@@ -14,6 +14,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
 
 use nux_kernels::text::text_engine::FontRef;
 use nuxie_render_api::{Factory, RenderImage, Renderer};
@@ -450,6 +453,54 @@ impl EngineFile {
             .register_image(None, name, None, width, height)
     }
 
+    /// Reserve a named image placeholder slot if no image with `name` is registered yet.
+    pub fn register_image_placeholder_if_missing(&self, name: &str, width: f32, height: f32) {
+        if name.is_empty() {
+            return;
+        }
+        let mut store = self.assets.borrow_mut();
+        if !store.image_by_name.contains_key(name) {
+            store.register_image(None, name, None, width, height);
+        }
+    }
+
+    /// Reserve a named video placeholder entry if no video with `name` is registered yet.
+    pub fn register_video_placeholder_if_missing(&self, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let mut store = self.assets.borrow_mut();
+        if !store.video_by_name.contains_key(name) {
+            let id = store.alloc_id();
+            store.register_video(
+                name,
+                VideoAssetEntry {
+                    asset_id: id,
+                    source_key: name.to_owned(),
+                    content_type: "video/mp4".to_owned(),
+                    duration: 0.0,
+                    encoded_bytes: None,
+                },
+            );
+        }
+    }
+
+    pub fn has_image(&self, name: &str) -> bool {
+        self.assets.borrow().image_by_name.contains_key(name)
+    }
+
+    pub fn has_video(&self, name: &str) -> bool {
+        self.assets.borrow().video_by_name.contains_key(name)
+    }
+
+    pub fn has_script(&self, name: &str) -> bool {
+        self.assets.borrow().script_by_name.contains_key(name)
+    }
+
+    pub fn has_shader(&self, name: &str) -> bool {
+        self.assets.borrow().shader_by_name.contains_key(name)
+    }
+
     /// Register or update a decoded GPU image asset with an explicit numeric `asset_id` and `name`.
     pub fn register_image_with_id(
         &mut self,
@@ -558,6 +609,7 @@ impl EngineFile {
                 .map_err(|err| PlayerError::InitCommandFailed(format!("{err:?}")))?;
         }
         Ok(EnginePlayer {
+            id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
             scene,
             assets: Rc::clone(&self.assets),
             synced_asset_revision,
@@ -736,6 +788,7 @@ pub trait EngineDriver {
 
 /// Single-source-of-truth DOD player wrapping [`Scene`] and [`EngineDriver`].
 pub struct EnginePlayer {
+    id: u64,
     pub scene: Scene,
     assets: Rc<RefCell<EngineAssetStore>>,
     synced_asset_revision: u64,
@@ -754,6 +807,19 @@ pub struct EnginePlayer {
 }
 
 impl EnginePlayer {
+    /// Process-unique identifier for this live [`EnginePlayer`] instance.
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Pull late-arriving assets and re-solve dirty layout/transforms without
+    /// advancing clocks or animations.
+    pub fn refresh_layout(&mut self) {
+        self.sync_assets();
+        self.scene.refresh_layout();
+    }
+
     /// Return a copy of `NXCB` batches recorded for this player (used when committing
     /// a command-built artboard back into `EngineFile`).
     pub fn recorded_batches(&self) -> &[Vec<u8>] {
@@ -1433,5 +1499,93 @@ mod tests {
             .expect("sleep");
         player.step(&EngineStepInput::default()).expect("step");
         assert_eq!(player.awake_content_height(), None);
+    }
+
+    #[test]
+    fn editor_inspection_helpers_roundtrip() {
+        use crate::scene::{DriverPropertyKind, OwnedPropertyValue, default_property_value};
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let file = EngineFile::new_empty(400.0, 300.0).expect("empty file");
+        assert!(!file.has_image("missing.png"));
+        file.register_image_placeholder_if_missing("missing.png", 32.0, 16.0);
+        assert!(file.has_image("missing.png"));
+        file.register_video_placeholder_if_missing("clip.mp4");
+        assert!(file.has_video("clip.mp4"));
+
+        let mut p1 = file.instantiate(0).expect("p1");
+        let p2 = file.instantiate(0).expect("p2");
+        assert_ne!(p1.id(), p2.id());
+
+        let mut b = NxcbBuilder::new();
+        b.create(10, 409, Some(ObjectRef::Loaded(0)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 80.0)
+            .set_number(ObjectRef::Id(10), 18, 0.75)
+            .create(20, 409, Some(ObjectRef::Id(10)), None)
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 30.0);
+        p1.apply_command_buffer(&b.finish()).expect("apply");
+        p1.refresh_layout();
+
+        let slot10 = p1.scene.command_slot(10).expect("slot 10");
+        let slot11 = p1.scene.command_slot(11).expect("slot 11");
+        let slot20 = p1.scene.command_slot(20).expect("slot 20");
+        assert!(p1.scene.is_slot_alive(slot10));
+        assert_eq!(p1.scene.node_parent(slot10), Some(0));
+        assert_eq!(p1.scene.node_parent(slot20), Some(slot10));
+        assert!(p1.scene.node_children(slot10).contains(&slot20));
+        assert_eq!(p1.scene.node_ancestry(slot20), vec![slot20, slot10, 0]);
+        assert!(p1.scene.node_is_drawn(slot20));
+
+        let b10 = p1.scene.node_world_bounds(slot10).expect("bounds 10");
+        assert!((b10.max_x - b10.min_x - 120.0).abs() < 0.01);
+        assert!((b10.max_y - b10.min_y - 80.0).abs() < 0.01);
+
+        let hits = p1.scene.hit_test_nodes_with_bounds(10.0, 10.0);
+        let hit_slots: Vec<u32> = hits.iter().map(|(s, _)| *s).collect();
+        assert_eq!(hit_slots.first().copied(), Some(slot20));
+        assert!(hit_slots.contains(&slot10));
+
+        assert_eq!(
+            p1.scene
+                .read_property(slot10, 18, DriverPropertyKind::Number),
+            Some(OwnedPropertyValue::Number(0.75))
+        );
+        assert_eq!(
+            p1.scene
+                .read_property(slot11, css_keys::WIDTH_KIND + 1, DriverPropertyKind::Number),
+            Some(OwnedPropertyValue::Number(120.0))
+        );
+        assert_eq!(
+            default_property_value(409, 18, DriverPropertyKind::Number),
+            Some(OwnedPropertyValue::Number(1.0))
+        );
+        assert_eq!(
+            default_property_value(
+                css_keys::LAYOUT_CSS_STYLE,
+                css_keys::WIDTH_KIND + 1,
+                DriverPropertyKind::Number
+            ),
+            Some(OwnedPropertyValue::Number(css_keys::default_value(
+                css_keys::WIDTH_KIND + 1
+            )))
+        );
     }
 }

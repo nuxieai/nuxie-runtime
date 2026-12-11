@@ -73,6 +73,12 @@ pub enum ScriptListenerInvocation {
     },
 }
 
+impl Default for ScriptListenerInvocation {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
 impl ScriptListenerInvocation {
     pub fn pointer(
         position: Vec2D,

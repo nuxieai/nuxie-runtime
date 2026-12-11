@@ -295,6 +295,7 @@ impl DodOccurrence {
             let source_key = asset.map_or("", |a| a.source_key.as_str());
             let content_type = asset.map_or("", |a| a.content_type.as_str());
             let embedded = asset.and_then(|a| a.encoded_bytes.as_deref());
+            let component_name = self.player.scene.node_name(entry.node).unwrap_or("");
             let info = NuxVideoInfo {
                 struct_size: u32::try_from(std::mem::size_of::<NuxVideoInfo>()).unwrap_or(u32::MAX),
                 component_id: vid.as_usize(),
@@ -305,7 +306,7 @@ impl DodOccurrence {
                 volume: entry.volume,
                 rate: entry.playback_rate,
                 muted: u32::from(entry.muted),
-                wants_play: u32::from(!entry.paused && !entry.ended && !entry.suspended),
+                wants_play: u32::from(entry.wants_play()),
                 audio_policy: entry.audio_policy,
                 source_key: NuxStringView {
                     data: source_key.as_ptr().cast(),
@@ -320,11 +321,11 @@ impl DodOccurrence {
                     len: embedded.map_or(0, |b| b.len()),
                 },
                 component_name: NuxStringView {
-                    data: ptr::null(),
-                    len: 0,
+                    data: component_name.as_ptr().cast(),
+                    len: component_name.len(),
                 },
-                priority: 0,
-                readiness: 0,
+                priority: entry.priority,
+                readiness: entry.readiness,
                 source_artboard_index: 0,
                 source_component_id: vid.as_usize(),
             };

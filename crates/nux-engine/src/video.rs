@@ -9,7 +9,7 @@
 //!   `nuxie-video-host` with zero `CoreHandle` or `mechanical_port` dependency.
 //! - Zero per-frame cost when `videos.is_empty()`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use nux_kernels::css_layout::replaced::resolve_replaced_size;
@@ -76,6 +76,43 @@ pub enum VideoDecoderAction {
     Dispose,
 }
 
+/// Playback lifecycle event consumed by `nux_player_video_next_event`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineVideoEvent {
+    State(VideoPlaybackState),
+    FirstFrame,
+    Looped,
+    PlayBlocked,
+    Error,
+    ResourceLimited(bool),
+}
+
+/// Opt-in media event consumed by `nux_player_video_next_media_event`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EngineVideoMediaEvent {
+    Ended,
+    Pause,
+    Playing,
+    TimeUpdate(f64),
+    DurationChange(f64),
+}
+
+/// Plain-text caption cue on `[start, end)` seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineCaptionCue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+pub const VIDEO_MEDIA_EVENT_ENDED: u32 = 1 << 0;
+pub const VIDEO_MEDIA_EVENT_PAUSE: u32 = 1 << 1;
+pub const VIDEO_MEDIA_EVENT_PLAYING: u32 = 1 << 2;
+pub const VIDEO_MEDIA_EVENT_TIMEUPDATE: u32 = 1 << 3;
+pub const VIDEO_MEDIA_EVENT_DURATIONCHANGE: u32 = 1 << 4;
+const VIDEO_MEDIA_EVENT_ALL: u32 = 0x1f;
+const VIDEO_EVENT_QUEUE_CAP: usize = 64;
+
 /// Registered `VideoAsset` metadata & optional embedded bytes.
 #[derive(Clone, Debug)]
 pub struct VideoAssetEntry {
@@ -120,10 +157,21 @@ pub struct VideoEntry {
     pub drawn_by_script: bool,
 
     pub seek_generation: u64,
+    pub decoder_generation: u64,
+    pub source_generation: u64,
     pub suspended: bool,
+    pub suspension_mask: u32,
+    pub playback_or_seek_started: bool,
+    pub has_first_frame: bool,
     pub frame_pts: f64,
     pub frame_image: Option<Rc<dyn RenderImage>>,
     pub pending_actions: Vec<VideoDecoderAction>,
+    pub events: VecDeque<EngineVideoEvent>,
+    pub media_event_mask: u32,
+    pub media_events: VecDeque<EngineVideoMediaEvent>,
+    pub last_timeupdate_sec: f64,
+    pub caption_language: String,
+    pub caption_cues: Vec<EngineCaptionCue>,
 }
 
 impl VideoEntry {
@@ -159,11 +207,77 @@ impl VideoEntry {
             state: VideoPlaybackState::Opening,
             drawn_by_script: false,
             seek_generation: 0,
+            decoder_generation: 0,
+            source_generation: 0,
             suspended: false,
+            suspension_mask: 0,
+            playback_or_seek_started: false,
+            has_first_frame: false,
             frame_pts: 0.0,
             frame_image: None,
             pending_actions: Vec::new(),
+            events: VecDeque::new(),
+            media_event_mask: 0,
+            media_events: VecDeque::new(),
+            last_timeupdate_sec: f64::NEG_INFINITY,
+            caption_language: String::new(),
+            caption_cues: Vec::new(),
         }
+    }
+
+    fn push_event(&mut self, event: EngineVideoEvent) {
+        if self.events.len() >= VIDEO_EVENT_QUEUE_CAP {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    fn push_media_event(&mut self, bit: u32, event: EngineVideoMediaEvent) {
+        if (self.media_event_mask & bit) == 0 {
+            return;
+        }
+        if self.media_events.len() >= VIDEO_EVENT_QUEUE_CAP {
+            self.media_events.pop_front();
+        }
+        self.media_events.push_back(event);
+    }
+
+    fn set_state(&mut self, next: VideoPlaybackState) {
+        if self.state != next {
+            self.state = next;
+            self.push_event(EngineVideoEvent::State(next));
+        }
+    }
+
+    #[inline]
+    pub fn wants_play(&self) -> bool {
+        self.asset_id != u32::MAX
+            && !self.paused
+            && !self.ended
+            && !self.suspended
+            && self.suspension_mask == 0
+            && !matches!(
+                self.state,
+                VideoPlaybackState::Failed | VideoPlaybackState::Disposed
+            )
+    }
+
+    #[inline]
+    pub fn has_explicit_poster(&self) -> bool {
+        self.poster_asset_id != u32::MAX
+    }
+
+    #[inline]
+    pub fn holds_explicit_poster(&self) -> bool {
+        self.has_explicit_poster() && self.paused && !self.playback_or_seek_started
+    }
+
+    #[inline]
+    pub fn wants_paused_first_frame(&self) -> bool {
+        self.asset_id != u32::MAX
+            && !self.has_explicit_poster()
+            && self.paused
+            && !self.has_first_frame
     }
 
     #[inline]
@@ -398,10 +512,20 @@ impl VideoTable {
                     v.ended = false;
                     v.frame_image = None;
                     v.frame_pts = 0.0;
-                    v.state = VideoPlaybackState::Opening;
+                    v.playback_or_seek_started = false;
+                    v.has_first_frame = false;
+                    v.set_state(VideoPlaybackState::Opening);
                     v.seek_generation = v.seek_generation.saturating_add(1);
+                    v.decoder_generation = v.decoder_generation.saturating_add(1);
+                    v.source_generation = v.source_generation.saturating_add(1);
                 }
                 v.duration = asset_dur.filter(|d| *d > 0.0).unwrap_or(0.0);
+                if v.duration > 0.0 {
+                    v.push_media_event(
+                        VIDEO_MEDIA_EVENT_DURATIONCHANGE,
+                        EngineVideoMediaEvent::DurationChange(v.duration),
+                    );
+                }
             } else if let Some(dur) = asset_dur
                 && dur > 0.0
             {
@@ -430,6 +554,7 @@ impl VideoTable {
                 v.autoplay = a;
                 if a != 0 && v.paused {
                     v.paused = false;
+                    v.playback_or_seek_started = true;
                     v.pending_actions.push(VideoDecoderAction::Play);
                 }
                 c
@@ -521,9 +646,11 @@ impl VideoTable {
                 v.paused = paused;
                 if c {
                     if paused {
-                        v.state = VideoPlaybackState::Paused;
+                        v.set_state(VideoPlaybackState::Paused);
                         v.pending_actions.push(VideoDecoderAction::Pause);
+                        v.push_media_event(VIDEO_MEDIA_EVENT_PAUSE, EngineVideoMediaEvent::Pause);
                     } else {
+                        v.playback_or_seek_started = true;
                         if v.ended {
                             v.ended = false;
                             v.position = v.loop_start;
@@ -533,8 +660,12 @@ impl VideoTable {
                                 generation: v.seek_generation,
                             });
                         }
-                        v.state = VideoPlaybackState::Playing;
+                        v.set_state(VideoPlaybackState::Playing);
                         v.pending_actions.push(VideoDecoderAction::Play);
+                        v.push_media_event(
+                            VIDEO_MEDIA_EVENT_PLAYING,
+                            EngineVideoMediaEvent::Playing,
+                        );
                     }
                 }
                 c
@@ -554,8 +685,9 @@ impl VideoTable {
                 }
                 v.position = clamped;
                 v.ended = false;
+                v.playback_or_seek_started = true;
                 v.seek_generation = v.seek_generation.saturating_add(1);
-                v.state = VideoPlaybackState::Seeking;
+                v.set_state(VideoPlaybackState::Seeking);
                 v.pending_actions.push(VideoDecoderAction::Seek {
                     seconds: clamped,
                     generation: v.seek_generation,
@@ -599,10 +731,19 @@ impl VideoTable {
                     v.pending_actions.push(VideoDecoderAction::Play);
                 }
             }
-            if v.asset_id == u32::MAX || v.paused || v.suspended || v.ended {
+            if v.asset_id == u32::MAX
+                || v.paused
+                || v.suspended
+                || v.suspension_mask != 0
+                || v.ended
+                || matches!(
+                    v.state,
+                    VideoPlaybackState::Failed | VideoPlaybackState::Disposed
+                )
+            {
                 continue;
             }
-            v.state = VideoPlaybackState::Playing;
+            v.set_state(VideoPlaybackState::Playing);
             stats.playing_videos = stats.playing_videos.saturating_add(1);
             stats.owes_time = true;
 
@@ -624,20 +765,44 @@ impl VideoTable {
                 if v.looping {
                     let span = (end_bound - v.loop_start).max(1e-6);
                     v.position = v.loop_start + ((v.position - v.loop_start) % span);
+                    v.push_event(EngineVideoEvent::Looped);
                 } else {
                     v.position = end_bound;
                     v.ended = true;
                     v.paused = true;
-                    v.state = VideoPlaybackState::Ended;
+                    v.set_state(VideoPlaybackState::Ended);
+                    v.push_media_event(VIDEO_MEDIA_EVENT_ENDED, EngineVideoMediaEvent::Ended);
                 }
+            }
+            if (v.media_event_mask & VIDEO_MEDIA_EVENT_TIMEUPDATE) != 0
+                && (v.position - v.last_timeupdate_sec).abs() >= 0.25
+            {
+                v.last_timeupdate_sec = v.position;
+                let pos = v.position;
+                v.push_media_event(
+                    VIDEO_MEDIA_EVENT_TIMEUPDATE,
+                    EngineVideoMediaEvent::TimeUpdate(pos),
+                );
             }
         }
         stats
     }
 
+    /// Whether `id` currently has a decoded poster image available to draw.
+    pub fn has_poster_image(&self, id: VideoId) -> bool {
+        self.video(id).is_some_and(|v| {
+            v.poster_asset_id != u32::MAX && self.posters.contains_key(&v.poster_asset_id)
+        })
+    }
+
     /// Resolve the active texture (`frame_image` or poster fallback) for drawing or measurement.
     pub fn active_texture(&self, id: VideoId) -> Option<&dyn RenderImage> {
         let v = self.video(id)?;
+        if v.holds_explicit_poster()
+            && let Some(poster) = self.posters.get(&v.poster_asset_id)
+        {
+            return Some(poster.as_ref());
+        }
         if let Some(frame) = v.frame_image.as_deref() {
             return Some(frame);
         }
@@ -645,6 +810,291 @@ impl VideoTable {
             return self.posters.get(&v.poster_asset_id).map(Rc::as_ref);
         }
         None
+    }
+
+    /// Queue a host decision (`1=pause`, `6=suspend-reason`, `7=reenter`, `8=dispose`).
+    /// Returns `Ok(changed)` or `Err(())` for invalid arguments/state.
+    pub fn enqueue_host_command(
+        &mut self,
+        id: VideoId,
+        kind: u32,
+        value: f64,
+        reason: u32,
+    ) -> Result<Option<bool>, ()> {
+        match kind {
+            1 | 7 | 8 => {}
+            6 if (value == 0.0 || value == 1.0) && matches!(reason, 1 | 2 | 4 | 8) => {}
+            _ => return Err(()),
+        }
+        let Some(v) = self.video_mut(id) else {
+            return Ok(None);
+        };
+        if v.state == VideoPlaybackState::Disposed && kind != 8 {
+            return Err(());
+        }
+        match kind {
+            1 => {
+                if !v.paused {
+                    v.paused = true;
+                    v.set_state(VideoPlaybackState::Paused);
+                    v.pending_actions.push(VideoDecoderAction::Pause);
+                    v.push_media_event(VIDEO_MEDIA_EVENT_PAUSE, EngineVideoMediaEvent::Pause);
+                }
+            }
+            6 => {
+                let was_suspended = v.suspension_mask != 0;
+                let was_limited = (v.suspension_mask & 8) != 0;
+                if value == 1.0 {
+                    v.suspension_mask |= reason;
+                } else {
+                    v.suspension_mask &= !reason;
+                }
+                let is_suspended = v.suspension_mask != 0;
+                let is_limited = (v.suspension_mask & 8) != 0;
+                if was_limited != is_limited {
+                    v.push_event(EngineVideoEvent::ResourceLimited(is_limited));
+                }
+                if !was_suspended && is_suspended {
+                    v.pending_actions.push(VideoDecoderAction::Pause);
+                } else if was_suspended && !is_suspended && v.wants_play() {
+                    v.pending_actions.push(VideoDecoderAction::Play);
+                }
+            }
+            7 => {
+                if v.reentry == 1 {
+                    v.position = v.loop_start;
+                    v.ended = false;
+                    v.playback_or_seek_started = true;
+                    v.seek_generation = v.seek_generation.saturating_add(1);
+                    v.pending_actions.push(VideoDecoderAction::Seek {
+                        seconds: v.position,
+                        generation: v.seek_generation,
+                    });
+                }
+                if v.wants_play() {
+                    v.pending_actions.push(VideoDecoderAction::Play);
+                }
+            }
+            8 => {
+                v.paused = true;
+                v.frame_image = None;
+                v.set_state(VideoPlaybackState::Disposed);
+                v.pending_actions.push(VideoDecoderAction::Dispose);
+            }
+            _ => return Err(()),
+        }
+        Ok(Some(true))
+    }
+
+    /// Drain pending decoder actions and apply one decoder observation (`0..=6`).
+    /// Returns `Ok(Some((actions, current_generation, changed)))` or `Ok(None)` if not found.
+    pub fn step_host_observation(
+        &mut self,
+        id: VideoId,
+        observation: u32,
+        generation: u64,
+        value: f64,
+    ) -> Result<Option<(Vec<VideoDecoderAction>, u64, bool)>, ()> {
+        if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
+            return Err(());
+        }
+        let Some(v) = self.video_mut(id) else {
+            return Ok(None);
+        };
+        let before = (
+            v.state,
+            v.seek_generation,
+            v.position.to_bits(),
+            v.duration.to_bits(),
+        );
+        if observation == 6 && generation == v.seek_generation {
+            if matches!(
+                v.state,
+                VideoPlaybackState::Failed | VideoPlaybackState::Disposed
+            ) {
+                return Ok(Some((Vec::new(), v.seek_generation, false)));
+            }
+            v.paused = true;
+            v.set_state(VideoPlaybackState::Failed);
+            v.push_event(EngineVideoEvent::Error);
+            return Ok(Some((
+                vec![VideoDecoderAction::Dispose],
+                v.seek_generation,
+                true,
+            )));
+        }
+        let mut actions = std::mem::take(&mut v.pending_actions);
+        if generation == v.seek_generation {
+            match observation {
+                1 => {
+                    if value > 0.0 && v.duration.to_bits() != value.to_bits() {
+                        v.duration = value;
+                        v.push_media_event(
+                            VIDEO_MEDIA_EVENT_DURATIONCHANGE,
+                            EngineVideoMediaEvent::DurationChange(value),
+                        );
+                    }
+                    if v.state == VideoPlaybackState::Opening {
+                        v.set_state(VideoPlaybackState::Ready);
+                    }
+                    if v.wants_play() {
+                        v.playback_or_seek_started = true;
+                        actions.push(VideoDecoderAction::Play);
+                    }
+                }
+                2 => {
+                    v.playback_or_seek_started = true;
+                    v.set_state(VideoPlaybackState::Playing);
+                    v.push_media_event(VIDEO_MEDIA_EVENT_PLAYING, EngineVideoMediaEvent::Playing);
+                }
+                3 => {
+                    if v.looping {
+                        v.position = v.loop_start;
+                        v.ended = false;
+                        v.seek_generation = v.seek_generation.saturating_add(1);
+                        v.push_event(EngineVideoEvent::Looped);
+                        actions.push(VideoDecoderAction::Seek {
+                            seconds: v.loop_start,
+                            generation: v.seek_generation,
+                        });
+                        if v.wants_play() {
+                            actions.push(VideoDecoderAction::Play);
+                        }
+                    } else {
+                        v.ended = true;
+                        v.paused = true;
+                        v.set_state(VideoPlaybackState::Ended);
+                        v.push_media_event(VIDEO_MEDIA_EVENT_ENDED, EngineVideoMediaEvent::Ended);
+                    }
+                }
+                4 => {
+                    v.set_state(VideoPlaybackState::Buffering);
+                }
+                5 => {
+                    v.paused = true;
+                    v.set_state(VideoPlaybackState::Paused);
+                    v.push_event(EngineVideoEvent::PlayBlocked);
+                }
+                _ => {}
+            }
+        }
+        if v.state == VideoPlaybackState::Disposed {
+            v.frame_image = None;
+        }
+        let after = (
+            v.state,
+            v.seek_generation,
+            v.position.to_bits(),
+            v.duration.to_bits(),
+        );
+        Ok(Some((actions, v.seek_generation, before != after)))
+    }
+
+    /// Present a decoded host frame image if `generation` matches the current seek generation.
+    /// Returns `Ok(Some(changed))` or `Ok(None)` if not found.
+    pub fn present_host_frame(
+        &mut self,
+        id: VideoId,
+        generation: u64,
+        pts: f64,
+        make_image: impl FnOnce() -> Result<Rc<dyn RenderImage>, ()>,
+    ) -> Result<Option<bool>, ()> {
+        if !pts.is_finite() || pts < 0.0 {
+            return Err(());
+        }
+        let Some(v) = self.video_mut(id) else {
+            return Ok(None);
+        };
+        if generation != v.seek_generation
+            || matches!(
+                v.state,
+                VideoPlaybackState::Failed | VideoPlaybackState::Disposed
+            )
+        {
+            return Ok(Some(false));
+        }
+        let image = make_image()?;
+        let was_first = !v.has_first_frame;
+        v.frame_image = Some(image);
+        v.frame_pts = pts;
+        v.has_first_frame = true;
+        if was_first {
+            v.push_event(EngineVideoEvent::FirstFrame);
+        }
+        if matches!(
+            v.state,
+            VideoPlaybackState::Opening
+                | VideoPlaybackState::Seeking
+                | VideoPlaybackState::Buffering
+        ) {
+            let next = if v.wants_play() {
+                VideoPlaybackState::Playing
+            } else {
+                VideoPlaybackState::Ready
+            };
+            v.set_state(next);
+        }
+        Ok(Some(true))
+    }
+
+    pub fn pop_event(&mut self, id: VideoId) -> Option<EngineVideoEvent> {
+        self.video_mut(id)?.events.pop_front()
+    }
+
+    pub fn set_media_event_mask(&mut self, id: VideoId, mask: u32) -> Result<Option<()>, ()> {
+        if (mask & !VIDEO_MEDIA_EVENT_ALL) != 0 {
+            return Err(());
+        }
+        let Some(v) = self.video_mut(id) else {
+            return Ok(None);
+        };
+        v.media_event_mask = mask;
+        Ok(Some(()))
+    }
+
+    pub fn pop_media_event(&mut self, id: VideoId) -> Option<EngineVideoMediaEvent> {
+        self.video_mut(id)?.media_events.pop_front()
+    }
+
+    pub fn set_caption_track(
+        &mut self,
+        id: VideoId,
+        language: String,
+        cues: Vec<EngineCaptionCue>,
+    ) -> Option<()> {
+        let v = self.video_mut(id)?;
+        v.caption_language = language;
+        v.caption_cues = cues;
+        Some(())
+    }
+
+    pub fn active_caption(&self, id: VideoId) -> Option<(&str, String)> {
+        let v = self.video(id)?;
+        let pos = v.position;
+        let mut active = Vec::new();
+        for cue in &v.caption_cues {
+            if pos >= cue.start && pos < cue.end {
+                active.push(cue.text.as_str());
+            }
+        }
+        Some((v.caption_language.as_str(), active.join("\n")))
+    }
+
+    pub fn set_loop_range(&mut self, id: VideoId, start: f64, end: f64) -> Result<Option<()>, ()> {
+        if !start.is_finite()
+            || !end.is_finite()
+            || start < 0.0
+            || end < 0.0
+            || (end > 0.0 && end <= start)
+        {
+            return Err(());
+        }
+        let Some(v) = self.video_mut(id) else {
+            return Ok(None);
+        };
+        v.loop_start = start;
+        v.loop_end = end;
+        Ok(Some(()))
     }
 
     /// Measure a `Video` leaf node for Taffy using CSS replaced-element aspect-ratio sizing.

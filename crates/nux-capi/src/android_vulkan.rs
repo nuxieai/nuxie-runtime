@@ -1519,7 +1519,7 @@ fn with_android_vulkan_video(
     component_id: usize,
     present: impl FnOnce(
         &mut AndroidVulkanRendererState,
-        &nuxie::CoreHandle,
+        super::video::VideoTarget<'_>,
         &super::ArtboardOccurrence,
     ) -> Result<(), NuxStatus>,
 ) -> NuxStatus {
@@ -1527,7 +1527,7 @@ fn with_android_vulkan_video(
         super::video::status((|| {
             let _renderer = enter_handle(renderer, HandleKind::AndroidVulkanRenderer)?;
             let renderer = unsafe { &*renderer };
-            super::video::with_video(player, component_id, |video, occurrence| {
+            super::video::with_video_target(player, component_id, |video, occurrence| {
                 match &occurrence.renderer_domain {
                     RendererDomainBinding::AndroidVulkan { domain, generation }
                         if Arc::ptr_eq(domain, &renderer.domain)
@@ -1559,7 +1559,7 @@ pub unsafe extern "C" fn nux_player_video_present_android_vulkan(
         player,
         component_id,
         |state, video, occurrence| unsafe {
-            super::video::present_frame(video, occurrence, frame, |w, h, row, pixels| {
+            super::video::present_frame_target(video, occurrence, frame, |w, h, row, pixels| {
                 state
                     .factory
                     .borrow_mut()
@@ -1618,7 +1618,7 @@ pub unsafe extern "C" fn nux_player_video_present_android_hardware_buffer(
                 return Err(NuxStatus::InvalidArgument);
             }
             let color = video_color(frame.color_matrix, frame.color_range)?;
-            super::video::present_image(
+            super::video::present_image_target(
                 video,
                 occurrence,
                 frame.generation,

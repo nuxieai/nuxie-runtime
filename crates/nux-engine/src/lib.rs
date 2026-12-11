@@ -58,7 +58,8 @@ pub use rig::{
 pub use scene::{
     AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, EngineClipLayer,
     EngineIslandError, EngineIslandFrame, EngineScrollRegion, EngineTextFieldError,
-    EngineTextFieldLook, FrameDrawStats, PressReport, Scene, StepReport,
+    EngineTextFieldLook, EngineTextGeometryError, EngineTextInputGeometry, EngineTextRunGeometry,
+    FrameDrawStats, PressReport, Scene, StepReport,
 };
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,
@@ -78,6 +79,6 @@ pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;
 pub use tree::{ChildIter, DirtyBits, NodeFlags, NodeKind, TreeTable};
 pub use video::{
-    VideoAdvanceStats, VideoAssetEntry, VideoDecoderAction, VideoEntry, VideoPlaybackState,
-    VideoTable,
+    EngineCaptionCue, EngineVideoEvent, EngineVideoMediaEvent, VideoAdvanceStats, VideoAssetEntry,
+    VideoDecoderAction, VideoEntry, VideoPlaybackState, VideoTable,
 };

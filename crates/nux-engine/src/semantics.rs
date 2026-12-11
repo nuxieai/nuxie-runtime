@@ -77,6 +77,7 @@ pub struct SemanticNodeSnapshot {
     pub heading_level: u32,
     pub trait_flags: u32,
     pub state_flags: u32,
+    pub actions: u32,
     pub bounds: Aabb,
     pub focused: bool,
 }
@@ -317,6 +318,9 @@ impl SemanticsTable {
             if focused {
                 state_flags |= STATE_BIT_FOCUSED;
             }
+            let disabled = (state_flags & STATE_BIT_DISABLED) != 0;
+            let pressable = tree.flags(node).contains(NodeFlags::PRESSABLE);
+            let actions = if !disabled && pressable { 1u32 } else { 0u32 };
             let sib_idx = *sibling_counter;
             *sibling_counter = sibling_counter.saturating_add(1);
             out.push(SemanticNodeSnapshot {
@@ -331,6 +335,7 @@ impl SemanticsTable {
                 heading_level: e.heading_level,
                 trait_flags: e.trait_flags,
                 state_flags,
+                actions,
                 bounds,
                 focused,
             });

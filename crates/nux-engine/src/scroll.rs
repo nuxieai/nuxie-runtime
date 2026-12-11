@@ -1053,6 +1053,37 @@ impl ScrollTable {
             .map(|(i, s)| (ScrollId(i as u32), s))
     }
 
+    /// Directly set a scroller's content offset in artboard-local content units,
+    /// stopping active inertia. Returns `Some(changed)` or `None` if not alive.
+    pub fn set_content_offset(
+        &mut self,
+        id: ScrollId,
+        offset_x: f32,
+        offset_y: f32,
+    ) -> Option<bool> {
+        let s = self.scrolls.get_mut(id.as_usize()).filter(|s| s.alive)?;
+        let next_x = if s.direction.allows_x() {
+            offset_x
+        } else {
+            0.0
+        };
+        let next_y = if s.direction.allows_y() {
+            offset_y
+        } else {
+            0.0
+        };
+        if s.offset_x.to_bits() == next_x.to_bits() && s.offset_y.to_bits() == next_y.to_bits() {
+            return Some(false);
+        }
+        s.offset_x = next_x;
+        s.offset_y = next_y;
+        s.velocity_x = 0.0;
+        s.velocity_y = 0.0;
+        s.snap_target_x = None;
+        s.snap_target_y = None;
+        Some(true)
+    }
+
     /// Move `id`'s content by `(dx, dy)` in wheel-delta sense (negative `dy` moves
     /// content up, increasing `offset_y`), clamped to `0..=max_scroll`.
     /// Returns `true` iff either scroll offset changed.

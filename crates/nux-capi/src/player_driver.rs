@@ -689,7 +689,11 @@ fn with_writer(
     writer: *mut NuxSceneWriter,
     object: *const NuxSceneObject,
     out_changed: *mut bool,
-    body: impl FnOnce(&mut SceneWriter<'static>, &SceneObject) -> Result<bool, SceneWriteError>,
+    dod_body: impl FnOnce(
+        &mut nuxie::engine::EngineWriter<'static>,
+        nuxie::engine::ObjectRef,
+    ) -> Result<bool, NuxStatus>,
+    legacy_body: impl FnOnce(&mut SceneWriter<'static>, &SceneObject) -> Result<bool, SceneWriteError>,
 ) -> NuxStatus {
     {
         let _writer_call = match enter_handle(writer, HandleKind::SceneWriter) {
@@ -702,21 +706,62 @@ fn with_writer(
         };
         // The handle is registered only while its turn's `drive` call runs,
         // and the turn holds the scene borrowed for exactly that long.
-        let WriterBackend::Legacy(scene_ptr) = (unsafe { &(*writer).backend }) else {
-            return NuxStatus::InvalidArgument;
-        };
-        let Some(scene) = (unsafe { scene_ptr.as_mut() }) else {
-            return NuxStatus::RuntimeError;
-        };
-        match body(scene, &object) {
-            Ok(changed) => {
-                if !out_changed.is_null() {
-                    unsafe { *out_changed = changed };
+        match unsafe { &(*writer).backend } {
+            WriterBackend::Dod(writer_ptr) => {
+                let Some(engine_writer) = (unsafe { writer_ptr.as_mut() }) else {
+                    return NuxStatus::RuntimeError;
+                };
+                let Some(target) = crate::dod_backend::scene_object_to_engine_ref(&object) else {
+                    return NuxStatus::NotFound;
+                };
+                if engine_writer
+                    .scene()
+                    .object_schema_type_key(target)
+                    .is_none()
+                {
+                    return NuxStatus::NotFound;
                 }
-                NuxStatus::Ok
+                match dod_body(engine_writer, target) {
+                    Ok(changed) => {
+                        if !out_changed.is_null() {
+                            unsafe { *out_changed = changed };
+                        }
+                        NuxStatus::Ok
+                    }
+                    Err(status) => status,
+                }
             }
-            Err(error) => write_status(error),
+            WriterBackend::Legacy(scene_ptr) => {
+                let Some(scene) = (unsafe { scene_ptr.as_mut() }) else {
+                    return NuxStatus::RuntimeError;
+                };
+                match legacy_body(scene, &object) {
+                    Ok(changed) => {
+                        if !out_changed.is_null() {
+                            unsafe { *out_changed = changed };
+                        }
+                        NuxStatus::Ok
+                    }
+                    Err(error) => write_status(error),
+                }
+            }
         }
+    }
+}
+
+fn dod_require_property_kind(
+    engine: &nuxie::engine::EngineWriter<'_>,
+    target: nuxie::engine::ObjectRef,
+    property_key: u16,
+    expected: nuxie::engine::DriverPropertyKind,
+) -> Result<(), NuxStatus> {
+    match engine
+        .scene()
+        .object_supports_driver_property(target, property_key, expected)
+    {
+        None => Err(NuxStatus::NotFound),
+        Some(false) => Err(NuxStatus::InvalidArgument),
+        Some(true) => Ok(()),
     }
 }
 
@@ -737,9 +782,24 @@ pub unsafe extern "C" fn nux_scene_writer_set_number(
     out_changed: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        with_writer(writer, object, out_changed, |scene, object| {
-            scene.set_number(object, property_key, value)
-        })
+        with_writer(
+            writer,
+            object,
+            out_changed,
+            |engine, target| {
+                if !value.is_finite() {
+                    return Err(NuxStatus::InvalidArgument);
+                }
+                dod_require_property_kind(
+                    engine,
+                    target,
+                    property_key,
+                    nuxie::engine::DriverPropertyKind::Number,
+                )?;
+                Ok(engine.set_number(target, property_key, value))
+            },
+            |scene, object| scene.set_number(object, property_key, value),
+        )
     })
 }
 
@@ -754,9 +814,21 @@ pub unsafe extern "C" fn nux_scene_writer_set_unsigned(
     out_changed: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        with_writer(writer, object, out_changed, |scene, object| {
-            scene.set_unsigned(object, property_key, value)
-        })
+        with_writer(
+            writer,
+            object,
+            out_changed,
+            |engine, target| {
+                dod_require_property_kind(
+                    engine,
+                    target,
+                    property_key,
+                    nuxie::engine::DriverPropertyKind::Unsigned,
+                )?;
+                Ok(engine.set_unsigned(target, property_key, value))
+            },
+            |scene, object| scene.set_unsigned(object, property_key, value),
+        )
     })
 }
 
@@ -770,9 +842,21 @@ pub unsafe extern "C" fn nux_scene_writer_set_bool(
     out_changed: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        with_writer(writer, object, out_changed, |scene, object| {
-            scene.set_bool(object, property_key, value)
-        })
+        with_writer(
+            writer,
+            object,
+            out_changed,
+            |engine, target| {
+                dod_require_property_kind(
+                    engine,
+                    target,
+                    property_key,
+                    nuxie::engine::DriverPropertyKind::Bool,
+                )?;
+                Ok(engine.set_bool(target, property_key, value))
+            },
+            |scene, object| scene.set_bool(object, property_key, value),
+        )
     })
 }
 
@@ -788,9 +872,21 @@ pub unsafe extern "C" fn nux_scene_writer_set_color(
     out_changed: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        with_writer(writer, object, out_changed, |scene, object| {
-            scene.set_color(object, property_key, value)
-        })
+        with_writer(
+            writer,
+            object,
+            out_changed,
+            |engine, target| {
+                dod_require_property_kind(
+                    engine,
+                    target,
+                    property_key,
+                    nuxie::engine::DriverPropertyKind::Color,
+                )?;
+                Ok(engine.set_color(target, property_key, value))
+            },
+            |scene, object| scene.set_color(object, property_key, value),
+        )
     })
 }
 
@@ -809,9 +905,21 @@ pub unsafe extern "C" fn nux_scene_writer_set_text(
             Ok(text) => text,
             Err(status) => return status,
         };
-        with_writer(writer, object, out_changed, |scene, object| {
-            scene.set_text(object, property_key, &text)
-        })
+        with_writer(
+            writer,
+            object,
+            out_changed,
+            |engine, target| {
+                dod_require_property_kind(
+                    engine,
+                    target,
+                    property_key,
+                    nuxie::engine::DriverPropertyKind::Text,
+                )?;
+                Ok(engine.set_text(target, property_key, &text))
+            },
+            |scene, object| scene.set_text(object, property_key, &text),
+        )
     })
 }
 
@@ -831,9 +939,13 @@ pub unsafe extern "C" fn nux_scene_writer_reset(
     out_changed: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        with_writer(writer, object, out_changed, |scene, object| {
-            scene.reset(object)
-        })
+        with_writer(
+            writer,
+            object,
+            out_changed,
+            |_engine, _target| Ok(false),
+            |scene, object| scene.reset(object),
+        )
     })
 }
 
@@ -1261,9 +1373,13 @@ pub unsafe extern "C" fn nux_scene_writer_replace_instance(
     out_changed: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        with_writer(writer, host, out_changed, |scene, host| {
-            scene.replace_instance(host)
-        })
+        with_writer(
+            writer,
+            host,
+            out_changed,
+            |_engine, _target| Err(NuxStatus::InvalidArgument),
+            |scene, host| scene.replace_instance(host),
+        )
     })
 }
 
@@ -1281,9 +1397,13 @@ fn with_row(
         Ok(key) => key,
         Err(status) => return status,
     };
-    with_writer(writer, list, out_changed, |scene, list| {
-        body(scene, list, key)
-    })
+    with_writer(
+        writer,
+        list,
+        out_changed,
+        |_engine, _target| Err(NuxStatus::InvalidArgument),
+        |scene, list| body(scene, list, key),
+    )
 }
 
 /// Mount a row by `key` at the end of the keyed list `list`: a fresh

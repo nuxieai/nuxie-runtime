@@ -47,7 +47,61 @@ pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObje
     })
 }
 
-/// DOD file state backing `nux_file_new_empty*` with zero `mechanical_port` objects.
+/// Check whether `.riv` bytes contain only constructs supported by `nux-riv-convert`
+/// and `nux-engine` (no retired ViewModels/DataBind/Listeners/KeyedRowHost/etc.).
+pub(crate) fn can_import_riv_via_dod(bytes: &[u8]) -> bool {
+    let Ok(decoded) = nuxie_binary::read_runtime_file_with_scripting(bytes) else {
+        return false;
+    };
+    if decoded.artboards().is_empty() {
+        return false;
+    }
+    if !decoded.scripting_file_assets_with_contents().is_empty() {
+        // Keep embedded/external asset-hooked `.riv` tests on the legacy path until Stage 5e.
+        return false;
+    }
+    for obj_id in 0..decoded.object_count() {
+        let Some(obj) = decoded.object(obj_id) else {
+            continue;
+        };
+        let name = obj.type_name;
+        if name.starts_with("ViewModel")
+            || name.starts_with("DataBind")
+            || name.starts_with("DataConverter")
+            || name.starts_with("StateMachineListener")
+            || name.starts_with("Listener")
+            || name.starts_with("CustomProperty")
+            || name.starts_with("Text")
+            || matches!(
+                name,
+                "ArtboardComponentList"
+                    | "KeyedRowHost"
+                    | "KeyedRowArtboard"
+                    | "SemanticData"
+                    | "ScrollConstraint"
+                    | "LayoutCssStyle"
+                    | "LiveStep"
+                    | "LiveStepUnit"
+                    | "LiveFlight"
+                    | "Video"
+                    | "VideoAsset"
+                    | "ScriptAsset"
+                    | "ShaderAsset"
+                    | "ScriptedDrawable"
+                    | "ScriptedLayout"
+                    | "ScriptedPathEffect"
+                    | "ScriptedTransition"
+                    | "ScriptedInterpolator"
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// DOD file state backing `nux_file_new_empty*` and converted `.riv` files with zero
+/// `mechanical_port` objects.
 pub(crate) struct DodFile {
     pub(crate) engine: RefCell<EngineFile>,
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
@@ -69,6 +123,34 @@ impl DodFile {
             #[cfg(feature = "scripting")]
             script_host: Rc::new(RefCell::new(nuxie::EngineScriptHost::new())),
         })
+    }
+
+    pub(crate) fn from_riv_bytes(
+        bytes: &[u8],
+        mut factory: Box<dyn Factory>,
+    ) -> Result<(Self, nuxie::riv_convert::ConvertedRiv), String> {
+        let (mut engine, converted) = nuxie::riv_convert::convert_riv_to_engine_file(
+            bytes,
+            &nuxie::riv_convert::ConvertOptions::default(),
+        )
+        .map_err(|err| err.to_string())?;
+        for asset in &converted.assets {
+            if asset.type_name == "ImageAsset"
+                && let Some(img_bytes) = asset.bytes.as_deref()
+                && let Ok(img) = factory.decode_image(img_bytes)
+            {
+                engine.register_image_with_id(asset.asset_id, &asset.name, Rc::from(img));
+            }
+        }
+        Ok((
+            Self {
+                engine: RefCell::new(engine),
+                factory: Rc::new(RefCell::new(factory)),
+                #[cfg(feature = "scripting")]
+                script_host: Rc::new(RefCell::new(nuxie::EngineScriptHost::new())),
+            },
+            converted,
+        ))
     }
 
     pub(crate) fn register_font(&self, name: &str, bytes: &[u8]) -> Result<(u32, bool), NuxStatus> {
@@ -633,14 +715,25 @@ pub(crate) fn run_dod_step(
     let mut focus_inputs = Vec::new();
     let mut focus_input_results = Vec::new();
     if step.focus_input_count > 0 {
+        if step.focus_input_count > super::NUX_PLAYER_STEP_MAX_FOCUS_INPUTS {
+            return Err(NuxStatus::LimitExceeded);
+        }
         if step.focus_inputs.is_null() {
             return Err(NuxStatus::NullArgument);
         }
         let slice =
             unsafe { std::slice::from_raw_parts(step.focus_inputs, step.focus_input_count) };
+        let mut total_text_bytes = 0usize;
         for fi in slice {
             match fi.kind {
                 super::NUX_PLAYER_FOCUS_KIND_TEXT => {
+                    if fi.text.len > super::NUX_PLAYER_STEP_MAX_TEXT_BYTES {
+                        return Err(NuxStatus::LimitExceeded);
+                    }
+                    total_text_bytes = total_text_bytes
+                        .checked_add(fi.text.len)
+                        .filter(|total| *total <= super::NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL)
+                        .ok_or(NuxStatus::LimitExceeded)?;
                     let bytes = unsafe { borrowed_byte_slice(fi.text.data.cast(), fi.text.len) }?;
                     let text = std::str::from_utf8(bytes)
                         .map_err(|_| NuxStatus::InvalidArgument)?
@@ -648,8 +741,17 @@ pub(crate) fn run_dod_step(
                     focus_inputs.push(EngineFocusInput::InsertText(text));
                     focus_input_results.push(1);
                 }
-                super::NUX_PLAYER_FOCUS_KIND_KEY
-                | super::NUX_PLAYER_FOCUS_KIND_NEXT
+                super::NUX_PLAYER_FOCUS_KIND_KEY => {
+                    if fi.key_code > u32::from(u16::MAX)
+                        || fi.modifiers & !15 != 0
+                        || fi.pressed > 1
+                        || fi.repeat > 1
+                    {
+                        return Err(NuxStatus::InvalidArgument);
+                    }
+                    focus_input_results.push(0);
+                }
+                super::NUX_PLAYER_FOCUS_KIND_NEXT
                 | super::NUX_PLAYER_FOCUS_KIND_PREVIOUS
                 | super::NUX_PLAYER_FOCUS_KIND_CLEAR => {
                     focus_input_results.push(0);

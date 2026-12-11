@@ -644,6 +644,13 @@ pub struct SpringTransition {
     pub spring: InterpolatorDef,
 }
 
+/// Typed error returned by checked state machine input accessors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmInputError {
+    NotFound,
+    TypeMismatch,
+}
+
 /// Natively-flat SoA table owning all motion definitions and active playing motions.
 pub struct MotionTable {
     animations: Vec<AnimationDef>,
@@ -2064,6 +2071,200 @@ impl MotionTable {
             }
         }
         matched
+    }
+
+    pub fn set_motion_bool(
+        &mut self,
+        motion_id: CommandId,
+        name: &str,
+        value: bool,
+    ) -> Result<(), SmInputError> {
+        let &slot = self
+            .motion_map
+            .get(&motion_id)
+            .ok_or(SmInputError::NotFound)?;
+        let m = self
+            .playing
+            .get_mut(slot)
+            .filter(|m| m.alive)
+            .ok_or(SmInputError::NotFound)?;
+        let PlayingKind::StateMachine {
+            def_idx, inputs, ..
+        } = &mut m.kind
+        else {
+            return Err(SmInputError::NotFound);
+        };
+        let input_idx = self
+            .state_machines
+            .get(*def_idx)
+            .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            .ok_or(SmInputError::NotFound)?;
+        match inputs.get_mut(input_idx) {
+            Some(SmInputValue::Bool(b)) => {
+                *b = value;
+                Ok(())
+            }
+            Some(_) => Err(SmInputError::TypeMismatch),
+            None => Err(SmInputError::NotFound),
+        }
+    }
+
+    pub fn set_motion_number(
+        &mut self,
+        motion_id: CommandId,
+        name: &str,
+        value: f32,
+    ) -> Result<(), SmInputError> {
+        let &slot = self
+            .motion_map
+            .get(&motion_id)
+            .ok_or(SmInputError::NotFound)?;
+        let m = self
+            .playing
+            .get_mut(slot)
+            .filter(|m| m.alive)
+            .ok_or(SmInputError::NotFound)?;
+        let PlayingKind::StateMachine {
+            def_idx, inputs, ..
+        } = &mut m.kind
+        else {
+            return Err(SmInputError::NotFound);
+        };
+        let input_idx = self
+            .state_machines
+            .get(*def_idx)
+            .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            .ok_or(SmInputError::NotFound)?;
+        match inputs.get_mut(input_idx) {
+            Some(SmInputValue::Number(n)) => {
+                *n = value;
+                Ok(())
+            }
+            Some(_) => Err(SmInputError::TypeMismatch),
+            None => Err(SmInputError::NotFound),
+        }
+    }
+
+    pub fn fire_motion_trigger(
+        &mut self,
+        motion_id: CommandId,
+        name: &str,
+    ) -> Result<(), SmInputError> {
+        let &slot = self
+            .motion_map
+            .get(&motion_id)
+            .ok_or(SmInputError::NotFound)?;
+        let m = self
+            .playing
+            .get_mut(slot)
+            .filter(|m| m.alive)
+            .ok_or(SmInputError::NotFound)?;
+        let PlayingKind::StateMachine {
+            def_idx, inputs, ..
+        } = &mut m.kind
+        else {
+            return Err(SmInputError::NotFound);
+        };
+        let input_idx = self
+            .state_machines
+            .get(*def_idx)
+            .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            .ok_or(SmInputError::NotFound)?;
+        match inputs.get_mut(input_idx) {
+            Some(SmInputValue::Trigger(fired)) => {
+                *fired = true;
+                Ok(())
+            }
+            Some(_) => Err(SmInputError::TypeMismatch),
+            None => Err(SmInputError::NotFound),
+        }
+    }
+
+    pub fn get_motion_bool(&self, motion_id: CommandId, name: &str) -> Result<bool, SmInputError> {
+        let &slot = self
+            .motion_map
+            .get(&motion_id)
+            .ok_or(SmInputError::NotFound)?;
+        let m = self
+            .playing
+            .get(slot)
+            .filter(|m| m.alive)
+            .ok_or(SmInputError::NotFound)?;
+        let PlayingKind::StateMachine {
+            def_idx, inputs, ..
+        } = &m.kind
+        else {
+            return Err(SmInputError::NotFound);
+        };
+        let input_idx = self
+            .state_machines
+            .get(*def_idx)
+            .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            .ok_or(SmInputError::NotFound)?;
+        match inputs.get(input_idx) {
+            Some(SmInputValue::Bool(b)) => Ok(*b),
+            Some(_) => Err(SmInputError::TypeMismatch),
+            None => Err(SmInputError::NotFound),
+        }
+    }
+
+    pub fn get_motion_number(&self, motion_id: CommandId, name: &str) -> Result<f32, SmInputError> {
+        let &slot = self
+            .motion_map
+            .get(&motion_id)
+            .ok_or(SmInputError::NotFound)?;
+        let m = self
+            .playing
+            .get(slot)
+            .filter(|m| m.alive)
+            .ok_or(SmInputError::NotFound)?;
+        let PlayingKind::StateMachine {
+            def_idx, inputs, ..
+        } = &m.kind
+        else {
+            return Err(SmInputError::NotFound);
+        };
+        let input_idx = self
+            .state_machines
+            .get(*def_idx)
+            .and_then(|sm| sm.inputs.iter().position(|i| i.name == name))
+            .ok_or(SmInputError::NotFound)?;
+        match inputs.get(input_idx) {
+            Some(SmInputValue::Number(n)) => Ok(*n),
+            Some(_) => Err(SmInputError::TypeMismatch),
+            None => Err(SmInputError::NotFound),
+        }
+    }
+
+    pub fn motion_input_count(&self, motion_id: CommandId) -> usize {
+        let Some(&slot) = self.motion_map.get(&motion_id) else {
+            return 0;
+        };
+        let Some(m) = self.playing.get(slot).filter(|m| m.alive) else {
+            return 0;
+        };
+        let PlayingKind::StateMachine { def_idx, .. } = &m.kind else {
+            return 0;
+        };
+        self.state_machines
+            .get(*def_idx)
+            .map_or(0, |sm| sm.inputs.len())
+    }
+
+    /// Return `(name, kind)` (`0=bool`, `1=number`, `2=trigger`) for input `index`.
+    pub fn motion_input_at(&self, motion_id: CommandId, index: usize) -> Option<(&str, u8)> {
+        let &slot = self.motion_map.get(&motion_id)?;
+        let m = self.playing.get(slot).filter(|m| m.alive)?;
+        let PlayingKind::StateMachine { def_idx, .. } = &m.kind else {
+            return None;
+        };
+        let inp = self.state_machines.get(*def_idx)?.inputs.get(index)?;
+        let kind = match inp.default {
+            SmInputKind::Bool(_) => 0,
+            SmInputKind::Number(_) => 1,
+            SmInputKind::Trigger => 2,
+        };
+        Some((inp.name.as_str(), kind))
     }
 
     /// Start a standalone damped-spring property transition (Magic Move flight).

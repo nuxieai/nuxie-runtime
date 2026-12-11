@@ -13,9 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nux_engine::motion::{
-    MotionPart, PROP_KEYED_OBJECT_ID, TYPE_LINEAR_ANIMATION, TYPE_STATE_MACHINE,
-};
+use nux_engine::motion::{MotionPart, PROP_KEYED_OBJECT_ID};
 use nux_engine::nxcb::NxcbBuilder;
 use nux_engine::player::{EngineArtboardDef, EngineFile, EngineMotionMeta};
 use nux_engine::scene::{
@@ -91,6 +89,7 @@ pub struct ConvertedArtboard {
     pub nxcb: Vec<u8>,
     pub animations: Vec<ConvertedMotion>,
     pub state_machines: Vec<ConvertedMotion>,
+    pub default_state_machine_index: Option<usize>,
     pub object_count: usize,
     pub diagnostics: Vec<ConvertDiagnostic>,
 }
@@ -193,6 +192,7 @@ pub fn convert_riv_to_engine_file(
                     name: m.name.clone(),
                     definition_id: m.definition_id,
                     is_state_machine: false,
+                    targets: m.targets.clone(),
                 })
                 .collect(),
             state_machines: ab
@@ -202,8 +202,10 @@ pub fn convert_riv_to_engine_file(
                     name: m.name.clone(),
                     definition_id: m.definition_id,
                     is_state_machine: true,
+                    targets: m.targets.clone(),
                 })
                 .collect(),
+            default_state_machine_index: ab.default_state_machine_index,
         })
         .collect();
     let mut engine_file = EngineFile::from_artboards(artboards);
@@ -536,78 +538,178 @@ fn convert_artboard(
         }
     }
 
-    // Group sequential motion streams (in `.riv`, KeyedObject/KeyedProperty/KeyFrame follow
-    // their owning LinearAnimation; Layers/States/Transitions follow their owning StateMachine).
+    // Group linear animations and state machines from the artboard's decoded
+    // animation/state-machine tables (`nuxie_binary` stores them outside the
+    // component-only `artboard_local_object_slots`).
+    // Use one artboard-shared target list so StateMachines playing any artboard animation share
+    // the exact same `KeyedObject::objectId` target indices.
     let mut animations: Vec<ConvertedMotion> = Vec::new();
     let mut state_machines: Vec<ConvertedMotion> = Vec::new();
-    let mut current_anim_targets: Option<(usize, HashMap<CommandId, u32>)> = None;
+    let mut shared_targets: Vec<CommandId> = Vec::new();
+    let mut shared_target_map: HashMap<CommandId, u32> = HashMap::new();
 
-    for &local_idx in &motion_indices {
-        let Some(obj) = slots.get(local_idx).copied().flatten() else {
-            continue;
-        };
-        let Some(part) = MotionPart::from_type_key(obj.type_key) else {
-            continue;
-        };
-        if matches!(
-            part,
-            MotionPart::CubicEase
-                | MotionPart::CubicValue
-                | MotionPart::Elastic
-                | MotionPart::Spring
-        ) {
-            continue;
-        }
-        let cmd_id = alloc_id();
-        builder.create(cmd_id, obj.type_key, None, None);
+    for anim in file.artboard_linear_animations(artboard_index) {
+        let anim_cmd = alloc_id();
+        builder.create(anim_cmd, anim.object.type_key, None, None);
+        let anim_name = anim
+            .object
+            .string_property("name")
+            .unwrap_or_default()
+            .to_string();
+        animations.push(ConvertedMotion {
+            name: anim_name,
+            kind: MotionKind::LinearAnimation,
+            definition_id: anim_cmd,
+            targets: Vec::new(),
+        });
+        emit_motion_properties(
+            &mut builder,
+            anim.object,
+            anim_cmd,
+            &interp_local_to_cmd,
+            None,
+        );
 
-        let mut keyed_object_slot_override: Option<u32> = None;
-        if obj.type_key == TYPE_LINEAR_ANIMATION {
-            let anim_name = obj.string_property("name").unwrap_or_default().to_string();
-            let anim_idx = animations.len();
-            animations.push(ConvertedMotion {
-                name: anim_name,
-                kind: MotionKind::LinearAnimation,
-                definition_id: cmd_id,
-                targets: Vec::new(),
-            });
-            current_anim_targets = Some((anim_idx, HashMap::new()));
-        } else if obj.type_key == TYPE_STATE_MACHINE {
-            let sm_name = obj.string_property("name").unwrap_or_default().to_string();
-            state_machines.push(ConvertedMotion {
-                name: sm_name,
-                kind: MotionKind::StateMachine,
-                definition_id: cmd_id,
-                targets: Vec::new(),
-            });
-            current_anim_targets = None;
-        } else if part == MotionPart::KeyedObject
-            && let Some((anim_idx, ref mut target_map)) = current_anim_targets
-        {
-            let target_local = read_u32_prop(obj, PROP_KEYED_OBJECT_ID).unwrap_or(0) as usize;
+        for ko in &anim.keyed_objects {
+            let target_local = read_u32_prop(ko.object, PROP_KEYED_OBJECT_ID).unwrap_or(0) as usize;
+            let mut keyed_object_slot_override: Option<u32> = None;
             if let Some(&target_cmd) = local_to_cmd.get(&target_local) {
-                let slot = if let Some(&existing) = target_map.get(&target_cmd) {
+                let slot = if let Some(&existing) = shared_target_map.get(&target_cmd) {
                     existing
                 } else {
-                    let s = animations[anim_idx].targets.len() as u32;
-                    animations[anim_idx].targets.push(target_cmd);
-                    target_map.insert(target_cmd, s);
+                    let s = shared_targets.len() as u32;
+                    shared_targets.push(target_cmd);
+                    shared_target_map.insert(target_cmd, s);
                     s
                 };
                 keyed_object_slot_override = Some(slot);
             }
+            let ko_cmd = alloc_id();
+            builder.create(ko_cmd, ko.object.type_key, None, None);
+            emit_motion_properties(
+                &mut builder,
+                ko.object,
+                ko_cmd,
+                &interp_local_to_cmd,
+                keyed_object_slot_override,
+            );
+            for kp in &ko.keyed_properties {
+                let kp_cmd = alloc_id();
+                builder.create(kp_cmd, kp.object.type_key, None, None);
+                emit_motion_properties(&mut builder, kp.object, kp_cmd, &interp_local_to_cmd, None);
+                for kf in &kp.key_frames {
+                    if MotionPart::from_type_key(kf.object.type_key).is_none() {
+                        continue;
+                    }
+                    let kf_cmd = alloc_id();
+                    builder.create(kf_cmd, kf.object.type_key, None, None);
+                    emit_motion_properties(
+                        &mut builder,
+                        kf.object,
+                        kf_cmd,
+                        &interp_local_to_cmd,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    for sm in file.artboard_state_machine_graphs(artboard_index) {
+        let sm_cmd = alloc_id();
+        builder.create(sm_cmd, sm.object.type_key, None, None);
+        let sm_name = sm
+            .object
+            .string_property("name")
+            .unwrap_or_default()
+            .to_string();
+        state_machines.push(ConvertedMotion {
+            name: sm_name,
+            kind: MotionKind::StateMachine,
+            definition_id: sm_cmd,
+            targets: Vec::new(),
+        });
+        emit_motion_properties(&mut builder, sm.object, sm_cmd, &interp_local_to_cmd, None);
+
+        for input_opt in &sm.inputs {
+            let inp_cmd = alloc_id();
+            if let Some(inp) = input_opt
+                && MotionPart::from_type_key(inp.type_key).is_some()
+            {
+                builder.create(inp_cmd, inp.type_key, None, None);
+                emit_motion_properties(&mut builder, inp, inp_cmd, &interp_local_to_cmd, None);
+            } else {
+                // Keep 0-based input indices aligned with TransitionCondition.inputId.
+                builder.create(inp_cmd, 59, None, None);
+            }
         }
 
-        // Track motion IDs too so state-machine cross-references can resolve.
-        interp_local_to_cmd.insert(local_idx, cmd_id);
-        emit_motion_properties(
-            &mut builder,
-            obj,
-            cmd_id,
-            &interp_local_to_cmd,
-            keyed_object_slot_override,
-        );
+        for layer in &sm.layers {
+            let layer_cmd = alloc_id();
+            builder.create(layer_cmd, layer.object.type_key, None, None);
+            emit_motion_properties(
+                &mut builder,
+                layer.object,
+                layer_cmd,
+                &interp_local_to_cmd,
+                None,
+            );
+            for st in &layer.states {
+                let st_cmd = alloc_id();
+                if let Some(st_obj) = st.object
+                    && MotionPart::from_type_key(st_obj.type_key).is_some()
+                {
+                    builder.create(st_cmd, st_obj.type_key, None, None);
+                    emit_motion_properties(
+                        &mut builder,
+                        st_obj,
+                        st_cmd,
+                        &interp_local_to_cmd,
+                        None,
+                    );
+                } else {
+                    // Keep 0-based state indices aligned with StateTransition.stateToId.
+                    builder.create(st_cmd, 61, None, None);
+                }
+                for tr in &st.transitions {
+                    let tr_cmd = alloc_id();
+                    builder.create(tr_cmd, tr.object.type_key, None, None);
+                    emit_motion_properties(
+                        &mut builder,
+                        tr.object,
+                        tr_cmd,
+                        &interp_local_to_cmd,
+                        None,
+                    );
+                    for cond in &tr.conditions {
+                        if MotionPart::from_type_key(cond.type_key).is_none() {
+                            continue;
+                        }
+                        let cond_cmd = alloc_id();
+                        builder.create(cond_cmd, cond.type_key, None, None);
+                        emit_motion_properties(
+                            &mut builder,
+                            cond,
+                            cond_cmd,
+                            &interp_local_to_cmd,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
     }
+
+    for anim in &mut animations {
+        anim.targets = shared_targets.clone();
+    }
+    for sm in &mut state_machines {
+        sm.targets = shared_targets.clone();
+    }
+    const PROP_ARTBOARD_DEFAULT_SM_ID: u16 = 236;
+    let default_state_machine_index = read_u32_prop(artboard, PROP_ARTBOARD_DEFAULT_SM_ID)
+        .map(|idx| idx as usize)
+        .filter(|&idx| idx < state_machines.len());
 
     // Optional auto-play of the first animation.
     if options.auto_play_first_animation
@@ -634,6 +736,7 @@ fn convert_artboard(
         nxcb: builder.finish(),
         animations,
         state_machines,
+        default_state_machine_index,
         object_count: emitted_components.len() + 2,
         diagnostics,
     })
@@ -737,10 +840,11 @@ fn emit_motion_properties(
         if prop.key == PROP_KEYED_OBJECT_ID && keyed_object_slot_override.is_some() {
             continue;
         }
-        let is_id_prop =
-            property_by_key_in_hierarchy(obj.type_key, prop.key).is_some_and(|(_, sp)| {
-                sp.declared_type == "Id" && nuxie_schema::is_id_property_key(prop.key)
-            });
+        let is_interp_id_prop = matches!(
+            prop.key,
+            nux_engine::motion::PROP_KEYFRAME_INTERP_ID
+                | nux_engine::motion::PROP_TRANSITION_INTERP_ID
+        );
         match &prop.value {
             FieldValue::Double(v) => {
                 if v.is_finite() {
@@ -762,14 +866,15 @@ fn emit_motion_properties(
                 builder.set_bytes(target, prop.key, b.as_bytes());
             }
             FieldValue::Uint(v) => {
-                if is_id_prop && let Some(&mapped) = motion_local_to_cmd.get(&(*v as usize)) {
+                if is_interp_id_prop && let Some(&mapped) = motion_local_to_cmd.get(&(*v as usize))
+                {
                     builder.set_id(target, prop.key, ObjectRef::Id(mapped));
                 } else {
                     builder.set_unsigned(target, prop.key, *v as u32);
                 }
             }
             FieldValue::Int(v) => {
-                if is_id_prop
+                if is_interp_id_prop
                     && *v >= 0
                     && let Some(&mapped) = motion_local_to_cmd.get(&(*v as usize))
                 {

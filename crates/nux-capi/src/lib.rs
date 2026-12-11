@@ -798,12 +798,33 @@ pub struct NuxArtboardInstance {
     provenance: Arc<()>,
 }
 
+enum StateMachineBackend {
+    Dod { motion_id: u64 },
+    Legacy(StateMachineInstance),
+}
+
 /// Owned state machine instance. Advance it through the
 /// [`NuxArtboardInstance`] it was created from.
 pub struct NuxStateMachineInstance {
-    instance: RefCell<StateMachineInstance>,
+    instance: RefCell<StateMachineBackend>,
     occurrence: Rc<ArtboardOccurrence>,
     provenance: Arc<()>,
+}
+
+impl Drop for NuxStateMachineInstance {
+    fn drop(&mut self) {
+        if let Ok(StateMachineBackend::Dod { motion_id }) =
+            self.instance.try_borrow().map(|b| match *b {
+                StateMachineBackend::Dod { motion_id } => StateMachineBackend::Dod { motion_id },
+                StateMachineBackend::Legacy(_) => StateMachineBackend::Dod { motion_id: 0 },
+            })
+            && motion_id != 0
+            && let Some(dod_cell) = self.occurrence.dod.as_ref()
+            && let Ok(mut dod) = dod_cell.try_borrow_mut()
+        {
+            dod.player.stop_motion(motion_id);
+        }
+    }
 }
 
 /// Owned linear-animation occurrence selected from an artboard.
@@ -844,6 +865,18 @@ pub struct NuxPlayer {
     selection_index: usize,
     selection_name: Box<[u8]>,
     dod_kind: Option<NuxPlayerKind>,
+    dod_motion_id: Option<u64>,
+}
+
+impl Drop for NuxPlayer {
+    fn drop(&mut self) {
+        if let Some(motion_id) = self.dod_motion_id
+            && let Some(dod_cell) = self.artboard.dod.as_ref()
+            && let Ok(mut dod) = dod_cell.try_borrow_mut()
+        {
+            dod.player.stop_motion(motion_id);
+        }
+    }
 }
 
 /// Owned view-model context for driving an artboard's data binds.
@@ -2230,6 +2263,47 @@ fn import_callback_file(
     limits: FileImportLimits,
 ) -> Result<NuxFile, String> {
     let table = Arc::new(callbacks);
+    if dod_backend::can_import_riv_via_dod(bytes) {
+        let factory_box: Box<dyn nuxie::Factory> = Box::new(CallbackFactory::new(callbacks));
+        let (dod_file, converted) = dod_backend::DodFile::from_riv_bytes(bytes, factory_box)?;
+        let artboards = converted
+            .artboards
+            .iter()
+            .map(|ab| ArtboardMetadata {
+                name: ab.name.as_bytes().to_vec().into_boxed_slice(),
+                animations: ab
+                    .animations
+                    .iter()
+                    .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
+                    .collect(),
+                state_machines: ab
+                    .state_machines
+                    .iter()
+                    .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
+                    .collect(),
+            })
+            .collect();
+        let assets = FileMetadataCatalog::assets_from_bytes(bytes)?;
+        let factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+        return Ok(NuxFile {
+            file: LegacyFileSlot(None),
+            dod: Some(dod_file),
+            metadata: FileMetadataCatalog { artboards, assets },
+            view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
+            #[cfg(feature = "scripting")]
+            scripted: None,
+            #[cfg(feature = "scripting")]
+            pending_native_shader_payloads: HashMap::new(),
+            owner_thread: thread::current().id(),
+            data_binding_provenance: Arc::new(()),
+            renderer_domain: RendererDomainBinding::Callbacks { table, factory },
+            #[cfg(any(
+                all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+                feature = "android-vulkan"
+            ))]
+            asset_hooks: None,
+        });
+    }
     let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
     let file = nuxie::import_native(bytes, &mut factory, None, limits)
         .map_err(|error| error.to_string())?;
@@ -4134,6 +4208,25 @@ pub unsafe extern "C" fn nux_state_machine_instance_new(
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(motion_id) = dod.player.start_state_machine(state_machine_index) else {
+                return NuxStatus::NotFound;
+            };
+            drop(dod);
+            unsafe {
+                let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
+                    instance: RefCell::new(StateMachineBackend::Dod { motion_id }),
+                    occurrence: Rc::clone(&instance.occurrence),
+                    provenance: Arc::clone(&instance.provenance),
+                }));
+                register_handle(handle, HandleKind::StateMachine, instance.owner_thread);
+                *out_state_machine = handle;
+            }
+            return NuxStatus::Ok;
+        }
         let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
             return NuxStatus::NotFound;
         };
@@ -4145,7 +4238,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_new(
         };
         unsafe {
             let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
-                instance: RefCell::new(state_machine),
+                instance: RefCell::new(StateMachineBackend::Legacy(state_machine)),
                 occurrence: Rc::clone(&instance.occurrence),
                 provenance: Arc::clone(&instance.provenance),
             }));
@@ -4173,6 +4266,17 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_named(
             let _instance_call = enter_handle(instance, HandleKind::Artboard)?;
             let artboard_handle = unsafe { instance.as_ref() }.ok_or(NuxStatus::NullArgument)?;
             let _occurrence_call = enter_occurrence(&artboard_handle.occurrence)?;
+            if let Some(dod_cell) = artboard_handle.occurrence.dod.as_ref() {
+                let dod = dod_cell
+                    .try_borrow()
+                    .map_err(|_| NuxStatus::ReentrantCall)?;
+                return dod
+                    .player
+                    .state_machines()
+                    .iter()
+                    .position(|m| m.name == name)
+                    .ok_or(NuxStatus::NotFound);
+            }
             let artboard = artboard_handle
                 .occurrence
                 .legacy_instance()?
@@ -4213,6 +4317,28 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_default(
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(default_index) = dod.player.default_state_machine_index() else {
+                return NuxStatus::NotFound;
+            };
+            let Some(motion_id) = dod.player.start_state_machine(default_index) else {
+                return NuxStatus::NotFound;
+            };
+            drop(dod);
+            unsafe {
+                let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
+                    instance: RefCell::new(StateMachineBackend::Dod { motion_id }),
+                    occurrence: Rc::clone(&instance.occurrence),
+                    provenance: Arc::clone(&instance.provenance),
+                }));
+                register_handle(handle, HandleKind::StateMachine, instance.owner_thread);
+                *out_state_machine = handle;
+            }
+            return NuxStatus::Ok;
+        }
         let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
             return NuxStatus::NotFound;
         };
@@ -4227,7 +4353,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_default(
         };
         unsafe {
             let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
-                instance: RefCell::new(state_machine),
+                instance: RefCell::new(StateMachineBackend::Legacy(state_machine)),
                 occurrence: Rc::clone(&instance.occurrence),
                 provenance: Arc::clone(&instance.provenance),
             }));
@@ -4249,6 +4375,7 @@ fn publish_player(
         artboard,
         player,
         None,
+        None,
         selection_index,
         selection_name,
         out_player,
@@ -4259,6 +4386,7 @@ fn publish_player_with_dod_kind(
     artboard: &NuxArtboardInstance,
     player: Playback,
     dod_kind: Option<NuxPlayerKind>,
+    dod_motion_id: Option<u64>,
     selection_index: usize,
     selection_name: &str,
     out_player: *mut *mut NuxPlayer,
@@ -4286,6 +4414,7 @@ fn publish_player_with_dod_kind(
             selection_index,
             selection_name: selection_name.as_bytes().to_vec().into_boxed_slice(),
             dod_kind,
+            dod_motion_id,
         }));
         register_handle(handle, HandleKind::Player, artboard.owner_thread);
         *out_player = handle;
@@ -4314,13 +4443,40 @@ pub unsafe extern "C" fn nux_player_new_default(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        if instance.occurrence.dod.is_some() {
+        if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let sm_count = dod.player.state_machines().len();
+            let selected_sm = dod
+                .player
+                .default_state_machine_index()
+                .filter(|&i| i < sm_count)
+                .or_else(|| (sm_count != 0).then_some(0));
+            let (kind, motion_id, index, name) = if let Some(idx) = selected_sm {
+                let name = dod.player.state_machines()[idx].name.clone();
+                let mid = dod.player.start_state_machine(idx);
+                (NuxPlayerKind::StateMachine, mid, idx, name)
+            } else if !dod.player.animations().is_empty() {
+                let name = dod.player.animations()[0].name.clone();
+                let mid = dod.player.start_animation(0);
+                (NuxPlayerKind::LinearAnimation, mid, 0, name)
+            } else {
+                (
+                    NuxPlayerKind::StaticArtboard,
+                    None,
+                    usize::MAX,
+                    String::new(),
+                )
+            };
+            drop(dod);
             return publish_player_with_dod_kind(
                 instance,
                 Playback::StaticArtboard,
-                Some(NuxPlayerKind::StateMachine),
-                0,
-                "main",
+                Some(kind),
+                motion_id,
+                index,
+                &name,
                 out_player,
             );
         }
@@ -4386,6 +4542,7 @@ pub unsafe extern "C" fn nux_player_new_static(
             instance,
             Playback::StaticArtboard,
             dod_kind,
+            None,
             usize::MAX,
             "",
             out_player,
@@ -4415,19 +4572,29 @@ pub unsafe extern "C" fn nux_player_new_state_machine_named(
                 Ok(guard) => guard,
                 Err(status) => return status,
             };
-            if instance.occurrence.dod.is_some() {
-                return if name == "main" {
-                    publish_player_with_dod_kind(
-                        instance,
-                        Playback::StaticArtboard,
-                        Some(NuxPlayerKind::StateMachine),
-                        0,
-                        name,
-                        out_player,
-                    )
-                } else {
-                    NuxStatus::NotFound
+            if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+                let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                    return NuxStatus::ReentrantCall;
                 };
+                let Some(idx) = dod
+                    .player
+                    .state_machines()
+                    .iter()
+                    .position(|m| m.name == name)
+                else {
+                    return NuxStatus::NotFound;
+                };
+                let mid = dod.player.start_state_machine(idx);
+                drop(dod);
+                return publish_player_with_dod_kind(
+                    instance,
+                    Playback::StaticArtboard,
+                    Some(NuxPlayerKind::StateMachine),
+                    mid,
+                    idx,
+                    name,
+                    out_player,
+                );
             }
             let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
                 return NuxStatus::RuntimeError;
@@ -4480,8 +4647,24 @@ pub unsafe extern "C" fn nux_player_new_linear_animation_named(
                 Ok(guard) => guard,
                 Err(status) => return status,
             };
-            if instance.occurrence.dod.is_some() {
-                return NuxStatus::NotFound;
+            if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+                let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                    return NuxStatus::ReentrantCall;
+                };
+                let Some(idx) = dod.player.animations().iter().position(|m| m.name == name) else {
+                    return NuxStatus::NotFound;
+                };
+                let mid = dod.player.start_animation(idx);
+                drop(dod);
+                return publish_player_with_dod_kind(
+                    instance,
+                    Playback::StaticArtboard,
+                    Some(NuxPlayerKind::LinearAnimation),
+                    mid,
+                    idx,
+                    name,
+                    out_player,
+                );
             }
             let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
                 return NuxStatus::RuntimeError;
@@ -5304,7 +5487,16 @@ fn player_operation_body(
                 swipes: converted.swipes,
                 presses: converted.presses,
                 focus_input_results: converted.focus_input_results,
-                state_changes: Vec::new(),
+                state_changes: converted
+                    .out
+                    .state_changes
+                    .iter()
+                    .map(|sc| OwnedPlayerStateChange {
+                        layer_index: sc.layer_index,
+                        state_core_type: 61,
+                        state_global_id: sc.state_index as u32,
+                    })
+                    .collect(),
                 events: Vec::new(),
                 host_commands: Vec::new(),
                 host_values: Vec::new(),
@@ -5890,7 +6082,10 @@ pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) 
             Err(status) => return status,
         };
         if player.artboard.dod.is_some() {
-            return NuxStatus::Ok;
+            return match player.dod_kind {
+                Some(NuxPlayerKind::StateMachine) => NuxStatus::Ok,
+                _ => NuxStatus::NotFound,
+            };
         }
         let Ok(artboard_cell) = player.artboard.legacy_instance() else {
             return NuxStatus::RuntimeError;
@@ -6616,9 +6811,17 @@ pub unsafe extern "C" fn nux_state_machine_instance_set_bool(
     value: bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        state_machine_input_by_name(state_machine, name, |state_machine, index| {
-            state_machine.set_bool(index, value)
-        })
+        state_machine_input_by_name(
+            state_machine,
+            name,
+            |dod, motion_id, name| {
+                dod.player
+                    .scene
+                    .motions
+                    .set_motion_bool(motion_id, name, value)
+            },
+            |state_machine, index| state_machine.set_bool(index, value),
+        )
     })
 }
 
@@ -6632,9 +6835,17 @@ pub unsafe extern "C" fn nux_state_machine_instance_set_number(
     value: f32,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        state_machine_input_by_name(state_machine, name, |state_machine, index| {
-            state_machine.set_number(index, value)
-        })
+        state_machine_input_by_name(
+            state_machine,
+            name,
+            |dod, motion_id, name| {
+                dod.player
+                    .scene
+                    .motions
+                    .set_motion_number(motion_id, name, value)
+            },
+            |state_machine, index| state_machine.set_number(index, value),
+        )
     })
 }
 
@@ -6647,16 +6858,29 @@ pub unsafe extern "C" fn nux_state_machine_instance_fire_trigger(
     name: *const c_char,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        state_machine_input_by_name(state_machine, name, |state_machine, index| {
-            state_machine.fire_trigger(index)
-        })
+        state_machine_input_by_name(
+            state_machine,
+            name,
+            |dod, motion_id, name| {
+                dod.player
+                    .scene
+                    .motions
+                    .fire_motion_trigger(motion_id, name)
+            },
+            |state_machine, index| state_machine.fire_trigger(index),
+        )
     })
 }
 
 fn state_machine_input_by_name(
     state_machine: *mut NuxStateMachineInstance,
     name: *const c_char,
-    apply: impl FnOnce(&mut StateMachineInstance, usize) -> bool,
+    apply_dod: impl FnOnce(
+        &mut dod_backend::DodOccurrence,
+        u64,
+        &str,
+    ) -> Result<(), nuxie::engine::SmInputError>,
+    apply_legacy: impl FnOnce(&mut StateMachineInstance, usize) -> bool,
 ) -> NuxStatus {
     let _state_machine_call = match enter_handle(state_machine, HandleKind::StateMachine) {
         Ok(guard) => guard,
@@ -6671,18 +6895,43 @@ fn state_machine_input_by_name(
     let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
         return NuxStatus::InvalidArgument;
     };
-    let Ok(mut machine) = state_machine.instance.try_borrow_mut() else {
+    let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
         return NuxStatus::ReentrantCall;
     };
-    let Some(index) = machine.input_index_named(name) else {
-        return NuxStatus::NotFound;
-    };
-    if !apply(&mut machine, index) {
-        return NuxStatus::InvalidArgument;
+    match &mut *backend {
+        StateMachineBackend::Dod { motion_id } => {
+            let Some(dod_cell) = state_machine.occurrence.dod.as_ref() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            match apply_dod(&mut dod, *motion_id, name) {
+                Ok(()) => {}
+                Err(nuxie::engine::SmInputError::NotFound) => return NuxStatus::NotFound,
+                Err(nuxie::engine::SmInputError::TypeMismatch) => {
+                    return NuxStatus::InvalidArgument;
+                }
+            }
+            drop(dod);
+            drop(backend);
+            state_machine
+                .occurrence
+                .commit_runtime_change_or_poison(true)
+        }
+        StateMachineBackend::Legacy(machine) => {
+            let Some(index) = machine.input_index_named(name) else {
+                return NuxStatus::NotFound;
+            };
+            if !apply_legacy(machine, index) {
+                return NuxStatus::InvalidArgument;
+            }
+            drop(backend);
+            state_machine
+                .occurrence
+                .commit_runtime_change_or_poison(true)
+        }
     }
-    state_machine
-        .occurrence
-        .commit_runtime_change_or_poison(true)
 }
 
 /// Advance the artboard while driving `state_machine`. The state machine must
@@ -6715,6 +6964,25 @@ pub unsafe extern "C" fn nux_state_machine_instance_advance(
             Ok(guard) => guard,
             Err(status) => return status,
         };
+        if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let stats = dod.player.scene.advance(elapsed_seconds);
+            let changed = stats.transforms_updated > 0
+                || stats.layout.rects_changed > 0
+                || stats.motion.writes_emitted > 0
+                || stats.owes_time;
+            drop(dod);
+            let status = instance.occurrence.commit_runtime_change_or_poison(changed);
+            if status != NuxStatus::Ok {
+                return status;
+            }
+            if let Some(out_changed) = unsafe { out_changed.as_mut() } {
+                *out_changed = changed;
+            }
+            return NuxStatus::Ok;
+        }
         let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
             Ok(capture) => capture,
             Err(status) => return status,
@@ -6725,14 +6993,17 @@ pub unsafe extern "C" fn nux_state_machine_instance_advance(
         let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
-        let Ok(mut machine) = state_machine.instance.try_borrow_mut() else {
+        let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
             return NuxStatus::ReentrantCall;
         };
-        let changed = match artboard.advance_state_machine_instance(&mut machine, elapsed_seconds) {
+        let StateMachineBackend::Legacy(machine) = &mut *backend else {
+            return NuxStatus::HandleMismatch;
+        };
+        let changed = match artboard.advance_state_machine_instance(machine, elapsed_seconds) {
             Ok(changed) => changed,
             Err(_) => return NuxStatus::HandleMismatch,
         };
-        drop(machine);
+        drop(backend);
         drop(artboard);
         let status = commit_legacy_runtime_change_or_poison(
             &instance.occurrence,
@@ -6761,9 +7032,13 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_down(
     out_hit: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        state_machine_pointer_event(instance, state_machine, out_hit, |state_machine| {
-            state_machine.pointer_down(x, y, DEFAULT_POINTER_ID)
-        })
+        state_machine_pointer_event(
+            instance,
+            state_machine,
+            out_hit,
+            |dod| dod.player.scene.pointer_down(x, y).hit.is_some(),
+            |state_machine| state_machine.pointer_down(x, y, DEFAULT_POINTER_ID),
+        )
     })
 }
 
@@ -6779,9 +7054,13 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_move(
     out_hit: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        state_machine_pointer_event(instance, state_machine, out_hit, |state_machine| {
-            state_machine.pointer_move(x, y, 0.0, DEFAULT_POINTER_ID)
-        })
+        state_machine_pointer_event(
+            instance,
+            state_machine,
+            out_hit,
+            |dod| dod.player.scene.pointer_move(x, y, 0.0).hit.is_some(),
+            |state_machine| state_machine.pointer_move(x, y, 0.0, DEFAULT_POINTER_ID),
+        )
     })
 }
 
@@ -6797,9 +7076,13 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_up(
     out_hit: *mut bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        state_machine_pointer_event(instance, state_machine, out_hit, |state_machine| {
-            state_machine.pointer_up(x, y, DEFAULT_POINTER_ID)
-        })
+        state_machine_pointer_event(
+            instance,
+            state_machine,
+            out_hit,
+            |dod| dod.player.scene.pointer_up(x, y).hit.is_some(),
+            |state_machine| state_machine.pointer_up(x, y, DEFAULT_POINTER_ID),
+        )
     })
 }
 
@@ -6807,6 +7090,7 @@ fn state_machine_pointer_event(
     instance: *mut NuxArtboardInstance,
     state_machine: *mut NuxStateMachineInstance,
     out_hit: *mut bool,
+    dispatch_dod: impl FnOnce(&mut dod_backend::DodOccurrence) -> bool,
     dispatch: impl FnOnce(&mut StateMachineInstance) -> RuntimeHitResult,
 ) -> NuxStatus {
     if let Some(out_hit) = unsafe { out_hit.as_mut() } {
@@ -6833,15 +7117,33 @@ fn state_machine_pointer_event(
         Ok(guard) => guard,
         Err(status) => return status,
     };
+    if let Some(dod_cell) = instance.occurrence.dod.as_ref() {
+        let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let hit = dispatch_dod(&mut dod);
+        drop(dod);
+        let status = instance.occurrence.commit_runtime_change_or_poison(true);
+        if status != NuxStatus::Ok {
+            return status;
+        }
+        if let Some(out_hit) = unsafe { out_hit.as_mut() } {
+            *out_hit = hit;
+        }
+        return NuxStatus::Ok;
+    }
     let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
         Ok(capture) => capture,
         Err(status) => return status,
     };
-    let Ok(mut machine) = state_machine.instance.try_borrow_mut() else {
+    let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
         return NuxStatus::ReentrantCall;
     };
-    let hit = dispatch(&mut machine).is_hit();
-    drop(machine);
+    let StateMachineBackend::Legacy(machine) = &mut *backend else {
+        return NuxStatus::HandleMismatch;
+    };
+    let hit = dispatch(machine).is_hit();
+    drop(backend);
     let status =
         commit_legacy_runtime_change_or_poison(&instance.occurrence, true, view_model_capture);
     if status != NuxStatus::Ok {

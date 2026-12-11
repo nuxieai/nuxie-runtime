@@ -426,6 +426,16 @@ pub struct Scene {
     pending_focus_changed: bool,
 }
 
+/// Expected schema field kind for a host driver property write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverPropertyKind {
+    Number,
+    Unsigned,
+    Bool,
+    Color,
+    Text,
+}
+
 impl Scene {
     /// Create a new command-tree scene with an empty root artboard (`Loaded(0)`).
     pub fn new() -> Self {
@@ -871,6 +881,40 @@ impl Scene {
             return false;
         };
         self.apply_property(idx, property, BorrowedValue::Bool(value))
+    }
+
+    /// Resolve an [`ObjectRef`] to its schema type key, if present in the live tree.
+    pub fn object_schema_type_key(&self, reference: ObjectRef) -> Option<u16> {
+        let idx = self.resolve_ref(reference)?;
+        Some(self.tree.schema_type_key(idx))
+    }
+
+    /// Check whether `reference` exists in the live tree and accepts `property_key`
+    /// with the expected [`DriverPropertyKind`].
+    /// Returns `None` if `reference` is not found, `Some(false)` if the property is
+    /// unsupported or has a different schema field kind, and `Some(true)` if valid.
+    pub fn object_supports_driver_property(
+        &self,
+        reference: ObjectRef,
+        property_key: u16,
+        expected: DriverPropertyKind,
+    ) -> Option<bool> {
+        let type_key = self.object_schema_type_key(reference)?;
+        let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(type_key, property_key)
+        else {
+            return Some(false);
+        };
+        let matches = match expected {
+            DriverPropertyKind::Number => prop.runtime_type == nuxie_schema::FieldKind::Double,
+            DriverPropertyKind::Unsigned => matches!(
+                prop.runtime_type,
+                nuxie_schema::FieldKind::Uint | nuxie_schema::FieldKind::Int
+            ),
+            DriverPropertyKind::Bool => prop.runtime_type == nuxie_schema::FieldKind::Bool,
+            DriverPropertyKind::Color => prop.runtime_type == nuxie_schema::FieldKind::Color,
+            DriverPropertyKind::Text => prop.runtime_type == nuxie_schema::FieldKind::String,
+        };
+        Some(matches)
     }
 
     /// Host driver write (`SceneWriter::set_text`).
@@ -2984,8 +3028,13 @@ impl Scene {
                         continue;
                     };
                     let changed = self.apply_property(idx, property, value);
-                    if changed && !newly_created.contains(&idx) {
-                        receipt.written = receipt.written.saturating_add(1);
+                    if !newly_created.contains(&idx) {
+                        if changed {
+                            receipt.written = receipt.written.saturating_add(1);
+                        }
+                        if property == PROP_LAYOUT_CLIP {
+                            receipt.structural_changed = true;
+                        }
                     }
                 }
                 CommandRecord::Drop { element, exit } => {

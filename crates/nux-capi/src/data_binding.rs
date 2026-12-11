@@ -6,14 +6,19 @@
 //! behind this module's interface.
 
 use super::*;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::{
     RuntimeFileHandle, RuntimeOwnedViewModelHandle, RuntimeOwnedViewModelTransaction,
     RuntimeViewModelLinkError,
 };
+#[cfg(not(feature = "legacy-runtime"))]
+use std::collections::BTreeSet;
+#[cfg(feature = "legacy-runtime")]
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolve an exact-name root run without reading its text. The caller must
 /// hold the occurrence guard; nested artboard instances are outside this scope.
+#[cfg(feature = "legacy-runtime")]
 pub(super) fn root_text_owner(
     occurrence: &ArtboardOccurrence,
     name: &str,
@@ -206,6 +211,7 @@ pub struct NuxViewModelCatalog {
     properties: Vec<OwnedCatalogProperty>,
     instances: Vec<OwnedCatalogInstance>,
     enum_labels: Vec<Box<[u8]>>,
+    #[cfg(feature = "legacy-runtime")]
     pub(super) value_policy: Rc<RefCell<Option<nuxie::RuntimeValuePolicy>>>,
 }
 
@@ -216,6 +222,7 @@ impl NuxViewModelCatalog {
             properties: Vec::new(),
             instances: Vec::new(),
             enum_labels: Vec::new(),
+            #[cfg(feature = "legacy-runtime")]
             value_policy: Rc::new(RefCell::new(None)),
         }
     }
@@ -460,6 +467,7 @@ pub(super) fn build_catalog_from_bytes(bytes: &[u8]) -> Result<NuxViewModelCatal
         properties,
         instances,
         enum_labels,
+        #[cfg(feature = "legacy-runtime")]
         value_policy: Rc::new(RefCell::new(None)),
     })
 }
@@ -646,6 +654,7 @@ pub unsafe extern "C" fn nux_view_model_catalog_enum_label(
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn publish_view_model(
     file: &NuxFile,
     schema_index: usize,
@@ -688,15 +697,23 @@ pub unsafe extern "C" fn nux_view_model_instance_new(
         let Some(file) = (unsafe { file.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let Ok(legacy_file) = file.legacy_file() else {
-            return NuxStatus::NotFound;
-        };
-        let Some(instance) =
-            nuxie::RuntimeOwnedViewModelInstance::new(legacy_file.clone(), schema_index)
-        else {
-            return NuxStatus::NotFound;
-        };
-        publish_view_model(file, schema_index, instance, out_instance)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(legacy_file) = file.legacy_file() else {
+                return NuxStatus::NotFound;
+            };
+            let Some(instance) =
+                nuxie::RuntimeOwnedViewModelInstance::new(legacy_file.clone(), schema_index)
+            else {
+                return NuxStatus::NotFound;
+            };
+            publish_view_model(file, schema_index, instance, out_instance)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (file, schema_index);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -716,17 +733,25 @@ pub unsafe extern "C" fn nux_view_model_instance_new_authored(
         let Some(file) = (unsafe { file.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let Ok(legacy_file) = file.legacy_file() else {
-            return NuxStatus::NotFound;
-        };
-        let Some(instance) = nuxie::RuntimeOwnedViewModelInstance::from_instance(
-            legacy_file.clone(),
-            schema_index,
-            authored_instance_index,
-        ) else {
-            return NuxStatus::NotFound;
-        };
-        publish_view_model(file, schema_index, instance, out_instance)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(legacy_file) = file.legacy_file() else {
+                return NuxStatus::NotFound;
+            };
+            let Some(instance) = nuxie::RuntimeOwnedViewModelInstance::from_instance(
+                legacy_file.clone(),
+                schema_index,
+                authored_instance_index,
+            ) else {
+                return NuxStatus::NotFound;
+            };
+            publish_view_model(file, schema_index, instance, out_instance)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (file, schema_index, authored_instance_index);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -755,22 +780,30 @@ pub unsafe extern "C" fn nux_view_model_instance_new_schema_default(
         let Ok(authored) = authored else {
             return NuxStatus::NotFound;
         };
-        let Ok(legacy_file) = file.legacy_file() else {
-            return NuxStatus::NotFound;
-        };
-        let instance = if authored.instance_count == 0 {
-            nuxie::RuntimeOwnedViewModelInstance::new(legacy_file.clone(), schema_index)
-        } else {
-            nuxie::RuntimeOwnedViewModelInstance::from_instance(
-                legacy_file.clone(),
-                schema_index,
-                0,
-            )
-        };
-        let Some(instance) = instance else {
-            return NuxStatus::NotFound;
-        };
-        publish_view_model(file, schema_index, instance, out_instance)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(legacy_file) = file.legacy_file() else {
+                return NuxStatus::NotFound;
+            };
+            let instance = if authored.instance_count == 0 {
+                nuxie::RuntimeOwnedViewModelInstance::new(legacy_file.clone(), schema_index)
+            } else {
+                nuxie::RuntimeOwnedViewModelInstance::from_instance(
+                    legacy_file.clone(),
+                    schema_index,
+                    0,
+                )
+            };
+            let Some(instance) = instance else {
+                return NuxStatus::NotFound;
+            };
+            publish_view_model(file, schema_index, instance, out_instance)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = authored;
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -788,20 +821,28 @@ pub unsafe extern "C" fn nux_view_model_instance_share(
         let Some(instance) = (unsafe { instance.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let handle = Box::into_raw(Box::new(NuxViewModelInstance {
-            instance: instance.instance.clone(),
-            file: instance.file.clone(),
-            view_model_catalog: Arc::clone(&instance.view_model_catalog),
-            schema_index: instance.schema_index,
-            identity: instance.identity,
-            owner_thread: instance.owner_thread,
-            file_provenance: Arc::clone(&instance.file_provenance),
-            binding_provenance: instance.binding_provenance.clone(),
-            provenance: Arc::clone(&instance.provenance),
-        }));
-        register_handle(handle, HandleKind::ViewModel, instance.owner_thread);
-        unsafe { *out_instance = handle };
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let handle = Box::into_raw(Box::new(NuxViewModelInstance {
+                instance: instance.instance.clone(),
+                file: instance.file.clone(),
+                view_model_catalog: Arc::clone(&instance.view_model_catalog),
+                schema_index: instance.schema_index,
+                identity: instance.identity,
+                owner_thread: instance.owner_thread,
+                file_provenance: Arc::clone(&instance.file_provenance),
+                binding_provenance: instance.binding_provenance.clone(),
+                provenance: Arc::clone(&instance.provenance),
+            }));
+            register_handle(handle, HandleKind::ViewModel, instance.owner_thread);
+            unsafe { *out_instance = handle };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = instance;
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -842,28 +883,37 @@ pub unsafe extern "C" fn nux_view_model_instance_list_item_acquire(
         if path.split('/').any(str::is_empty) {
             return NuxStatus::InvalidArgument;
         }
-        let Ok(_borrow) = owner.instance.try_borrow() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let Some(instance) = owner.instance.list_item_by_property_name_path(&path, index) else {
-            return NuxStatus::NotFound;
-        };
-        let schema_index = instance.borrow().view_model_index();
-        let identity = instance.instance_identity();
-        let handle = Box::into_raw(Box::new(NuxViewModelInstance {
-            instance,
-            file: owner.file.clone(),
-            view_model_catalog: Arc::clone(&owner.view_model_catalog),
-            schema_index,
-            identity,
-            owner_thread: owner.owner_thread,
-            file_provenance: Arc::clone(&owner.file_provenance),
-            binding_provenance: owner.binding_provenance.clone(),
-            provenance: Arc::clone(&owner.provenance),
-        }));
-        register_handle(handle, HandleKind::ViewModel, owner.owner_thread);
-        unsafe { *out_instance = handle };
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(_borrow) = owner.instance.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(instance) = owner.instance.list_item_by_property_name_path(&path, index)
+            else {
+                return NuxStatus::NotFound;
+            };
+            let schema_index = instance.borrow().view_model_index();
+            let identity = instance.instance_identity();
+            let handle = Box::into_raw(Box::new(NuxViewModelInstance {
+                instance,
+                file: owner.file.clone(),
+                view_model_catalog: Arc::clone(&owner.view_model_catalog),
+                schema_index,
+                identity,
+                owner_thread: owner.owner_thread,
+                file_provenance: Arc::clone(&owner.file_provenance),
+                binding_provenance: owner.binding_provenance.clone(),
+                provenance: Arc::clone(&owner.provenance),
+            }));
+            register_handle(handle, HandleKind::ViewModel, owner.owner_thread);
+            unsafe { *out_instance = handle };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (owner, index);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -1011,6 +1061,7 @@ pub const NUX_VIEW_MODEL_SNAPSHOT_VALUE_VIEW_V3_MIN_SIZE: usize =
     std::mem::offset_of!(NuxViewModelSnapshotValueView, list_item_count)
         + std::mem::size_of::<usize>();
 
+#[cfg(feature = "legacy-runtime")]
 struct SnapshotBuilder<'a> {
     catalog: &'a NuxViewModelCatalog,
     handles: Vec<(RuntimeOwnedViewModelHandle, u64)>,
@@ -1020,6 +1071,7 @@ struct SnapshotBuilder<'a> {
     content_bytes: usize,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl<'a> SnapshotBuilder<'a> {
     fn new(catalog: &'a NuxViewModelCatalog) -> Self {
         Self {
@@ -1227,16 +1279,24 @@ pub unsafe extern "C" fn nux_view_model_instance_snapshot(
         let Some(instance) = (unsafe { instance.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let snapshot = match SnapshotBuilder::new(&instance.view_model_catalog)
-            .snapshot(&instance.instance, instance.identity)
+        #[cfg(feature = "legacy-runtime")]
         {
-            Ok(snapshot) => snapshot,
-            Err(status) => return status,
-        };
-        let handle = Box::into_raw(Box::new(snapshot));
-        register_handle(handle, HandleKind::ViewModelSnapshot, instance.owner_thread);
-        unsafe { *out_snapshot = handle };
-        NuxStatus::Ok
+            let snapshot = match SnapshotBuilder::new(&instance.view_model_catalog)
+                .snapshot(&instance.instance, instance.identity)
+            {
+                Ok(snapshot) => snapshot,
+                Err(status) => return status,
+            };
+            let handle = Box::into_raw(Box::new(snapshot));
+            register_handle(handle, HandleKind::ViewModelSnapshot, instance.owner_thread);
+            unsafe { *out_snapshot = handle };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = instance;
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -1502,7 +1562,9 @@ pub struct NuxViewModelMutationResult {
     status: NuxStatus,
     applied_count: usize,
     correlation_id: u64,
+    #[cfg(feature = "legacy-runtime")]
     changes: Vec<OwnedViewModelChange>,
+    #[cfg(feature = "legacy-runtime")]
     rule_reports: Vec<nuxie::RuntimeValueRuleReport>,
     code: Box<[u8]>,
     message: Box<[u8]>,
@@ -1595,6 +1657,7 @@ impl Default for NuxViewModelChangeView {
 pub const NUX_VIEW_MODEL_CHANGE_VIEW_V3_MIN_SIZE: usize =
     std::mem::offset_of!(NuxViewModelChangeView, list_item_count) + std::mem::size_of::<usize>();
 
+#[cfg(feature = "legacy-runtime")]
 #[derive(Debug)]
 pub(super) struct OwnedViewModelChange {
     pub(super) origin: u32,
@@ -1602,6 +1665,7 @@ pub(super) struct OwnedViewModelChange {
     pub(super) change: RuntimeViewModelChange,
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(super) fn own_view_model_changes(
     origin: u32,
     correlation_id: u64,
@@ -1617,6 +1681,7 @@ pub(super) fn own_view_model_changes(
         .collect()
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(super) fn view_model_change_view(change: &OwnedViewModelChange) -> NuxViewModelChangeView {
     let mut view = NuxViewModelChangeView {
         origin: change.origin,
@@ -1785,6 +1850,7 @@ fn validate_mutation_input(
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn apply_mutation(
     instances: &BTreeMap<usize, RuntimeOwnedViewModelHandle>,
     mutation: &ResolvedMutation,
@@ -2049,6 +2115,7 @@ fn apply_mutation(
     Ok(())
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn apply_transaction_mutation(
     transaction: &mut RuntimeOwnedViewModelTransaction,
     instances: &BTreeMap<usize, RuntimeOwnedViewModelHandle>,
@@ -2260,6 +2327,7 @@ fn apply_transaction_mutation(
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn apply_checked_mutation(
     policy: &nuxie::RuntimeValuePolicy,
     operation: &mut nuxie::RuntimeValuePolicyOperation,
@@ -2312,6 +2380,7 @@ fn apply_checked_mutation(
         .map_err(|error| writer_status.unwrap_or_else(|| value_policy::status(error)))
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn mutation_candidate(
     owner: &RuntimeOwnedViewModelHandle,
     instances: &BTreeMap<usize, RuntimeOwnedViewModelHandle>,
@@ -2426,7 +2495,9 @@ fn publish_mutation_result(
             status,
             applied_count,
             correlation_id: 0,
+            #[cfg(feature = "legacy-runtime")]
             changes: Vec::new(),
+            #[cfg(feature = "legacy-runtime")]
             rule_reports: Vec::new(),
             code: bounded_diagnostic_bytes(status_code(status)),
             message: bounded_diagnostic_bytes(message),
@@ -2442,6 +2513,7 @@ fn publish_mutation_result(
     let _ = pending.finish();
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn publish_mutation_success_and_commit(
     out_result: *mut *mut NuxViewModelMutationResult,
     applied_count: usize,
@@ -2592,91 +2664,95 @@ pub unsafe extern "C" fn nux_view_model_mutate(
                 }
             }
         }
-        let mut live = BTreeMap::new();
-        let mut provenance: Option<Arc<()>> = None;
-        let mut policy_cell = None;
-        for address in addresses {
-            let instance = unsafe { &*(address as *const NuxViewModelInstance) };
-            if provenance
-                .as_ref()
-                .is_some_and(|known| !Arc::ptr_eq(known, &instance.file_provenance))
-            {
-                publish_mutation_result(
-                    out_result,
-                    NuxStatus::HandleMismatch,
-                    0,
-                    "instances come from different files",
-                );
-                return NuxStatus::HandleMismatch;
-            }
-            provenance.get_or_insert_with(|| Arc::clone(&instance.file_provenance));
-            policy_cell.get_or_insert_with(|| Rc::clone(&instance.view_model_catalog.value_policy));
-            let Ok(value) = instance.instance.try_borrow() else {
-                publish_mutation_result(
-                    out_result,
-                    NuxStatus::ReentrantCall,
-                    0,
-                    "view-model graph is borrowed",
-                );
-                return NuxStatus::ReentrantCall;
-            };
-            drop(value);
-            live.insert(address, instance.instance.clone());
-        }
-        let policy = match policy_cell
-            .as_ref()
-            .map(|cell| cell.try_borrow())
-            .transpose()
+        #[cfg(feature = "legacy-runtime")]
         {
-            Ok(policy) => policy,
-            Err(_) => {
-                publish_mutation_result(
-                    out_result,
-                    NuxStatus::ReentrantCall,
-                    0,
-                    "value policy is active",
-                );
-                return NuxStatus::ReentrantCall;
+            let mut live = BTreeMap::new();
+            let mut provenance: Option<Arc<()>> = None;
+            let mut policy_cell = None;
+            for address in addresses {
+                let instance = unsafe { &*(address as *const NuxViewModelInstance) };
+                if provenance
+                    .as_ref()
+                    .is_some_and(|known| !Arc::ptr_eq(known, &instance.file_provenance))
+                {
+                    publish_mutation_result(
+                        out_result,
+                        NuxStatus::HandleMismatch,
+                        0,
+                        "instances come from different files",
+                    );
+                    return NuxStatus::HandleMismatch;
+                }
+                provenance.get_or_insert_with(|| Arc::clone(&instance.file_provenance));
+                policy_cell
+                    .get_or_insert_with(|| Rc::clone(&instance.view_model_catalog.value_policy));
+                let Ok(value) = instance.instance.try_borrow() else {
+                    publish_mutation_result(
+                        out_result,
+                        NuxStatus::ReentrantCall,
+                        0,
+                        "view-model graph is borrowed",
+                    );
+                    return NuxStatus::ReentrantCall;
+                };
+                drop(value);
+                live.insert(address, instance.instance.clone());
             }
-        };
-        let policy = policy.as_ref().and_then(|policy| policy.as_ref());
-        // The runtime transaction owns each write and captures its exact-cell
-        // or exact-topology inverse before mutating. Dirt and listener effects
-        // stay buffered until the success result is fully published.
-        let commit = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut transaction =
-                RuntimeOwnedViewModelTransaction::begin().ok_or(NuxStatus::RuntimeError)?;
-            let capture =
-                RuntimeViewModelChangeCapture::begin_bounded(MAX_MUTATIONS, MAX_TOTAL_BYTES)
-                    .ok_or(NuxStatus::RuntimeError)?;
-            if let Some(policy) = policy {
-                policy.prepare_capture(&capture);
-            }
-            let mut roots = live.values().cloned().collect::<Vec<_>>();
-            if policy.is_some_and(nuxie::RuntimeValuePolicy::has_markers) {
-                roots = value_policy::retain_scope(&roots)?;
-            }
-            let mut rule_operation = policy
-                .filter(|policy| policy.has_rules() || policy.has_groups())
-                .map(|policy| {
-                    policy.invalidate();
-                    policy.begin_rules(&roots)
-                })
+            let policy = match policy_cell
+                .as_ref()
+                .map(|cell| cell.try_borrow())
                 .transpose()
-                .map_err(value_policy::status)?;
-            if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
-                operation
-                    .apply_groups(policy, &roots, |owner, index| {
-                        transaction
-                            .checkpoint_property_by_index(owner, index)
-                            .ok_or(nuxie::RuntimeValuePolicyError::BorrowConflict)
+            {
+                Ok(policy) => policy,
+                Err(_) => {
+                    publish_mutation_result(
+                        out_result,
+                        NuxStatus::ReentrantCall,
+                        0,
+                        "value policy is active",
+                    );
+                    return NuxStatus::ReentrantCall;
+                }
+            };
+            let policy = policy.as_ref().and_then(|policy| policy.as_ref());
+            // The runtime transaction owns each write and captures its exact-cell
+            // or exact-topology inverse before mutating. Dirt and listener effects
+            // stay buffered until the success result is fully published.
+            let commit = panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut transaction =
+                    RuntimeOwnedViewModelTransaction::begin().ok_or(NuxStatus::RuntimeError)?;
+                let capture =
+                    RuntimeViewModelChangeCapture::begin_bounded(MAX_MUTATIONS, MAX_TOTAL_BYTES)
+                        .ok_or(NuxStatus::RuntimeError)?;
+                if let Some(policy) = policy {
+                    policy.prepare_capture(&capture);
+                }
+                let mut roots = live.values().cloned().collect::<Vec<_>>();
+                if policy.is_some_and(nuxie::RuntimeValuePolicy::has_markers) {
+                    roots = value_policy::retain_scope(&roots)?;
+                }
+                let mut rule_operation = policy
+                    .filter(|policy| policy.has_rules() || policy.has_groups())
+                    .map(|policy| {
+                        policy.invalidate();
+                        policy.begin_rules(&roots)
                     })
+                    .transpose()
                     .map_err(value_policy::status)?;
-            }
-            let mut applied_count = 0usize;
-            for (index, mutation) in resolved.iter().enumerate() {
-                let applied =
-                    if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
+                if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
+                    operation
+                        .apply_groups(policy, &roots, |owner, index| {
+                            transaction
+                                .checkpoint_property_by_index(owner, index)
+                                .ok_or(nuxie::RuntimeValuePolicyError::BorrowConflict)
+                        })
+                        .map_err(value_policy::status)?;
+                }
+                let mut applied_count = 0usize;
+                for (index, mutation) in resolved.iter().enumerate() {
+                    let applied = if let (Some(policy), Some(operation)) =
+                        (policy, rule_operation.as_mut())
+                    {
                         apply_checked_mutation(
                             policy,
                             operation,
@@ -2691,102 +2767,134 @@ pub unsafe extern "C" fn nux_view_model_mutate(
                         apply_transaction_mutation(&mut transaction, &live, mutation)?;
                         true
                     };
-                applied_count = applied_count.saturating_add(usize::from(applied));
-                maybe_panic_during_vm_commit(index + 1);
-            }
-            if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
-                operation
-                    .apply(policy, &capture, &roots)
-                    .map_err(value_policy::status)?;
-                roots.extend(operation.retained_roots());
-            }
-            if policy.is_some_and(nuxie::RuntimeValuePolicy::has_markers) {
-                roots.extend(live.values().cloned());
-            }
-            if let Some(policy) = policy {
-                policy
-                    .apply_markers(&capture, &roots, |owner, index, value| {
-                        transaction
-                            .try_set_boolean_by_property_index(owner, index, value)
-                            .ok_or(nuxie::RuntimeValuePolicyError::BorrowConflict)
-                    })
-                    .map_err(value_policy::status)?;
-            }
-            if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
-                operation
-                    .apply_groups(policy, &roots, |owner, index| {
-                        transaction
-                            .checkpoint_property_by_index(owner, index)
-                            .ok_or(nuxie::RuntimeValuePolicyError::BorrowConflict)
-                    })
-                    .map_err(value_policy::status)?;
-                roots.extend(operation.retained_roots());
-            }
-            let owner_changes =
-                RuntimeOwnedViewModelHandle::resolve_change_capture_across_with_owners(
-                    &roots, capture,
-                )
-                .ok_or(NuxStatus::RuntimeError)?;
-            let mut changed_owners = Vec::new();
-            let mut changes = Vec::with_capacity(owner_changes.len());
-            for (owner, change) in owner_changes {
-                if !changed_owners.iter().any(|known| owner.ptr_eq(known)) {
-                    changed_owners.push(owner);
+                    applied_count = applied_count.saturating_add(usize::from(applied));
+                    maybe_panic_during_vm_commit(index + 1);
                 }
-                changes.push(change);
-            }
-            let mutation_generation = if changed_owners.is_empty() {
-                None
-            } else {
-                Some(reserve_view_model_mutation_generation()?)
-            };
-            let changes = own_view_model_changes(
-                NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER,
-                batch.correlation_id,
-                changes,
-            );
-            publish_mutation_success_and_commit(
-                out_result,
-                applied_count,
-                batch.correlation_id,
-                (
-                    changes,
-                    rule_operation
-                        .as_ref()
-                        .map_or_else(Vec::new, |operation| operation.reports().to_vec()),
-                ),
-                transaction,
-                mutation_generation,
-                &changed_owners,
-            );
-            if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
-                operation.commit_groups(policy);
-            }
-            Ok(())
-        }));
-        let failure_status = match commit {
-            Ok(Ok(())) => None,
-            Ok(Err(status)) => Some(status),
-            Err(_) => Some(NuxStatus::RuntimeError),
-        };
-        if let Some(status) = failure_status {
-            // A panic can happen after the raw pointer write. The pending
-            // publication guard has already retracted/freed that handle.
-            unsafe { *out_result = ptr::null_mut() };
-            publish_mutation_result(
-                out_result,
-                status,
-                0,
-                if status == NuxStatus::LimitExceeded {
-                    "view-model mutation generation overflowed"
+                if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
+                    operation
+                        .apply(policy, &capture, &roots)
+                        .map_err(value_policy::status)?;
+                    roots.extend(operation.retained_roots());
+                }
+                if policy.is_some_and(nuxie::RuntimeValuePolicy::has_markers) {
+                    roots.extend(live.values().cloned());
+                }
+                if let Some(policy) = policy {
+                    policy
+                        .apply_markers(&capture, &roots, |owner, index, value| {
+                            transaction
+                                .try_set_boolean_by_property_index(owner, index, value)
+                                .ok_or(nuxie::RuntimeValuePolicyError::BorrowConflict)
+                        })
+                        .map_err(value_policy::status)?;
+                }
+                if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
+                    operation
+                        .apply_groups(policy, &roots, |owner, index| {
+                            transaction
+                                .checkpoint_property_by_index(owner, index)
+                                .ok_or(nuxie::RuntimeValuePolicyError::BorrowConflict)
+                        })
+                        .map_err(value_policy::status)?;
+                    roots.extend(operation.retained_roots());
+                }
+                let owner_changes =
+                    RuntimeOwnedViewModelHandle::resolve_change_capture_across_with_owners(
+                        &roots, capture,
+                    )
+                    .ok_or(NuxStatus::RuntimeError)?;
+                let mut changed_owners = Vec::new();
+                let mut changes = Vec::with_capacity(owner_changes.len());
+                for (owner, change) in owner_changes {
+                    if !changed_owners.iter().any(|known| owner.ptr_eq(known)) {
+                        changed_owners.push(owner);
+                    }
+                    changes.push(change);
+                }
+                let mutation_generation = if changed_owners.is_empty() {
+                    None
                 } else {
-                    "validated mutation diverged during commit; live graph restored"
-                },
-            );
-            return status;
+                    Some(reserve_view_model_mutation_generation()?)
+                };
+                let changes = own_view_model_changes(
+                    NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER,
+                    batch.correlation_id,
+                    changes,
+                );
+                publish_mutation_success_and_commit(
+                    out_result,
+                    applied_count,
+                    batch.correlation_id,
+                    (
+                        changes,
+                        rule_operation
+                            .as_ref()
+                            .map_or_else(Vec::new, |operation| operation.reports().to_vec()),
+                    ),
+                    transaction,
+                    mutation_generation,
+                    &changed_owners,
+                );
+                if let (Some(policy), Some(operation)) = (policy, rule_operation.as_mut()) {
+                    operation.commit_groups(policy);
+                }
+                Ok(())
+            }));
+            let failure_status = match commit {
+                Ok(Ok(())) => None,
+                Ok(Err(status)) => Some(status),
+                Err(_) => Some(NuxStatus::RuntimeError),
+            };
+            if let Some(status) = failure_status {
+                // A panic can happen after the raw pointer write. The pending
+                // publication guard has already retracted/freed that handle.
+                unsafe { *out_result = ptr::null_mut() };
+                publish_mutation_result(
+                    out_result,
+                    status,
+                    0,
+                    if status == NuxStatus::LimitExceeded {
+                        "view-model mutation generation overflowed"
+                    } else {
+                        "validated mutation diverged during commit; live graph restored"
+                    },
+                );
+                return status;
+            }
+            drop(guards);
+            NuxStatus::Ok
         }
-        drop(guards);
-        NuxStatus::Ok
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            drop(guards);
+            if !resolved.is_empty() {
+                publish_mutation_result(
+                    out_result,
+                    NuxStatus::NotFound,
+                    0,
+                    "view-model mutations are not supported on this build",
+                );
+                return NuxStatus::NotFound;
+            }
+            let pending = PendingHandlePublication::new(
+                NuxViewModelMutationResult {
+                    status: NuxStatus::Ok,
+                    applied_count: 0,
+                    correlation_id: batch.correlation_id,
+                    code: bounded_diagnostic_bytes(status_code(NuxStatus::Ok)),
+                    message: Box::default(),
+                },
+                HandleKind::ViewModelMutationResult,
+            );
+            register_handle(
+                pending.handle,
+                HandleKind::ViewModelMutationResult,
+                thread::current().id(),
+            );
+            unsafe { *out_result = pending.handle };
+            let _ = pending.finish();
+            NuxStatus::Ok
+        }
     })
 }
 
@@ -2806,8 +2914,14 @@ pub unsafe extern "C" fn nux_view_model_mutation_result_info(
             code: owned_string_view(&result.code),
             message: owned_string_view(&result.message),
             correlation_id: result.correlation_id,
+            #[cfg(feature = "legacy-runtime")]
             change_count: result.changes.len(),
+            #[cfg(not(feature = "legacy-runtime"))]
+            change_count: 0,
+            #[cfg(feature = "legacy-runtime")]
             rule_report_count: result.rule_reports.len(),
+            #[cfg(not(feature = "legacy-runtime"))]
+            rule_report_count: 0,
             ..NuxViewModelMutationResultInfo::default()
         };
         unsafe {
@@ -2832,12 +2946,22 @@ pub unsafe extern "C" fn nux_view_model_mutation_result_change(
         let Some(result) = (unsafe { result.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let Some(change) = result.changes.get(index) else {
-            return NuxStatus::NotFound;
-        };
-        let view = view_model_change_view(change);
-        unsafe { write_caller_struct(out_change, &view, NUX_VIEW_MODEL_CHANGE_VIEW_V3_MIN_SIZE) }
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(change) = result.changes.get(index) else {
+                return NuxStatus::NotFound;
+            };
+            let view = view_model_change_view(change);
+            unsafe {
+                write_caller_struct(out_change, &view, NUX_VIEW_MODEL_CHANGE_VIEW_V3_MIN_SIZE)
+            }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (result, index, out_change);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -2857,17 +2981,25 @@ pub unsafe extern "C" fn nux_view_model_mutation_result_change_list_item(
         let Some(result) = (unsafe { result.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let Some(change) = result.changes.get(change_index) else {
-            return NuxStatus::NotFound;
-        };
-        let RuntimeViewModelChangeValue::List(items) = &change.change.value else {
-            return NuxStatus::InvalidArgument;
-        };
-        let Some(identity) = items.get(item_index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe { *out_instance_id = *identity };
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(change) = result.changes.get(change_index) else {
+                return NuxStatus::NotFound;
+            };
+            let RuntimeViewModelChangeValue::List(items) = &change.change.value else {
+                return NuxStatus::InvalidArgument;
+            };
+            let Some(identity) = items.get(item_index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe { *out_instance_id = *identity };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (result, change_index, item_index);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -3013,69 +3145,79 @@ pub unsafe extern "C" fn nux_artboard_instance_set_text_runs(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        // Validate the complete authored-name batch before applying it. The
-        // actual writes then go through the translated TextValueRun owner;
-        // there is no detached text graph or compatibility transaction.
-        let originals = match resolved
-            .iter()
-            .map(|(name, _)| {
-                artboard
-                    .root_text_value_run_text(name)
-                    .map(|text| (name.clone(), text))
-            })
-            .collect::<Option<Vec<_>>>()
+        #[cfg(feature = "legacy-runtime")]
         {
-            Some(originals) => originals,
-            None => return NuxStatus::NotFound,
-        };
-        let expected_change = originals
-            .iter()
-            .zip(&resolved)
-            .any(|((_, previous), (_, next))| previous != next);
-        if expected_change && instance.occurrence.render_revision.get() == u64::MAX {
-            return NuxStatus::LimitExceeded;
-        }
-        let commit = panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut changed = false;
-            for (index, (name, text)) in resolved.into_iter().enumerate() {
-                let Some(did_change) = artboard.set_root_text_value_run(&name, text) else {
-                    return Err(());
-                };
-                changed |= did_change;
-                maybe_panic_during_text_commit(index + 1);
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            // Validate the complete authored-name batch before applying it. The
+            // actual writes then go through the translated TextValueRun owner;
+            // there is no detached text graph or compatibility transaction.
+            let originals = match resolved
+                .iter()
+                .map(|(name, _)| {
+                    artboard
+                        .root_text_value_run_text(name)
+                        .map(|text| (name.clone(), text))
+                })
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(originals) => originals,
+                None => return NuxStatus::NotFound,
+            };
+            let expected_change = originals
+                .iter()
+                .zip(&resolved)
+                .any(|((_, previous), (_, next))| previous != next);
+            if expected_change && instance.occurrence.render_revision.get() == u64::MAX {
+                return NuxStatus::LimitExceeded;
             }
-            Ok(changed)
-        }));
-        let changed = match commit {
-            Ok(Ok(changed)) => changed,
-            Ok(Err(())) | Err(_) => {
-                let restored = panic::catch_unwind(AssertUnwindSafe(|| {
-                    let mut restored = true;
-                    for (name, text) in originals {
-                        restored &= artboard.set_root_text_value_run(&name, text).is_some();
-                    }
-                    restored
-                }));
-                if !matches!(restored, Ok(true)) {
-                    instance.occurrence.poisoned.set(true);
+            let commit = panic::catch_unwind(AssertUnwindSafe(|| {
+                let mut changed = false;
+                for (index, (name, text)) in resolved.into_iter().enumerate() {
+                    let Some(did_change) = artboard.set_root_text_value_run(&name, text) else {
+                        return Err(());
+                    };
+                    changed |= did_change;
+                    maybe_panic_during_text_commit(index + 1);
                 }
-                return NuxStatus::RuntimeError;
+                Ok(changed)
+            }));
+            let changed = match commit {
+                Ok(Ok(changed)) => changed,
+                Ok(Err(())) | Err(_) => {
+                    let restored = panic::catch_unwind(AssertUnwindSafe(|| {
+                        let mut restored = true;
+                        for (name, text) in originals {
+                            restored &= artboard.set_root_text_value_run(&name, text).is_some();
+                        }
+                        restored
+                    }));
+                    if !matches!(restored, Ok(true)) {
+                        instance.occurrence.poisoned.set(true);
+                    }
+                    return NuxStatus::RuntimeError;
+                }
+            };
+            let status = instance.occurrence.commit_runtime_change_or_poison(changed);
+            if status != NuxStatus::Ok {
+                return status;
             }
-        };
-        let status = instance.occurrence.commit_runtime_change_or_poison(changed);
-        if status != NuxStatus::Ok {
-            return status;
+            if !out_changed.is_null() {
+                unsafe { *out_changed = u32::from(changed) };
+            }
+            NuxStatus::Ok
         }
-        if !out_changed.is_null() {
-            unsafe { *out_changed = u32::from(changed) };
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            if resolved.is_empty() {
+                return NuxStatus::Ok;
+            }
+            NuxStatus::NotFound
         }
-        NuxStatus::Ok
     })
 }
 
@@ -3357,16 +3499,24 @@ pub unsafe extern "C" fn nux_view_model_mutation_result_rule_report(
         if result.status != NuxStatus::Ok {
             return result.status;
         }
-        let Some(report) = result.rule_reports.get(index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe {
-            value_rules::report_view(
-                report,
-                NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER,
-                result.correlation_id,
-                out,
-            )
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(report) = result.rule_reports.get(index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe {
+                value_rules::report_view(
+                    report,
+                    NUX_VIEW_MODEL_CHANGE_ORIGIN_CALLER,
+                    result.correlation_id,
+                    out,
+                )
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (index, out);
+            NuxStatus::NotFound
         }
     })
 }
@@ -3396,17 +3546,25 @@ pub unsafe extern "C" fn nux_view_model_mutation_result_rule_report_list_item(
         if result.status != NuxStatus::Ok {
             return result.status;
         }
-        let Some(report) = result.rule_reports.get(report_index) else {
-            return NuxStatus::NotFound;
-        };
-        let RuntimeViewModelChangeValue::List(items) = &report.attempted else {
-            return NuxStatus::InvalidArgument;
-        };
-        let Some(identity) = items.get(item_index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe { *out_identity = *identity };
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(report) = result.rule_reports.get(report_index) else {
+                return NuxStatus::NotFound;
+            };
+            let RuntimeViewModelChangeValue::List(items) = &report.attempted else {
+                return NuxStatus::InvalidArgument;
+            };
+            let Some(identity) = items.get(item_index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe { *out_identity = *identity };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (report_index, item_index);
+            NuxStatus::NotFound
+        }
     })
 }
 

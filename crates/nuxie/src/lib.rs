@@ -11,10 +11,14 @@
 pub use nux_engine as engine;
 pub use nux_riv_convert as riv_convert;
 pub use nuxie_runtime::source as runtime;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::{hosted_scene, live_move, page_player, spring_interpolator, video};
+#[cfg(not(feature = "legacy-runtime"))]
+pub use nuxie_runtime::{page_player, video};
 // Renderer DTOs have their own namespace; the primary math names below are
 // the types accepted and returned by the native runtime owners.
 pub use nuxie_render_api as render_api;
+#[cfg(feature = "legacy-runtime")]
 pub use runtime::{
     advance_flags::AdvanceFlags,
     animation::{
@@ -31,9 +35,7 @@ pub use runtime::{
     file::{AssetRegisterError, File, ImportResult, RuntimeFileHandle, RuntimeFileWeakHandle},
     file_asset_loader::{FileAssetLoader, FileAssetLoaderRef},
     lua::scripting_vm::RuntimeScriptingVmHandle,
-    math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath, vec2d::Vec2D},
     text::raw_text::RawText,
-    text_engine::{FontRef, TextAlign, TextOrigin, TextOverflow, TextSizing, TextWrap},
     viewmodel::{
         runtime::{
             viewmodel_instance_runtime::{
@@ -43,6 +45,10 @@ pub use runtime::{
         },
         viewmodel::ViewModel,
     },
+};
+pub use runtime::{
+    math::{aabb::Aabb, mat2d::Mat2D, path_types::PathVerb, raw_path::RawPath, vec2d::Vec2D},
+    text_engine::{FontRef, TextAlign, TextOrigin, TextOverflow, TextSizing, TextWrap},
 };
 
 pub use nuxie_render_api::{
@@ -93,51 +99,77 @@ pub use nuxie_renderer::{RenderMode, RendererError};
 ))]
 pub use nuxie_renderer::{WebGl2Factory, WebGl2Frame};
 
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeCheckedValueBatchEntry;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeCheckedValueBatchResult;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeCheckedValueInput;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeCheckedValueRefusal;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeCheckedValueRoot;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeRuleGroup;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeRuleGroupMember;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValueMarker;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValuePolicy;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValuePolicyError;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValuePolicyOperation;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValueRule;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValueRuleKind;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValueRuleMode;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::RuntimeValueRuleReport;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::runtime_checked_value_root;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::runtime_checked_value_write;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::runtime_checked_value_write_batch;
+#[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::{
-    ArtboardInstance, AudioDecodeError, AudioEngine, AudioEngineError, AudioFormat, AudioReader,
-    AudioSound, AudioSource, LinearAnimationInstance, RuntimeAudioAssetOwners, RuntimeBlobAsset,
-    RuntimeEventPropertyValue, RuntimeFontAssetOwners, RuntimeHitResult, RuntimeImageAssetOwners,
+    ArtboardInstance, LinearAnimationInstance, RuntimeEventPropertyValue, RuntimeHitResult,
     RuntimeOwnedViewModelGraphTransaction, RuntimeOwnedViewModelHandle,
-    RuntimeOwnedViewModelInstance, RuntimeOwnedViewModelTransaction, RuntimeScriptProgram,
-    RuntimeViewModelChange, RuntimeViewModelChangeCapture, RuntimeViewModelChangeValue,
-    RuntimeViewModelGraphTransactionError, RuntimeViewModelLinkError, ScriptAssetRegistration,
+    RuntimeOwnedViewModelInstance, RuntimeOwnedViewModelTransaction, RuntimeViewModelChange,
+    RuntimeViewModelChangeCapture, RuntimeViewModelChangeValue,
+    RuntimeViewModelGraphTransactionError, RuntimeViewModelLinkError, StateMachineInstance,
+    StateMachineReportedEvent,
+};
+pub use nuxie_runtime::{
+    AudioDecodeError, AudioEngine, AudioEngineError, AudioFormat, AudioReader, AudioSound,
+    AudioSource, RuntimeAudioAssetOwners, RuntimeBlobAsset, RuntimeFontAssetOwners,
+    RuntimeImageAssetOwners, RuntimeScriptProgram, ScriptAssetRegistration,
     ScriptAssetRegistrationResult, ScriptDataConverterMethod, ScriptDataConverterOptionalCall,
     ScriptError, ScriptHost, ScriptInstance, ScriptMethod, ScriptOptionalMethodResult,
     ScriptProgramAdapter, ScriptValue, ScriptViewModel, ScriptedContextSource, ScriptingVm,
-    StateMachineInstance, StateMachineReportedEvent,
 };
+#[cfg(feature = "legacy-runtime")]
 pub use runtime::assets::{
     audio_asset::AudioAsset, font_asset::FontAsset, image_asset::ImageAsset,
     script_asset::ScriptAsset,
 };
+#[cfg(feature = "legacy-runtime")]
 pub use runtime::scripted::scripted_drawable::ScriptedDrawable;
 
 mod import_limits;
+#[cfg(feature = "legacy-runtime")]
 mod native_file;
 pub use import_limits::FileImportLimits;
+#[cfg(feature = "legacy-runtime")]
 pub use native_file::{import_native, new_empty_native};
 
-#[cfg(feature = "scripting")]
+#[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
 mod checked_value_script;
-#[cfg(feature = "scripting")]
+#[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
 pub use checked_value_script::{
     script_checked_value_input, script_checked_value_root, script_checked_value_write_batch,
     script_list_property_values,

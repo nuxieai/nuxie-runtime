@@ -13,6 +13,7 @@ pub(super) enum Request {
     EndBetween(NuxByteView, NuxByteView, NuxStringView),
 }
 /// Copy a key's bytes: NULL is allowed only with length 0.
+#[cfg(feature = "legacy-runtime")]
 fn key_bytes(key: NuxByteView) -> Result<Vec<u8>, NuxStatus> {
     if key.data.is_null() && key.len != 0 {
         return Err(NuxStatus::NullArgument);
@@ -23,7 +24,9 @@ fn key_bytes(key: NuxByteView) -> Result<Vec<u8>, NuxStatus> {
         unsafe { std::slice::from_raw_parts(key.data, key.len) }.to_vec()
     })
 }
+#[cfg(feature = "legacy-runtime")]
 use nuxie::page_player::Operation;
+#[cfg(feature = "legacy-runtime")]
 impl Request {
     pub(super) fn prepare(self) -> Result<Operation, NuxStatus> {
         fn names(

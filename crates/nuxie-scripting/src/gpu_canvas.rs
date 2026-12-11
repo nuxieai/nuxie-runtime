@@ -1013,6 +1013,7 @@ impl std::fmt::Debug for RegisteredGpuCanvasShaderAsset {
 
 #[derive(Debug)]
 enum RegisteredGpuCanvasShaderAssetState {
+    #[cfg(feature = "legacy-runtime")]
     Native {
         asset: nuxie_runtime::mechanical_port::source::core::CoreHandle,
         decoded_payload: Option<Vec<u8>>,
@@ -1022,6 +1023,7 @@ enum RegisteredGpuCanvasShaderAssetState {
 }
 
 impl RegisteredGpuCanvasShaderAsset {
+    #[cfg(feature = "legacy-runtime")]
     fn native_handle(&self) -> Option<nuxie_runtime::source::core::CoreHandle> {
         match &self.asset {
             RegisteredGpuCanvasShaderAssetState::Native { asset, .. } => Some(asset.clone()),
@@ -1031,6 +1033,7 @@ impl RegisteredGpuCanvasShaderAsset {
     }
     fn decoded_payload_identity(&self) -> Option<&[u8]> {
         match &self.asset {
+            #[cfg(feature = "legacy-runtime")]
             RegisteredGpuCanvasShaderAssetState::Native {
                 decoded_payload, ..
             } => decoded_payload.as_deref(),
@@ -1048,6 +1051,7 @@ impl RegisteredGpuCanvasShaderAsset {
         self.resolve(name, profile).is_ok() && self.decoded_payload_identity() == payload
     }
 
+    #[cfg(feature = "legacy-runtime")]
     pub(crate) fn from_native(
         asset: nuxie_runtime::mechanical_port::source::core::CoreHandle,
         provenance: Option<GpuCanvasShaderProvenance>,
@@ -1098,6 +1102,7 @@ impl RegisteredGpuCanvasShaderAsset {
             .as_ref()
             .is_some_and(|(decoded, _)| *decoded == profile);
         match &mut self.asset {
+            #[cfg(feature = "legacy-runtime")]
             RegisteredGpuCanvasShaderAssetState::Native {
                 asset,
                 decoded_payload,
@@ -1274,6 +1279,7 @@ impl GpuCanvasShaderCatalog {
                 {
                     owner.prepared_module = None;
                 }
+                #[cfg(feature = "legacy-runtime")]
                 let asset = owner
                     .native_handle()
                     .ok_or_else(|| "it has no shader asset".to_owned())?;
@@ -1284,6 +1290,7 @@ impl GpuCanvasShaderCatalog {
                 drop(owner);
                 let failed = |error: Error| format!("it did not compile: {}", reason_of(&error));
                 let module: Arc<dyn RenderGpuCanvasShader> = if !selected.factory_matches {
+                    #[cfg(feature = "legacy-runtime")]
                     crate::shader_asset::observe_shader_asset_modules(&asset, selected.profile);
                     let anchor: Rc<dyn std::any::Any> = Rc::new(selected.context.clone());
                     Arc::new(
@@ -1296,6 +1303,7 @@ impl GpuCanvasShaderCatalog {
                         .map_err(|error| failed(Error::runtime(error)))?,
                     )
                 } else if let Some(prepared_module) = prepared_module {
+                    #[cfg(feature = "legacy-runtime")]
                     crate::shader_asset::observe_shader_asset_modules(&asset, selected.profile);
                     bindings
                         .with_factory(|factory| {
@@ -1305,6 +1313,7 @@ impl GpuCanvasShaderCatalog {
                         })
                         .map_err(failed)?
                 } else {
+                    #[cfg(feature = "legacy-runtime")]
                     crate::shader_asset::observe_shader_asset_modules(&asset, selected.profile);
                     bindings
                         .with_factory(|factory| {
@@ -1389,7 +1398,7 @@ impl GpuCanvasContextBindings {
             if !selected.factory_matches {
                 continue;
             }
-            let (shader, payload_identity, asset) = {
+            let (shader, payload_identity) = {
                 let mut owner = entry.owner.borrow_mut();
                 // Resolve first: a cached device module cannot hide a later
                 // asset refusal or replacement.
@@ -1406,17 +1415,17 @@ impl GpuCanvasContextBindings {
                 }
                 // A resolved asset is Native or Valid, both of which have a
                 // handle; an asset without one is skipped like a failed resolve.
+                #[cfg(feature = "legacy-runtime")]
                 let Some(asset) = owner.native_handle() else {
                     continue;
                 };
                 owner.prepared_module = None;
-                (
-                    shader,
-                    owner.decoded_payload_identity().map(<[u8]>::to_vec),
-                    asset,
-                )
+                let payload_identity = owner.decoded_payload_identity().map(<[u8]>::to_vec);
+                drop(owner);
+                #[cfg(feature = "legacy-runtime")]
+                crate::shader_asset::observe_shader_asset_modules(&asset, selected.profile);
+                (shader, payload_identity)
             };
-            crate::shader_asset::observe_shader_asset_modules(&asset, selected.profile);
             let load = bindings
                 .with_factory(|factory| Ok(factory.load_gpu_canvas_shader_artifact(&shader)))?;
             if let Ok(module) = load.resolve().await {

@@ -1,9 +1,8 @@
 //! Shared decoder admission and safe reclamation for platform SDK hosts.
 use super::*;
-use nuxie::video::{
-    Video,
-    resources::{Allocation, DecoderBudget, DecoderRequest, allocate},
-};
+#[cfg(feature = "legacy-runtime")]
+use nuxie::video::Video;
+use nuxie::video::resources::{Allocation, DecoderBudget, DecoderRequest, allocate};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -123,32 +122,52 @@ pub unsafe extern "C" fn nux_player_video_reclaim_decoder(
     out_generation: *mut u64,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        status(video::with_video(
+        video::status(video::with_video_target(
             player,
             component_id,
-            |video, occurrence| {
+            |target, occurrence| {
                 if out_generation.is_null() {
                     return Err(NuxStatus::NullArgument);
                 }
                 if blocked > 1 {
                     return Err(NuxStatus::InvalidArgument);
                 }
-                let generation = video
-                    .with_downcast_mut::<Video, _>(|video| {
+                let generation = match target {
+                    video::VideoTarget::Dod(dod_cell, id) => {
+                        let mut dod = dod_cell
+                            .try_borrow_mut()
+                            .map_err(|_| NuxStatus::ReentrantCall)?;
+                        let entry = dod
+                            .player
+                            .scene
+                            .videos
+                            .video_mut(id)
+                            .ok_or(NuxStatus::NotFound)?;
+                        entry.decoder_generation = entry.decoder_generation.wrapping_add(1);
+                        entry.frame_image = None;
+                        entry.decoder_generation
+                    }
+                    #[cfg(feature = "legacy-runtime")]
+                    video::VideoTarget::Legacy(video) => {
                         let generation = video
-                            .playback
-                            .reclaim_decoder()
-                            .map_err(|_| NuxStatus::RuntimeError)?;
-                        video.clear_frame();
-                        video.apply_allocation(if blocked == 1 {
-                            Allocation::Poster
-                        } else {
-                            Allocation::PlatformManaged
-                        });
-                        Ok(generation)
-                    })
-                    .ok_or(NuxStatus::NotFound)??;
-                Video::flush_property_changes(video);
+                            .with_downcast_mut::<Video, _>(|video| {
+                                let generation = video
+                                    .playback
+                                    .reclaim_decoder()
+                                    .map_err(|_| NuxStatus::RuntimeError)?;
+                                video.clear_frame();
+                                video.apply_allocation(if blocked == 1 {
+                                    Allocation::Poster
+                                } else {
+                                    Allocation::PlatformManaged
+                                });
+                                Ok(generation)
+                            })
+                            .ok_or(NuxStatus::NotFound)??;
+                        Video::flush_property_changes(&video);
+                        generation
+                    }
+                };
                 occurrence.commit_runtime_change(true)?;
                 unsafe {
                     *out_generation = generation;

@@ -5,8 +5,10 @@ pub use nux_kernels::text::text_engine::*;
 /// Told after a Text or text field's drawn shape is made, with that object
 /// and whether making it called the fallback callback: whether how the text
 /// looks depends on the fonts the callback picks from.
+#[cfg(feature = "legacy-runtime")]
 pub type ShapeFallbackSink = fn(&crate::mechanical_port::source::core::CoreHandle, bool);
 
+#[cfg(feature = "legacy-runtime")]
 thread_local! {
     static SHAPE_FALLBACK_SINK: std::cell::Cell<Option<ShapeFallbackSink>> =
         const { std::cell::Cell::new(None) };
@@ -17,6 +19,7 @@ thread_local! {
 /// text's artboard lives. Upstream's fallback callback is asked for a font
 /// mid-shaping and never learns which text asked or what the shaper drew
 /// with what it returned. Applies to this thread during `work` only.
+#[cfg(feature = "legacy-runtime")]
 pub fn with_shape_fallback_sink<R>(sink: ShapeFallbackSink, work: impl FnOnce() -> R) -> R {
     struct Restore(Option<ShapeFallbackSink>);
     impl Drop for Restore {
@@ -28,6 +31,7 @@ pub fn with_shape_fallback_sink<R>(sink: ShapeFallbackSink, work: impl FnOnce() 
     work()
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn report_shape_fallback(
     owner: &crate::mechanical_port::source::core::CoreHandle,
     used_fallback: bool,

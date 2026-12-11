@@ -1,7 +1,11 @@
 //! Host-neutral media bridge. Platform decoders own A/V timing; this surface
 //! routes their commands and observations through the live scene occurrence.
 use super::*;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::runtime::generated::core_registry::CoreCapabilities;
+#[cfg(not(feature = "legacy-runtime"))]
+use nuxie::video::playback::{Command, SuspensionReason};
+#[cfg(feature = "legacy-runtime")]
 use nuxie::video::{
     Video, VideoAsset,
     playback::{
@@ -10,15 +14,19 @@ use nuxie::video::{
     },
 };
 
+#[cfg(feature = "legacy-runtime")]
 const MAX_VIDEO_SCENE_OBJECTS: usize = 65_536;
+#[cfg(feature = "legacy-runtime")]
 const FIRST_NESTED_VIDEO_ID: usize = 1 << 30;
 
+#[cfg(feature = "legacy-runtime")]
 #[derive(Default)]
 pub(super) struct VideoOccurrences {
     legacy: LegacyVideoOccurrences,
     // Nuxie: the retained lookup and frame cache exist only for record files.
     live: Option<Box<LiveVideoOccurrences>>,
 }
+#[cfg(feature = "legacy-runtime")]
 impl VideoOccurrences {
     #[cfg(test)]
     pub(super) fn has_live_bookkeeping(&self) -> bool {
@@ -61,11 +69,13 @@ impl VideoOccurrences {
             .is_none_or(|live| live.active_ids.contains(&id))
     }
 }
+#[cfg(feature = "legacy-runtime")]
 pub(super) struct LegacyVideoOccurrences {
     ids: std::collections::BTreeMap<(usize, usize, u64), usize>,
     next_id: usize,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl Default for LegacyVideoOccurrences {
     fn default() -> Self {
         Self {
@@ -75,6 +85,7 @@ impl Default for LegacyVideoOccurrences {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl LegacyVideoOccurrences {
     fn collect(&mut self, root: &ArtboardInstance) -> Result<Vec<LiveVideo>, NuxStatus> {
         use std::collections::BTreeSet;
@@ -196,6 +207,7 @@ impl LegacyVideoOccurrences {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct LiveVideoOccurrences {
     ids: std::collections::HashMap<nuxie::CoreHandle, usize>,
     next_id: usize,
@@ -207,6 +219,7 @@ struct LiveVideoOccurrences {
     active_ids: std::collections::HashSet<usize>,
     sources: Option<std::collections::HashMap<nuxie::CoreHandle, usize>>,
 }
+#[cfg(feature = "legacy-runtime")]
 impl Default for LiveVideoOccurrences {
     fn default() -> Self {
         Self {
@@ -220,6 +233,7 @@ impl Default for LiveVideoOccurrences {
         }
     }
 }
+#[cfg(feature = "legacy-runtime")]
 #[derive(Clone)]
 struct LiveVideo {
     id: usize,
@@ -227,6 +241,7 @@ struct LiveVideo {
     source_component_id: usize,
     handle: nuxie::CoreHandle,
 }
+#[cfg(feature = "legacy-runtime")]
 impl LiveVideoOccurrences {
     fn refresh(
         &mut self,
@@ -363,6 +378,7 @@ impl LiveVideoOccurrences {
         Ok(output)
     }
 }
+#[cfg(feature = "legacy-runtime")]
 fn current_videos(player: &NuxPlayer) -> Result<Vec<LiveVideo>, NuxStatus> {
     let artboard = player
         .artboard
@@ -472,6 +488,7 @@ pub struct NuxVideoAction {
 }
 pub type NuxVideoActionCallback = Option<unsafe extern "C" fn(*mut c_void, *const NuxVideoAction)>;
 
+#[cfg(feature = "legacy-runtime")]
 fn state_id(state: PlaybackState) -> u32 {
     match state {
         PlaybackState::Opening => 0,
@@ -485,6 +502,7 @@ fn state_id(state: PlaybackState) -> u32 {
         PlaybackState::Disposed => 8,
     }
 }
+#[cfg(feature = "legacy-runtime")]
 fn playback_status(error: PlaybackError) -> NuxStatus {
     match error {
         PlaybackError::InvalidValue => NuxStatus::InvalidArgument,
@@ -497,6 +515,7 @@ pub(crate) enum VideoTarget<'a> {
         &'a RefCell<dod_backend::DodOccurrence>,
         nuxie::engine::VideoId,
     ),
+    #[cfg(feature = "legacy-runtime")]
     Legacy(&'a nuxie::CoreHandle),
 }
 
@@ -525,26 +544,35 @@ pub(crate) fn with_video_target<R>(
         }
         return body(VideoTarget::Dod(dod_cell, vid), &player.artboard);
     }
-    let artboard = player
-        .artboard
-        .legacy_instance()?
-        .try_borrow()
-        .map_err(|_| NuxStatus::ReentrantCall)?;
-    let mut moves = nuxie::live_move::LiveMoves::default();
-    moves
-        .prepare(&artboard.native_handle())
-        .map_err(|_| NuxStatus::InvalidArgument)?;
-    let mut occurrences = player
-        .artboard
-        .video_occurrences
-        .try_borrow_mut()
-        .map_err(|_| NuxStatus::ReentrantCall)?;
-    let video = occurrences.lookup(&artboard, player.artboard.scene_step.get(), component_id)?;
-    drop(occurrences);
-    drop(artboard);
-    body(VideoTarget::Legacy(&video), &player.artboard)
+    #[cfg(feature = "legacy-runtime")]
+    {
+        let artboard = player
+            .artboard
+            .legacy_instance()?
+            .try_borrow()
+            .map_err(|_| NuxStatus::ReentrantCall)?;
+        let mut moves = nuxie::live_move::LiveMoves::default();
+        moves
+            .prepare(&artboard.native_handle())
+            .map_err(|_| NuxStatus::InvalidArgument)?;
+        let mut occurrences = player
+            .artboard
+            .video_occurrences
+            .try_borrow_mut()
+            .map_err(|_| NuxStatus::ReentrantCall)?;
+        let video =
+            occurrences.lookup(&artboard, player.artboard.scene_step.get(), component_id)?;
+        drop(occurrences);
+        drop(artboard);
+        body(VideoTarget::Legacy(&video), &player.artboard)
+    }
+    #[cfg(not(feature = "legacy-runtime"))]
+    {
+        Err(NuxStatus::NotFound)
+    }
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn with_video<R>(
     player: *const NuxPlayer,
     component_id: usize,
@@ -617,6 +645,7 @@ pub unsafe extern "C" fn nux_player_video_is_visible(
                             .video_is_visible_in(vid, vp)
                             .ok_or(NuxStatus::NotFound)?
                     }
+                    #[cfg(feature = "legacy-runtime")]
                     VideoTarget::Legacy(video) => {
                         let viewport = nuxie::runtime::semantic::semantic_snapshot::Bounds {
                             min_x,
@@ -684,58 +713,61 @@ pub unsafe extern "C" fn nux_player_visit_videos(
                     .map_err(|_| NuxStatus::ReentrantCall)?;
                 return dod.visit_videos(Some(callback), user_data);
             }
-            let videos = current_videos(player)?;
-            for video in videos {
-                let id = video.id;
-                let object = video.handle;
-                object.with_downcast::<Video, _>(|v| {
-                    let component_name = v.as_component().map_or("", |c| c.name());
-                    let settings = v.playback.settings();
-                    let source = v.asset().and_then(|asset| {
-                        asset.with_downcast::<VideoAsset, _>(|a| {
-                            (
-                                a.source_key.clone(),
-                                a.content_type.clone(),
-                                a.encoded_bytes(),
-                            )
-                        })
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let videos = current_videos(player)?;
+                for video in videos {
+                    let id = video.id;
+                    let object = video.handle;
+                    object.with_downcast::<Video, _>(|v| {
+                        let component_name = v.as_component().map_or("", |c| c.name());
+                        let settings = v.playback.settings();
+                        let source = v.asset().and_then(|asset| {
+                            asset.with_downcast::<VideoAsset, _>(|a| {
+                                (
+                                    a.source_key.clone(),
+                                    a.content_type.clone(),
+                                    a.encoded_bytes(),
+                                )
+                            })
+                        });
+                        let (source_key, content_type, bytes) = source.unwrap_or_default();
+                        let info = NuxVideoInfo {
+                            struct_size: std::mem::size_of::<NuxVideoInfo>() as u32,
+                            component_id: id,
+                            asset_id: v.asset_id(),
+                            generation: v.playback.generation(),
+                            state: state_id(v.playback.state()),
+                            position_seconds: v.playback.position(),
+                            volume: settings.volume,
+                            rate: settings.rate,
+                            muted: u32::from(settings.muted),
+                            wants_play: u32::from(v.playback.wants_play()),
+                            audio_policy: settings.audio_policy,
+                            source_key: NuxStringView {
+                                data: source_key.as_ptr().cast(),
+                                len: source_key.len(),
+                            },
+                            content_type: NuxStringView {
+                                data: content_type.as_ptr().cast(),
+                                len: content_type.len(),
+                            },
+                            embedded_bytes: NuxByteView {
+                                data: bytes.as_ref().map_or(ptr::null(), |b| b.as_ptr()),
+                                len: bytes.as_ref().map_or(0, |b| b.len()),
+                            },
+                            component_name: NuxStringView {
+                                data: component_name.as_ptr().cast(),
+                                len: component_name.len(),
+                            },
+                            priority: settings.priority,
+                            readiness: settings.readiness,
+                            source_artboard_index: video.source_artboard_index,
+                            source_component_id: video.source_component_id,
+                        };
+                        with_platform_callback(|| unsafe { callback(user_data, &info) });
                     });
-                    let (source_key, content_type, bytes) = source.unwrap_or_default();
-                    let info = NuxVideoInfo {
-                        struct_size: std::mem::size_of::<NuxVideoInfo>() as u32,
-                        component_id: id,
-                        asset_id: v.asset_id(),
-                        generation: v.playback.generation(),
-                        state: state_id(v.playback.state()),
-                        position_seconds: v.playback.position(),
-                        volume: settings.volume,
-                        rate: settings.rate,
-                        muted: u32::from(settings.muted),
-                        wants_play: u32::from(v.playback.wants_play()),
-                        audio_policy: settings.audio_policy,
-                        source_key: NuxStringView {
-                            data: source_key.as_ptr().cast(),
-                            len: source_key.len(),
-                        },
-                        content_type: NuxStringView {
-                            data: content_type.as_ptr().cast(),
-                            len: content_type.len(),
-                        },
-                        embedded_bytes: NuxByteView {
-                            data: bytes.as_ref().map_or(ptr::null(), |b| b.as_ptr()),
-                            len: bytes.as_ref().map_or(0, |b| b.len()),
-                        },
-                        component_name: NuxStringView {
-                            data: component_name.as_ptr().cast(),
-                            len: component_name.len(),
-                        },
-                        priority: settings.priority,
-                        readiness: settings.readiness,
-                        source_artboard_index: video.source_artboard_index,
-                        source_component_id: video.source_component_id,
-                    };
-                    with_platform_callback(|| unsafe { callback(user_data, &info) });
-                });
+                }
             }
             Ok(())
         })())
@@ -803,6 +835,7 @@ pub unsafe extern "C" fn nux_player_video_readiness(
                         Readiness::Unavailable => 3,
                     }
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => video
                     .with_downcast::<Video, _>(|video| {
                         let generation = video.playback.generation();
@@ -859,7 +892,7 @@ pub unsafe extern "C" fn nux_player_video_command(
             player,
             component_id,
             |target, occurrence| {
-                let cmd = command(kind, value, reason)?;
+                let _cmd = command(kind, value, reason)?;
                 match target {
                     VideoTarget::Dod(dod_cell, vid) => {
                         let mut dod = dod_cell
@@ -873,10 +906,11 @@ pub unsafe extern "C" fn nux_player_video_command(
                             .ok_or(NuxStatus::NotFound)?;
                         occurrence.commit_runtime_change(true)
                     }
+                    #[cfg(feature = "legacy-runtime")]
                     VideoTarget::Legacy(video) => {
                         video
                             .with_downcast_mut::<Video, _>(|v| {
-                                v.playback.enqueue(cmd)?;
+                                v.playback.enqueue(_cmd)?;
                                 v.promote_deferred_frame();
                                 Ok(())
                             })
@@ -968,100 +1002,108 @@ pub unsafe extern "C" fn nux_player_video_step(
                     }
                     return occurrence.commit_runtime_change(changed);
                 }
-                let VideoTarget::Legacy(video) = target else {
-                    unreachable!()
-                };
-                let before = video
-                    .with_downcast::<Video, _>(|v| {
-                        (
-                            v.playback.state(),
-                            v.playback.generation(),
-                            v.playback.position(),
-                        )
-                    })
-                    .ok_or(NuxStatus::NotFound)?;
-                let (actions, promoted) = video
-                    .with_downcast_mut::<Video, _>(|v| {
-                        if observation == 6 && generation == v.playback.generation() {
-                            if matches!(
-                                v.playback.state(),
-                                PlaybackState::Failed | PlaybackState::Disposed
-                            ) {
-                                return (Vec::new(), false);
-                            }
-                            v.playback.failed(generation);
-                            return (vec![DecoderAction::Dispose], false);
-                        }
-                        let mut actions = v.playback.drain_actions();
-                        match observation {
-                            1 => actions.extend(v.playback.opened(generation, value)),
-                            2 => v.playback.observed_playing(generation),
-                            3 => actions.extend(v.playback.ended(generation)),
-                            4 => v.playback.observed_buffering(generation),
-                            5 => v.playback.observed_play_blocked(generation),
-                            _ => {}
-                        }
-                        let promoted = if v.playback.state() == PlaybackState::Disposed {
-                            v.clear_frame();
-                            false
-                        } else {
-                            v.promote_deferred_frame()
-                        };
-                        (actions, promoted)
-                    })
-                    .ok_or(NuxStatus::NotFound)?;
-                let generation = video
-                    .with_downcast::<Video, _>(|v| v.playback.generation())
-                    .ok_or(NuxStatus::NotFound)?;
-                for action in actions {
-                    let action = match action {
-                        DecoderAction::Play => NuxVideoAction {
-                            kind: 0,
-                            value: 0.0,
-                            generation,
-                        },
-                        DecoderAction::Pause => NuxVideoAction {
-                            kind: 1,
-                            value: 0.0,
-                            generation,
-                        },
-                        DecoderAction::Seek {
-                            seconds,
-                            generation,
-                        } => NuxVideoAction {
-                            kind: 2,
-                            value: seconds,
-                            generation,
-                        },
-                        DecoderAction::Rate(rate) => NuxVideoAction {
-                            kind: 3,
-                            value: f64::from(rate),
-                            generation,
-                        },
-                        DecoderAction::Volume(volume) => NuxVideoAction {
-                            kind: 4,
-                            value: f64::from(volume),
-                            generation,
-                        },
-                        DecoderAction::Dispose => NuxVideoAction {
-                            kind: 5,
-                            value: 0.0,
-                            generation,
-                        },
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    let VideoTarget::Legacy(video) = target else {
+                        unreachable!()
                     };
-                    with_platform_callback(|| unsafe { callback(user_data, &action) });
+                    let before = video
+                        .with_downcast::<Video, _>(|v| {
+                            (
+                                v.playback.state(),
+                                v.playback.generation(),
+                                v.playback.position(),
+                            )
+                        })
+                        .ok_or(NuxStatus::NotFound)?;
+                    let (actions, promoted) = video
+                        .with_downcast_mut::<Video, _>(|v| {
+                            if observation == 6 && generation == v.playback.generation() {
+                                if matches!(
+                                    v.playback.state(),
+                                    PlaybackState::Failed | PlaybackState::Disposed
+                                ) {
+                                    return (Vec::new(), false);
+                                }
+                                v.playback.failed(generation);
+                                return (vec![DecoderAction::Dispose], false);
+                            }
+                            let mut actions = v.playback.drain_actions();
+                            match observation {
+                                1 => actions.extend(v.playback.opened(generation, value)),
+                                2 => v.playback.observed_playing(generation),
+                                3 => actions.extend(v.playback.ended(generation)),
+                                4 => v.playback.observed_buffering(generation),
+                                5 => v.playback.observed_play_blocked(generation),
+                                _ => {}
+                            }
+                            let promoted = if v.playback.state() == PlaybackState::Disposed {
+                                v.clear_frame();
+                                false
+                            } else {
+                                v.promote_deferred_frame()
+                            };
+                            (actions, promoted)
+                        })
+                        .ok_or(NuxStatus::NotFound)?;
+                    let generation = video
+                        .with_downcast::<Video, _>(|v| v.playback.generation())
+                        .ok_or(NuxStatus::NotFound)?;
+                    for action in actions {
+                        let action = match action {
+                            DecoderAction::Play => NuxVideoAction {
+                                kind: 0,
+                                value: 0.0,
+                                generation,
+                            },
+                            DecoderAction::Pause => NuxVideoAction {
+                                kind: 1,
+                                value: 0.0,
+                                generation,
+                            },
+                            DecoderAction::Seek {
+                                seconds,
+                                generation,
+                            } => NuxVideoAction {
+                                kind: 2,
+                                value: seconds,
+                                generation,
+                            },
+                            DecoderAction::Rate(rate) => NuxVideoAction {
+                                kind: 3,
+                                value: f64::from(rate),
+                                generation,
+                            },
+                            DecoderAction::Volume(volume) => NuxVideoAction {
+                                kind: 4,
+                                value: f64::from(volume),
+                                generation,
+                            },
+                            DecoderAction::Dispose => NuxVideoAction {
+                                kind: 5,
+                                value: 0.0,
+                                generation,
+                            },
+                        };
+                        with_platform_callback(|| unsafe { callback(user_data, &action) });
+                    }
+                    let after = video
+                        .with_downcast::<Video, _>(|v| {
+                            (
+                                v.playback.state(),
+                                v.playback.generation(),
+                                v.playback.position(),
+                            )
+                        })
+                        .ok_or(NuxStatus::NotFound)?;
+                    let properties_changed = Video::flush_property_changes(video);
+                    occurrence
+                        .commit_runtime_change(before != after || properties_changed || promoted)
                 }
-                let after = video
-                    .with_downcast::<Video, _>(|v| {
-                        (
-                            v.playback.state(),
-                            v.playback.generation(),
-                            v.playback.position(),
-                        )
-                    })
-                    .ok_or(NuxStatus::NotFound)?;
-                let properties_changed = Video::flush_property_changes(video);
-                occurrence.commit_runtime_change(before != after || properties_changed || promoted)
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    unreachable!()
+                }
             },
         ))
     })
@@ -1173,6 +1215,7 @@ pub(crate) fn present_image_target(
     make_image: impl FnOnce() -> Result<Rc<dyn nuxie::RenderImage>, NuxStatus>,
 ) -> Result<(), NuxStatus> {
     match target {
+        #[cfg(feature = "legacy-runtime")]
         VideoTarget::Legacy(video) => present_image(
             video,
             occurrence,
@@ -1211,9 +1254,12 @@ pub(crate) fn present_image_target(
     }
 }
 
-#[cfg(any(
-    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-    feature = "android-vulkan"
+#[cfg(all(
+    feature = "legacy-runtime",
+    any(
+        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+        feature = "android-vulkan"
+    )
 ))]
 pub(crate) unsafe fn present_frame(
     video: &nuxie::CoreHandle,
@@ -1259,10 +1305,13 @@ pub(crate) unsafe fn present_frame(
 /// a seek begins (`holds_explicit_poster()`), `Video::present` preserves the
 /// explicit poster (`showing_poster = true`) and retains the decoded frame so
 /// it promotes immediately once playback begins.
-#[cfg(any(
-    test,
-    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-    feature = "android-vulkan"
+#[cfg(all(
+    feature = "legacy-runtime",
+    any(
+        test,
+        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+        feature = "android-vulkan"
+    )
 ))]
 pub(crate) fn present_image(
     video: &nuxie::CoreHandle,
@@ -1352,6 +1401,7 @@ pub unsafe extern "C" fn nux_player_video_next_event(
                         }
                     }
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => {
                     let event = video
                         .with_downcast_mut::<Video, _>(|v| v.playback.pop_event())
@@ -1494,6 +1544,7 @@ pub unsafe extern "C" fn nux_player_video_state(
                         source_generation: v.source_generation,
                     }
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => video
                     .with_downcast::<Video, _>(|v| {
                         let duration = v.playback.duration();
@@ -1579,6 +1630,7 @@ pub unsafe extern "C" fn nux_player_video_set_event_mask(
                         .map_err(|()| NuxStatus::InvalidArgument)?
                         .ok_or(NuxStatus::NotFound)
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => video
                     .with_downcast_mut::<Video, _>(|v| v.playback.set_media_event_mask(mask))
                     .ok_or(NuxStatus::NotFound)?
@@ -1650,6 +1702,7 @@ pub unsafe extern "C" fn nux_player_video_next_media_event(
                         }
                     }
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => {
                     let event = video
                         .with_downcast_mut::<Video, _>(|v| v.playback.pop_media_event())
@@ -1772,6 +1825,7 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
                             .ok_or(NuxStatus::NotFound)?;
                         occurrence.commit_runtime_change(true)
                     }
+                    #[cfg(feature = "legacy-runtime")]
                     VideoTarget::Legacy(video) => {
                         let track = if owned.is_empty() {
                             None
@@ -1819,6 +1873,7 @@ pub unsafe extern "C" fn nux_player_video_caption(
                         .ok_or(NuxStatus::NotFound)?;
                     (lang.to_owned(), txt)
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => video
                     .with_downcast::<Video, _>(|v| {
                         (v.caption_language().to_owned(), v.caption_text())
@@ -1870,6 +1925,7 @@ pub unsafe extern "C" fn nux_player_video_set_loop_range(
                         .ok_or(NuxStatus::NotFound)?;
                     occurrence.commit_runtime_change(true)
                 }
+                #[cfg(feature = "legacy-runtime")]
                 VideoTarget::Legacy(video) => {
                     video
                         .with_downcast_mut::<Video, _>(|v| {

@@ -2,7 +2,9 @@
 
 use super::player_driver::{NUX_SCENE_OBJECT_MIN_SIZE, read_scene_object};
 use super::*;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::page_player::{ClipLayer, IslandReadError, island_frame};
+#[cfg(feature = "legacy-runtime")]
 use nuxie::runtime::semantic::semantic_provider::SemanticGeometryError;
 
 /// The most boxes one read takes.
@@ -32,6 +34,7 @@ pub struct NuxIslandClip {
 }
 
 impl NuxIslandClip {
+    #[cfg(feature = "legacy-runtime")]
     fn of(layer: &ClipLayer) -> Self {
         let mut radii = [0.0; 8];
         for (corner, radius) in layer.radii.iter().enumerate() {
@@ -131,6 +134,7 @@ const NUX_ISLAND_FRAME_MIN_SIZE: usize =
     std::mem::offset_of!(NuxIslandFrame, placeable) + std::mem::size_of::<u32>();
 
 /// The status a failed island read gives.
+#[cfg(feature = "legacy-runtime")]
 fn read_status(error: IslandReadError) -> NuxStatus {
     match error {
         IslandReadError::NotFound => NuxStatus::NotFound,
@@ -311,50 +315,57 @@ pub unsafe extern "C" fn nux_player_island_frames(
                 frames.push(frame);
             }
         } else {
-            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-                return NuxStatus::NotFound;
-            };
-            let artboard = artboard_cell.borrow();
-            for object in &objects {
-                let island = match island_frame(&artboard, object) {
-                    Ok(island) => island,
-                    Err(error) => return read_status(error),
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                    return NuxStatus::NotFound;
                 };
-                let (Ok(clip_first), Ok(clip_count)) = (
-                    u32::try_from(layers.len()),
-                    u32::try_from(island.clips.len()),
-                ) else {
-                    return NuxStatus::LimitExceeded;
-                };
-                let frame = NuxIslandFrame {
-                    struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
-                    render_revision: step.scheduling.render_revision,
-                    world_transform: *island.world.values(),
-                    frame_min_x: island.frame.min_x,
-                    frame_min_y: island.frame.min_y,
-                    frame_max_x: island.frame.max_x,
-                    frame_max_y: island.frame.max_y,
-                    content_min_x: island.content.min_x,
-                    content_min_y: island.content.min_y,
-                    content_max_x: island.content.max_x,
-                    content_max_y: island.content.max_y,
-                    visible: u32::from(island.visible),
-                    opacity: island.opacity,
-                    clip_first,
-                    clip_count,
-                    placeable: u32::from(island.placeable),
-                };
-                if !frame.numbers().all(f32::is_finite) {
-                    return NuxStatus::RuntimeError;
-                }
-                for layer in &island.clips {
-                    let clip = NuxIslandClip::of(layer);
-                    if !clip.numbers().all(f32::is_finite) {
+                let artboard = artboard_cell.borrow();
+                for object in &objects {
+                    let island = match island_frame(&artboard, object) {
+                        Ok(island) => island,
+                        Err(error) => return read_status(error),
+                    };
+                    let (Ok(clip_first), Ok(clip_count)) = (
+                        u32::try_from(layers.len()),
+                        u32::try_from(island.clips.len()),
+                    ) else {
+                        return NuxStatus::LimitExceeded;
+                    };
+                    let frame = NuxIslandFrame {
+                        struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
+                        render_revision: step.scheduling.render_revision,
+                        world_transform: *island.world.values(),
+                        frame_min_x: island.frame.min_x,
+                        frame_min_y: island.frame.min_y,
+                        frame_max_x: island.frame.max_x,
+                        frame_max_y: island.frame.max_y,
+                        content_min_x: island.content.min_x,
+                        content_min_y: island.content.min_y,
+                        content_max_x: island.content.max_x,
+                        content_max_y: island.content.max_y,
+                        visible: u32::from(island.visible),
+                        opacity: island.opacity,
+                        clip_first,
+                        clip_count,
+                        placeable: u32::from(island.placeable),
+                    };
+                    if !frame.numbers().all(f32::is_finite) {
                         return NuxStatus::RuntimeError;
                     }
-                    layers.push(clip);
+                    for layer in &island.clips {
+                        let clip = NuxIslandClip::of(layer);
+                        if !clip.numbers().all(f32::is_finite) {
+                            return NuxStatus::RuntimeError;
+                        }
+                        layers.push(clip);
+                    }
+                    frames.push(frame);
                 }
-                frames.push(frame);
+            }
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                return NuxStatus::NotFound;
             }
         }
         if u32::try_from(layers.len()).is_err() {

@@ -4,6 +4,7 @@
 //! The imported file and its artboards retain that factory; drawing takes only
 //! a [`Renderer`]. The complete upstream-shaped API is available in [`source`].
 
+#[cfg(feature = "legacy-runtime")]
 #[doc(hidden)]
 pub mod css_layout;
 pub mod mechanical_port;
@@ -17,12 +18,15 @@ pub mod test_support;
 #[cfg(feature = "test-support")]
 extern crate self as nuxie_runtime;
 
+#[cfg(feature = "legacy-runtime")]
 pub mod css_text;
 #[cfg(feature = "test-support")]
 pub mod group_opacity_fixture;
+#[cfg(feature = "legacy-runtime")]
 pub mod hosted_scene;
 #[cfg(feature = "test-support")]
 pub mod keyed_rows_fixture;
+#[cfg(feature = "legacy-runtime")]
 pub mod live_move;
 #[cfg(feature = "test-support")]
 pub mod live_move_fixture;
@@ -58,22 +62,35 @@ pub fn drawn_entry_owner(
         }
     }
 }
+#[cfg(feature = "legacy-runtime")]
 pub mod animation_follow;
+#[cfg(feature = "legacy-runtime")]
 pub mod drag_source;
+#[cfg(feature = "legacy-runtime")]
 pub mod keyed_row_artboard;
+#[cfg(feature = "legacy-runtime")]
 pub mod page_player;
+#[cfg(not(feature = "legacy-runtime"))]
+#[path = "page_player_slim.rs"]
+pub mod page_player;
+#[cfg(feature = "legacy-runtime")]
 pub mod property_transition;
 #[doc(hidden)]
 pub mod script_borrow_check;
+#[cfg(feature = "legacy-runtime")]
 pub mod script_input_media;
+#[cfg(feature = "legacy-runtime")]
 pub mod spring_interpolator;
+#[cfg(feature = "legacy-runtime")]
 pub mod text_decoration;
+#[cfg(feature = "legacy-runtime")]
 pub mod utils;
 pub mod video;
 
 /// Makes a Nuxie-owned type (keys 60000 and up) or, for any other key, the
 /// upstream type. Nuxie types share the Rive record grammar and ordinary
 /// arena lifecycle.
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn make_core(type_key: i32) -> Option<Box<dyn source::core::CoreObject>> {
     match type_key {
         60000 => Some(Box::new(video::VideoAsset::default())),
@@ -95,54 +112,98 @@ pub(crate) fn make_core(type_key: i32) -> Option<Box<dyn source::core::CoreObjec
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 mod host_animation;
+#[cfg(feature = "legacy-runtime")]
 mod host_artboard;
+#[cfg(feature = "legacy-runtime")]
 mod host_assets;
+#[cfg(not(feature = "legacy-runtime"))]
+#[path = "host_assets_slim.rs"]
+mod host_assets;
+#[cfg(feature = "legacy-runtime")]
 mod host_geometry;
+#[cfg(feature = "legacy-runtime")]
 mod host_semantics;
+#[cfg(feature = "legacy-runtime")]
 mod host_state_machine;
+#[cfg(feature = "legacy-runtime")]
 mod host_viewmodel;
+#[cfg(feature = "legacy-runtime")]
 mod scripting;
+#[cfg(not(feature = "legacy-runtime"))]
+#[path = "scripting_slim.rs"]
+mod scripting;
+#[cfg(feature = "legacy-runtime")]
 #[path = "host_text.rs"]
 mod text;
+#[cfg(feature = "legacy-runtime")]
 #[path = "host_viewmodel/cell.rs"]
 pub mod view_model_cell;
 
 // Internal module path used by the approved scripting boundary.
+#[cfg(feature = "legacy-runtime")]
 pub(crate) use host_state_machine as state_machine;
 
+#[cfg(feature = "legacy-runtime")]
 pub use host_animation::*;
+#[cfg(feature = "legacy-runtime")]
 pub use host_artboard::*;
 pub use host_assets::*;
+#[cfg(feature = "legacy-runtime")]
 pub use host_geometry::*;
+#[cfg(feature = "legacy-runtime")]
 pub use host_semantics::*;
+#[cfg(feature = "legacy-runtime")]
 pub use host_state_machine::*;
+#[cfg(feature = "legacy-runtime")]
 pub use host_viewmodel::*;
+#[cfg(not(feature = "legacy-runtime"))]
+pub use nux_kernels::owner_token::HostOwnerToken;
 pub use scripting::*;
+#[cfg(feature = "legacy-runtime")]
 pub use text::*;
 
 pub use mechanical_port::source;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::advance_flags::AdvanceFlags;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::animation::state_machine_instance::{
     RuntimeStateMachineInstanceHandle, RuntimeStateMachineInstanceWeakHandle,
 };
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::artboard::{
     Artboard, RuntimeArtboardInstanceHandle, RuntimeArtboardInstanceWeakHandle,
 };
 pub use mechanical_port::source::r#async::work_pool::*;
 pub use mechanical_port::source::r#async::work_task::*;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::component_dirt::ComponentDirt;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::core::CoreHandle;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::factory::{Factory, RuntimeFactoryHandle};
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::file::{
     File, ImportResult, RuntimeFileHandle, RuntimeFileWeakHandle,
 };
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::file_asset_loader::{FileAssetLoader, FileAssetLoaderRef};
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::input::gamepad_batch::{
     GAMEPAD_BATCH_MAX_AXES, GAMEPAD_BATCH_MAX_BUTTONS, GAMEPAD_BATCH_WIRE_VERSION,
 };
+#[cfg(not(feature = "legacy-runtime"))]
+pub const GAMEPAD_BATCH_WIRE_VERSION: u32 = 2;
+#[cfg(not(feature = "legacy-runtime"))]
+pub const GAMEPAD_BATCH_MAX_BUTTONS: u8 = 32;
+#[cfg(not(feature = "legacy-runtime"))]
+pub const GAMEPAD_BATCH_MAX_AXES: u8 = 16;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::lua::scripting_vm::RuntimeScriptingVmHandle;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::profiler::rive_profile::*;
+#[cfg(feature = "legacy-runtime")]
 pub use mechanical_port::source::semantic::semantic_snapshot::*;
 pub use nuxie_audio::{
     AudioArtboardId, AudioDecodeError, AudioEngine, AudioEngineError, AudioFormat, AudioReader,
@@ -150,16 +211,16 @@ pub use nuxie_audio::{
 };
 pub use nuxie_render_api::{Mat2D, PersistentFactoryContext, Renderer};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-runtime"))]
 mod host_public_api_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-runtime"))]
 mod frame_probe_test;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-runtime"))]
 mod ignore_marks_test;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-runtime"))]
 mod press_gathering_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-runtime"))]
 mod pressed_look_tests;

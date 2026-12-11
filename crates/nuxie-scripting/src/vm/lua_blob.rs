@@ -50,11 +50,13 @@ pub(super) struct ScriptedBlobAssets {
     // File order is significant: equal-rank matches keep the first authored
     // asset, exactly like C++'s linear `file->assets()` scan.
     assets: Rc<RefCell<Vec<Rc<ScriptedBlobData>>>>,
+    #[cfg(feature = "legacy-runtime")]
     native_file:
         Rc<RefCell<Option<nuxie_runtime::mechanical_port::source::file::RuntimeFileWeakHandle>>>,
 }
 
 impl ScriptedBlobAssets {
+    #[cfg(feature = "legacy-runtime")]
     pub(super) fn set_native_file(
         &self,
         file: nuxie_runtime::mechanical_port::source::file::RuntimeFileWeakHandle,
@@ -82,6 +84,7 @@ impl ScriptedBlobAssets {
         let reference = ScopedAssetReference::new(lua, name);
         let mut best_rank = 0;
         let mut asset = None;
+        #[cfg(feature = "legacy-runtime")]
         if let Some(file) = assets
             .native_file
             .borrow()

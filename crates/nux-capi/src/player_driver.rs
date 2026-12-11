@@ -10,15 +10,85 @@
 use std::ffi::c_void;
 use std::thread;
 
+#[cfg(feature = "legacy-runtime")]
 use nuxie::page_player::{
     CommandRefusal, DriverFault, DriverRound, FieldText, HostDriver, MAX_DRIVER_ROUNDS, ObjectRef,
     OwnedPlayerEvent, RuntimeGeometryHitPathSegment, RuntimeListRowKey, SceneObject,
     SceneWriteError, SceneWriter,
 };
+#[cfg(not(feature = "legacy-runtime"))]
+use nuxie::page_player::{
+    CommandRefusal, MAX_DRIVER_ROUNDS, ObjectRef, RuntimeGeometryHitPathSegment, RuntimeListRowKey,
+    SceneObject, SceneWriteError,
+};
 
+#[cfg(not(feature = "legacy-runtime"))]
+struct SceneWriter<'a>(std::marker::PhantomData<&'a ()>);
+#[cfg(not(feature = "legacy-runtime"))]
+impl<'a> SceneWriter<'a> {
+    fn set_number(&mut self, _: &SceneObject, _: u16, _: f32) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn set_unsigned(&mut self, _: &SceneObject, _: u16, _: u32) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn set_bool(&mut self, _: &SceneObject, _: u16, _: bool) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn set_color(&mut self, _: &SceneObject, _: u16, _: u32) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn set_text(&mut self, _: &SceneObject, _: u16, _: &str) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn reset(&mut self, _: &SceneObject) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn replace_instance(&mut self, _: &SceneObject) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn mount_row(&mut self, _: &SceneObject, _: &[u8]) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn mount_row_from(
+        &mut self,
+        _: &SceneObject,
+        _: &[u8],
+        _: u32,
+    ) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn remove_row(&mut self, _: &SceneObject, _: &[u8]) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn move_row(&mut self, _: &SceneObject, _: &[u8], _: usize) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn set_row_input_number(
+        &mut self,
+        _: &SceneObject,
+        _: &[u8],
+        _: &str,
+        _: f32,
+    ) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+    fn set_row_input_bool(
+        &mut self,
+        _: &SceneObject,
+        _: &[u8],
+        _: &str,
+        _: bool,
+    ) -> Result<bool, SceneWriteError> {
+        Err(SceneWriteError::NotFound)
+    }
+}
+
+#[cfg(feature = "legacy-runtime")]
+use super::page_status;
 use super::{
     HandleKind, NuxByteView, NuxPlayer, NuxPlayerEventPropertyView, NuxStatus, NuxStringView,
-    enter_handle, event_property_view, ffi_guard, optional_byte_view, page_status, register_handle,
+    enter_handle, event_property_view, ffi_guard, optional_byte_view, register_handle,
     remove_handle, status_code, struct_size_supports, with_utf8_view, write_caller_struct,
 };
 
@@ -238,6 +308,7 @@ pub(crate) type NuxPlayerDriverDriveFn = unsafe extern "C" fn(
 pub(crate) type NuxPlayerDriverReleaseFn = unsafe extern "C" fn(*mut c_void);
 
 pub(crate) enum WriterBackend {
+    #[cfg(feature = "legacy-runtime")]
     Legacy(*mut SceneWriter<'static>),
     Dod(*mut nuxie::engine::EngineWriter<'static>),
 }
@@ -272,6 +343,7 @@ pub struct NuxPlayerDriver {
 pub const NUX_PLAYER_DRIVER_MIN_SIZE: usize =
     std::mem::offset_of!(NuxPlayerDriver, release) + std::mem::size_of::<usize>();
 
+#[cfg(feature = "legacy-runtime")]
 struct CDriver {
     context: *mut c_void,
     drive: unsafe extern "C" fn(
@@ -282,6 +354,7 @@ struct CDriver {
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl Drop for CDriver {
     fn drop(&mut self) {
         if let Some(release) = self.release {
@@ -290,6 +363,7 @@ impl Drop for CDriver {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct ReportViews {
     reports: Vec<NuxPlayerDriverReport>,
     _paths: Vec<Vec<NuxScenePathSegment>>,
@@ -298,6 +372,7 @@ struct ReportViews {
     _row_keys: Vec<Vec<NuxSceneRowKey>>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn report_views(events: &[OwnedPlayerEvent]) -> ReportViews {
     let mut paths: Vec<Vec<NuxScenePathSegment>> = Vec::with_capacity(events.len());
     let mut list_items: Vec<Vec<NuxSceneListItem>> = Vec::with_capacity(events.len());
@@ -406,6 +481,7 @@ fn report_views(events: &[OwnedPlayerEvent]) -> ReportViews {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl HostDriver for CDriver {
     fn drive(
         &mut self,
@@ -491,17 +567,24 @@ pub unsafe extern "C" fn nux_player_driver_set(
             dod.player.set_driver(Some(Box::new(dod_driver)));
             return NuxStatus::Ok;
         }
-        let driver = CDriver {
-            context: table.context,
-            drive,
-            release: table.release,
-        };
-        match player.page_player.set_driver(Some(Box::new(driver))) {
-            Ok(previous) => {
-                drop(previous);
-                NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let driver = CDriver {
+                context: table.context,
+                drive,
+                release: table.release,
+            };
+            match player.page_player.set_driver(Some(Box::new(driver))) {
+                Ok(previous) => {
+                    drop(previous);
+                    NuxStatus::Ok
+                }
+                Err(error) => page_status(error.kind),
             }
-            Err(error) => page_status(error.kind),
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
     })
 }
@@ -525,12 +608,19 @@ pub unsafe extern "C" fn nux_player_driver_clear(player: *mut NuxPlayer) -> NuxS
             dod.player.set_driver(None);
             return NuxStatus::Ok;
         }
-        match player.page_player.set_driver(None) {
-            Ok(previous) => {
-                drop(previous);
-                NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            match player.page_player.set_driver(None) {
+                Ok(previous) => {
+                    drop(previous);
+                    NuxStatus::Ok
+                }
+                Err(error) => page_status(error.kind),
             }
-            Err(error) => page_status(error.kind),
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
     })
 }
@@ -706,6 +796,8 @@ fn with_writer(
         };
         // The handle is registered only while its turn's `drive` call runs,
         // and the turn holds the scene borrowed for exactly that long.
+        #[cfg(not(feature = "legacy-runtime"))]
+        let _ = legacy_body;
         match unsafe { &(*writer).backend } {
             WriterBackend::Dod(writer_ptr) => {
                 let Some(engine_writer) = (unsafe { writer_ptr.as_mut() }) else {
@@ -731,6 +823,7 @@ fn with_writer(
                     Err(status) => status,
                 }
             }
+            #[cfg(feature = "legacy-runtime")]
             WriterBackend::Legacy(scene_ptr) => {
                 let Some(scene) = (unsafe { scene_ptr.as_mut() }) else {
                     return NuxStatus::RuntimeError;
@@ -1010,6 +1103,7 @@ pub const NUX_SCENE_COMMAND_VALUE_ID: u8 = 7;
 pub const NUX_SCENE_COMMAND_VALUE_ASSET: u8 = 8;
 
 // The header carries these as literals; each is the runtime's own.
+#[cfg(feature = "legacy-runtime")]
 const _: () = {
     use nuxie::page_player::command_buffer as buffer;
     use nuxie::page_player::command_buffer::refusal;
@@ -1238,6 +1332,7 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
                         out.rebuilt,
                     )
                 }
+                #[cfg(feature = "legacy-runtime")]
                 WriterBackend::Legacy(scene_ptr) => {
                     let Some(scene) = (unsafe { scene_ptr.as_mut() }) else {
                         return NuxStatus::RuntimeError;

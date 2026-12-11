@@ -17,6 +17,10 @@ mod command_server;
 mod embedded_chunk;
 mod host_dispatch;
 pub(crate) mod host_memory_budget;
+#[cfg(feature = "legacy-runtime")]
+mod listener_invocation;
+#[cfg(not(feature = "legacy-runtime"))]
+#[path = "vm/listener_invocation_slim.rs"]
 mod listener_invocation;
 mod logging_scripting_context;
 mod lua_audio_samples;
@@ -36,9 +40,11 @@ mod lua_promise;
 mod lua_rive_base;
 #[cfg(feature = "scriptnet")]
 mod lua_rive_file;
+#[cfg(feature = "legacy-runtime")]
 mod lua_scripted_context;
 #[cfg(feature = "scriptnet")]
 mod lua_scriptnet;
+#[cfg(feature = "legacy-runtime")]
 mod lua_text;
 mod lua_vec2d;
 mod luau_audio_samples;
@@ -68,7 +74,9 @@ mod lua_paint;
 mod lua_path;
 mod lua_renderer;
 mod lua_renderer_library;
+#[cfg(feature = "legacy-runtime")]
 mod lua_transition;
+#[cfg(feature = "legacy-runtime")]
 pub(crate) mod lua_video;
 mod luau_audio_processor_engine;
 mod non_finite;
@@ -84,6 +92,10 @@ mod luau_audio_shared;
 #[cfg(target_arch = "wasm32")]
 pub mod luau_audio_web;
 mod resource_limits;
+#[cfg(feature = "legacy-runtime")]
+mod view_model;
+#[cfg(not(feature = "legacy-runtime"))]
+#[path = "vm/view_model_slim.rs"]
 mod view_model;
 
 use std::cell::{Cell, RefCell};
@@ -1028,7 +1040,10 @@ pub trait ModuleHooks {
 /// Thin wrapper over [`crate::luau::Lua`] with the Rive-specific entry points;
 /// [`ScriptVm::lua`] exposes the full mlua-style API for binding work.
 pub struct ScriptVm {
+    #[cfg(feature = "legacy-runtime")]
     script_backend: nuxie_runtime::source::scripted::script_backend::ScriptBackend,
+    #[cfg(not(feature = "legacy-runtime"))]
+    display_scale: Cell<f32>,
     runtime_identity: Rc<()>,
     initializes_data_global_externally: Cell<bool>,
     lua: Lua,
@@ -1049,10 +1064,12 @@ pub struct ScriptVm {
     #[cfg(feature = "tools")]
     audio_tools_state: lua_audio::ScriptedAudioToolsState,
     gpu_canvas_shaders: ImportedGpuCanvasShaderAssets,
+    #[cfg(feature = "legacy-runtime")]
     gpu_canvas_shader_by_handle:
         RefCell<std::collections::HashMap<nuxie_runtime::source::core::CoreHandle, usize>>,
     native_shader_authorities:
         RefCell<std::collections::HashMap<Arc<[u8]>, nuxie_render_api::GpuCanvasShaderProvenance>>,
+    #[cfg(feature = "legacy-runtime")]
     native_shader_asset_authorities: RefCell<
         std::collections::HashMap<
             nuxie_runtime::source::core::CoreHandle,
@@ -1847,17 +1864,34 @@ impl ScriptVm {
             .dispose_orphan_scripted_properties_for_tag(tag);
     }
     pub fn display_scale(&self) -> f32 {
-        self.script_backend.display_scale()
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.script_backend.display_scale()
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            self.display_scale.get()
+        }
     }
     pub fn set_display_scale(&self, scale: f32) {
-        self.script_backend.set_display_scale(scale);
+        #[cfg(feature = "legacy-runtime")]
+        {
+            self.script_backend.set_display_scale(scale);
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            self.display_scale.set(scale);
+        }
     }
+    #[cfg(feature = "legacy-runtime")]
     pub fn register_scripted_object(&self, object: nuxie_runtime::source::core::CoreHandle) {
         self.script_backend.register_scripted_object(object);
     }
+    #[cfg(feature = "legacy-runtime")]
     pub fn unregister_scripted_object(&self, object: &nuxie_runtime::source::core::CoreHandle) {
         self.script_backend.unregister_scripted_object(object);
     }
+    #[cfg(feature = "legacy-runtime")]
     pub fn call_layout_resize(
         &self,
         instance: &mut dyn ScriptInstance,
@@ -2243,7 +2277,10 @@ impl ScriptVm {
         });
         Self {
             lua,
+            #[cfg(feature = "legacy-runtime")]
             script_backend: Default::default(),
+            #[cfg(not(feature = "legacy-runtime"))]
+            display_scale: Cell::new(1.0),
             runtime_identity: Rc::new(()),
             initializes_data_global_externally: Cell::new(false),
             initialization_error,
@@ -2263,8 +2300,10 @@ impl ScriptVm {
             #[cfg(feature = "tools")]
             audio_tools_state,
             gpu_canvas_shaders: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(feature = "legacy-runtime")]
             gpu_canvas_shader_by_handle: RefCell::new(std::collections::HashMap::new()),
             native_shader_authorities: RefCell::new(std::collections::HashMap::new()),
+            #[cfg(feature = "legacy-runtime")]
             native_shader_asset_authorities: RefCell::new(std::collections::HashMap::new()),
             logging: LoggingScriptingContext::default(),
             module_hooks: RefCell::new(None),
@@ -2655,6 +2694,7 @@ impl ScriptVm {
     /// Install per-asset native shader proofs keyed by exact `ShaderAsset`
     /// handle and exact payload bytes, so revoking or replacing one shader
     /// registration never affects another asset sharing the same bytes.
+    #[cfg(feature = "legacy-runtime")]
     pub fn set_native_shader_asset_authorities(
         &self,
         entries: impl IntoIterator<
@@ -2667,6 +2707,7 @@ impl ScriptVm {
         *self.native_shader_asset_authorities.borrow_mut() = entries.into_iter().collect();
     }
 
+    #[cfg(feature = "legacy-runtime")]
     pub fn set_native_shader_asset_authority(
         &self,
         asset: nuxie_runtime::source::core::CoreHandle,
@@ -2678,6 +2719,7 @@ impl ScriptVm {
             .insert(asset, (payload, provenance));
     }
 
+    #[cfg(feature = "legacy-runtime")]
     pub fn revoke_native_shader_asset_authority(
         &self,
         asset: &nuxie_runtime::source::core::CoreHandle,
@@ -2690,6 +2732,7 @@ impl ScriptVm {
     /// Synchronize a single native `ShaderAsset` into this VM's shader catalog
     /// in O(1), matching existing entries by exact asset handle identity rather
     /// than `(name, short_name)`.
+    #[cfg(feature = "legacy-runtime")]
     pub fn sync_native_shader_asset(&self, asset: &nuxie_runtime::source::core::CoreHandle) {
         let Some((name, short_name, provenance)) = asset.with_downcast::<nuxie_runtime::mechanical_port::source::assets::shader_asset::ShaderAsset, _>(|shader| {
             let short_name = shader.base.name().to_owned();
@@ -2834,6 +2877,7 @@ impl ScriptVm {
 
         // The standard math library starts with a clock seed. Pin its sequence
         // for deterministic runs before any imported script executes.
+        #[cfg(feature = "legacy-runtime")]
         if nuxie_runtime::File::deterministic_mode() {
             let math: Table = self.lua.globals().get("math")?;
             let randomseed: crate::luau::Function = math.get("randomseed")?;
@@ -3321,9 +3365,11 @@ impl RuntimeScriptingVm for ScriptVm {
         self.view_model_frame_context
             .dispose_orphan_scripted_properties(all_tags);
     }
+    #[cfg(feature = "legacy-runtime")]
     fn script_backend(&self) -> &nuxie_runtime::source::scripted::script_backend::ScriptBackend {
         &self.script_backend
     }
+    #[cfg(feature = "legacy-runtime")]
     fn install_native_file_assets(
         &self,
         file: nuxie_runtime::mechanical_port::source::file::RuntimeFileWeakHandle,
@@ -3899,6 +3945,7 @@ impl ScriptInstance for LuaScriptInstance {
         Ok(true)
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn call_scripted_drawable_input(
         &mut self,
         invocation: &ScriptListenerInvocation,
@@ -3991,6 +4038,7 @@ impl ScriptInstance for LuaScriptInstance {
         }
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn call_scripted_drawable_pointer(
         &mut self,
         method: nuxie_runtime::ScriptMethod,
@@ -4255,6 +4303,7 @@ impl ScriptInstance for LuaScriptInstance {
         }
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn call_transition_changed(
         &mut self,
         from: &nuxie_runtime::ScriptTransitionChildRef,
@@ -4290,6 +4339,7 @@ impl ScriptInstance for LuaScriptInstance {
         }
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn call_transition_draw(
         &mut self,
         _factory: &mut dyn RenderFactory,
@@ -4539,6 +4589,7 @@ impl ScriptInstance for LuaScriptInstance {
             .map_err(|error| self.script_error(error))
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn set_video_input(
         &mut self,
         name: &str,
@@ -4570,6 +4621,7 @@ impl ScriptInstance for LuaScriptInstance {
             .map_err(|error| self.script_error(error))
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn set_video_input_core(
         &mut self,
         name: &ScriptCoreString,

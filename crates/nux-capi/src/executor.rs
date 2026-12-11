@@ -1,9 +1,13 @@
 //! Shared SDK execution lane. Scene ownership stays in the ordinary C ABI;
 //! only job transport is delegated to the upstream-shaped command queue.
 use crate::{NuxStatus, ffi_guard};
+#[cfg(feature = "legacy-runtime")]
 use nuxie::command_queue::CommandQueue;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::command_server::CommandServer;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::render_api::{NullFactory, PersistentFactory};
+#[cfg(feature = "legacy-runtime")]
 use nuxie::runtime::factory::RuntimeFactoryHandle;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -36,8 +40,13 @@ impl Drop for Job {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
+type QueueSender = CommandQueue;
+#[cfg(not(feature = "legacy-runtime"))]
+type QueueSender = std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>;
+
 struct State {
-    queue: Option<CommandQueue>,
+    queue: Option<QueueSender>,
     closing: bool,
     terminated: bool,
     worker: Option<ThreadId>,
@@ -61,9 +70,14 @@ impl Shared {
         let mut state = self.lock();
         if !state.closing {
             state.closing = true;
+            #[cfg(feature = "legacy-runtime")]
             if let Some(queue) = &mut state.queue {
                 // Serialized with submit: every accepted RunOnce precedes Disconnect.
                 queue.disconnect();
+            }
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                state.queue = None;
             }
         }
     }
@@ -119,8 +133,14 @@ pub unsafe extern "C" fn nux_executor_new(out: *mut *const NuxExecutor) -> NuxSt
         unsafe {
             *out = std::ptr::null();
         }
-        let queue = CommandQueue::new();
-        let worker_queue = queue.clone();
+        #[cfg(feature = "legacy-runtime")]
+        let (queue, worker_queue) = {
+            let queue = CommandQueue::new();
+            let worker_queue = queue.clone();
+            (queue, worker_queue)
+        };
+        #[cfg(not(feature = "legacy-runtime"))]
+        let (queue, worker_rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: Some(queue),
@@ -138,14 +158,26 @@ pub unsafe extern "C" fn nux_executor_new(out: *mut *const NuxExecutor) -> NuxSt
             .name("com.nuxie.runtime.native".into())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut factory = PersistentFactory::new(NullFactory::new());
-                    let Some(factory) = RuntimeFactoryHandle::from_factory(&mut factory) else {
-                        return;
-                    };
-                    let mut server = CommandServer::new(worker_queue, factory, None);
-                    worker_shared.lock().worker = Some(thread::current().id());
-                    if ready_tx.send(()).is_ok() {
-                        server.serve_until_disconnect();
+                    #[cfg(feature = "legacy-runtime")]
+                    {
+                        let mut factory = PersistentFactory::new(NullFactory::new());
+                        let Some(factory) = RuntimeFactoryHandle::from_factory(&mut factory) else {
+                            return;
+                        };
+                        let mut server = CommandServer::new(worker_queue, factory, None);
+                        worker_shared.lock().worker = Some(thread::current().id());
+                        if ready_tx.send(()).is_ok() {
+                            server.serve_until_disconnect();
+                        }
+                    }
+                    #[cfg(not(feature = "legacy-runtime"))]
+                    {
+                        worker_shared.lock().worker = Some(thread::current().id());
+                        if ready_tx.send(()).is_ok() {
+                            while let Ok(task) = worker_rx.recv() {
+                                task();
+                            }
+                        }
                     }
                     // Server and its thread-affine factory die before observers.
                 }));
@@ -223,6 +255,7 @@ pub unsafe extern "C" fn nux_executor_submit(
             invoke,
             release,
         };
+        #[cfg(feature = "legacy-runtime")]
         state
             .queue
             .as_mut()
@@ -234,6 +267,20 @@ pub unsafe extern "C" fn nux_executor_submit(
                 }
                 job.run();
             }));
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = state
+                .queue
+                .as_ref()
+                .expect("open executor has queue")
+                .send(Box::new(move || {
+                    if let Some(shared) = shared.upgrade() {
+                        let mut state = shared.lock();
+                        state.pending = state.pending.saturating_sub(1);
+                    }
+                    job.run();
+                }));
+        }
         NuxStatus::Ok
     })
 }

@@ -6,13 +6,17 @@ use super::{
     with_platform_callback,
 };
 use nuxie::render_api::RawPath;
+#[cfg(feature = "legacy-runtime")]
 use nuxie::{
-    AudioAsset, ColorInt, CoreHandle, Factory, FileAssetLoader, FileAssetLoaderRef, FillRule,
-    FontAsset, GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan, GpuCanvasShader,
-    GpuCanvasShaderArtifact, GpuCanvasShaderLoad, GpuCanvasShaderProfile, ImageAsset,
+    AudioAsset, CoreHandle, FileAssetLoader, FileAssetLoaderRef, FontAsset, ImageAsset,
+    RuntimeFactoryHandle,
+};
+use nuxie::{
+    ColorInt, Factory, FillRule, GpuCanvasError, GpuCanvasPipelineShaders, GpuCanvasPlan,
+    GpuCanvasShader, GpuCanvasShaderArtifact, GpuCanvasShaderLoad, GpuCanvasShaderProfile,
     ImageDecodeError, PersistentFactory, RenderBuffer, RenderBufferFlags, RenderBufferType,
     RenderCanvas, RenderCanvasError, RenderGpuCanvasShader, RenderImage, RenderPaint, RenderPath,
-    RenderShader, RuntimeFactoryHandle,
+    RenderShader,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -601,10 +605,12 @@ struct ExternalAssetBytes {
     bytes: Vec<u8>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct HookAssetLoader {
     external: Vec<ExternalAssetBytes>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl FileAssetLoader for HookAssetLoader {
     fn load_contents(
         &mut self,
@@ -667,7 +673,10 @@ impl FileAssetLoader for HookAssetLoader {
 
 pub(crate) struct PreparedAssets {
     pub(crate) catalog: Arc<AssetCatalog>,
+    #[cfg(feature = "legacy-runtime")]
     pub(crate) loader: Option<FileAssetLoaderRef>,
+    #[cfg(not(feature = "legacy-runtime"))]
+    pub(crate) external: Vec<ExternalAssetBytes>,
 }
 
 pub(crate) fn prepare_assets(
@@ -770,6 +779,7 @@ pub(crate) fn prepare_assets(
     let mut catalog = AssetCatalog::default();
     let mut total = 0usize;
     let Some(decode_image) = hooks.decode_image else {
+        #[cfg(feature = "legacy-runtime")]
         let loader = (!external_assets.is_empty()).then(|| {
             FileAssetLoaderRef::new(Box::new(HookAssetLoader {
                 external: external_assets,
@@ -777,7 +787,10 @@ pub(crate) fn prepare_assets(
         });
         return Ok(PreparedAssets {
             catalog: Arc::new(catalog),
+            #[cfg(feature = "legacy-runtime")]
             loader,
+            #[cfg(not(feature = "legacy-runtime"))]
+            external: external_assets,
         });
     };
     for encoded in image_sources {
@@ -824,6 +837,7 @@ pub(crate) fn prepare_assets(
         debug_assert!(total <= hooks.maximum_total_decoded_image_bytes);
         catalog.decoded_images.insert(encoded, canonical);
     }
+    #[cfg(feature = "legacy-runtime")]
     let loader = (!external_assets.is_empty()).then(|| {
         FileAssetLoaderRef::new(Box::new(HookAssetLoader {
             external: external_assets,
@@ -831,7 +845,10 @@ pub(crate) fn prepare_assets(
     });
     Ok(PreparedAssets {
         catalog: Arc::new(catalog),
+        #[cfg(feature = "legacy-runtime")]
         loader,
+        #[cfg(not(feature = "legacy-runtime"))]
+        external: external_assets,
     })
 }
 
@@ -1015,67 +1032,151 @@ where
         if let Some(assets) = prepared_assets.as_ref() {
             factory.borrow_mut().install_catalog(&assets.catalog);
         }
-        let loader = prepared_assets
-            .as_ref()
-            .and_then(|assets| assets.loader.clone());
-        let mut import_factory = factory.clone();
-        let imported = match super::import_file_with_prepared_host_commands(
-            bytes,
-            &mut import_factory,
-            loader,
-            host_commands,
-            native_shader_authority,
-            program_adapter,
-            limits,
-        ) {
-            Ok(file) => file,
-            Err(error) => {
-                publish_result(out_result, NuxStatus::ImportError, error.to_string());
-                return NuxStatus::ImportError;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let loader = prepared_assets
+                .as_ref()
+                .and_then(|assets| assets.loader.clone());
+            let mut import_factory = factory.clone();
+            let imported = match super::import_file_with_prepared_host_commands(
+                bytes,
+                &mut import_factory,
+                loader,
+                host_commands,
+                native_shader_authority,
+                program_adapter,
+                limits,
+            ) {
+                Ok(file) => file,
+                Err(error) => {
+                    publish_result(out_result, NuxStatus::ImportError, error.to_string());
+                    return NuxStatus::ImportError;
+                }
+            };
+            if prepared_assets.is_some() || validates_expected_assets {
+                if let Err(error) = validate_required_text_fonts(&imported.file) {
+                    publish_result(out_result, NuxStatus::ImportError, error);
+                    return NuxStatus::ImportError;
+                }
             }
-        };
-        if prepared_assets.is_some() || validates_expected_assets {
-            if let Err(error) = validate_required_text_fonts(&imported.file) {
-                publish_result(out_result, NuxStatus::ImportError, error);
-                return NuxStatus::ImportError;
-            }
+            let metadata = match super::FileMetadataCatalog::from_file(&imported.file, bytes) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    publish_result(out_result, NuxStatus::ImportError, error);
+                    return NuxStatus::ImportError;
+                }
+            };
+            let view_model_catalog = match super::data_binding::build_catalog_from_bytes(bytes) {
+                Ok(catalog) => Arc::new(catalog),
+                Err(status) => {
+                    publish_result(out_result, status, "view-model metadata import failed");
+                    return status;
+                }
+            };
+            let pending = PendingHandlePublication::new(
+                NuxFile {
+                    file: super::LegacyFileSlot(Some(imported.file)),
+                    dod: None,
+                    metadata,
+                    view_model_catalog,
+                    #[cfg(feature = "scripting")]
+                    scripted: imported.scripted.map(std::rc::Rc::new),
+                    #[cfg(feature = "scripting")]
+                    pending_native_shader_payloads: std::collections::HashMap::new(),
+                    owner_thread: thread::current().id(),
+                    data_binding_provenance: Arc::new(()),
+                    renderer_domain,
+                    asset_hooks: prepared_assets.map(|assets| assets.catalog),
+                },
+                HandleKind::File,
+            );
+            register_handle(pending.handle, HandleKind::File, thread::current().id());
+            unsafe { *out_file = pending.handle };
+            let _ = pending.finish();
+            publish_result(out_result, NuxStatus::Ok, "");
+            NuxStatus::Ok
         }
-        let metadata = match super::FileMetadataCatalog::from_file(&imported.file, bytes) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                publish_result(out_result, NuxStatus::ImportError, error);
-                return NuxStatus::ImportError;
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (host_commands, native_shader_authority, program_adapter);
+            let import_factory: Box<dyn Factory> = Box::new(factory.clone());
+            let (dod_file, converted) =
+                match super::dod_backend::DodFile::from_riv_bytes(bytes, import_factory) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        publish_result(out_result, NuxStatus::ImportError, error);
+                        return NuxStatus::ImportError;
+                    }
+                };
+            if let Some(assets) = prepared_assets.as_ref() {
+                for ext in &assets.external {
+                    let res = match ext.kind {
+                        NUX_ASSET_KIND_FONT => {
+                            dod_file.register_font(&ext.name, &ext.bytes).map(|_| ())
+                        }
+                        NUX_ASSET_KIND_IMAGE => dod_file
+                            .register_image(&ext.name, &ext.bytes, 0.0, 0.0)
+                            .map(|_| ()),
+                        _ => Ok(()),
+                    };
+                    if let Err(status) = res {
+                        publish_result(out_result, status, "external asset registration failed");
+                        return status;
+                    }
+                }
             }
-        };
-        let view_model_catalog = match super::data_binding::build_catalog_from_bytes(bytes) {
-            Ok(catalog) => Arc::new(catalog),
-            Err(status) => {
-                publish_result(out_result, status, "view-model metadata import failed");
-                return status;
-            }
-        };
-        let pending = PendingHandlePublication::new(
-            NuxFile {
-                file: super::LegacyFileSlot(Some(imported.file)),
-                dod: None,
-                metadata,
-                view_model_catalog,
-                #[cfg(feature = "scripting")]
-                scripted: imported.scripted.map(std::rc::Rc::new),
-                #[cfg(feature = "scripting")]
-                pending_native_shader_payloads: std::collections::HashMap::new(),
-                owner_thread: thread::current().id(),
-                data_binding_provenance: Arc::new(()),
-                renderer_domain,
-                asset_hooks: prepared_assets.map(|assets| assets.catalog),
-            },
-            HandleKind::File,
-        );
-        register_handle(pending.handle, HandleKind::File, thread::current().id());
-        unsafe { *out_file = pending.handle };
-        let _ = pending.finish();
-        publish_result(out_result, NuxStatus::Ok, "");
-        NuxStatus::Ok
+            let artboards = converted
+                .artboards
+                .iter()
+                .map(|ab| super::ArtboardMetadata {
+                    name: ab.name.as_bytes().to_vec().into_boxed_slice(),
+                    animations: ab
+                        .animations
+                        .iter()
+                        .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
+                        .collect(),
+                    state_machines: ab
+                        .state_machines
+                        .iter()
+                        .map(|m| m.name.as_bytes().to_vec().into_boxed_slice())
+                        .collect(),
+                })
+                .collect();
+            let assets = match super::FileMetadataCatalog::assets_from_bytes(bytes) {
+                Ok(assets) => assets,
+                Err(error) => {
+                    publish_result(out_result, NuxStatus::ImportError, error);
+                    return NuxStatus::ImportError;
+                }
+            };
+            let view_model_catalog = match super::data_binding::build_catalog_from_bytes(bytes) {
+                Ok(catalog) => Arc::new(catalog),
+                Err(status) => {
+                    publish_result(out_result, status, "view-model metadata import failed");
+                    return status;
+                }
+            };
+            let pending = PendingHandlePublication::new(
+                NuxFile {
+                    file: super::LegacyFileSlot(None),
+                    dod: Some(dod_file),
+                    metadata: super::FileMetadataCatalog { artboards, assets },
+                    view_model_catalog,
+                    #[cfg(feature = "scripting")]
+                    pending_native_shader_payloads: std::collections::HashMap::new(),
+                    owner_thread: thread::current().id(),
+                    data_binding_provenance: Arc::new(()),
+                    renderer_domain,
+                    asset_hooks: prepared_assets.map(|assets| assets.catalog),
+                },
+                HandleKind::File,
+            );
+            register_handle(pending.handle, HandleKind::File, thread::current().id());
+            unsafe { *out_file = pending.handle };
+            let _ = pending.finish();
+            publish_result(out_result, NuxStatus::Ok, "");
+            NuxStatus::Ok
+        }
     })
 }
 
@@ -1084,6 +1185,7 @@ where
 // to load or decode.
 // Unbound styles (the sentinel asset id) remain available for data binding, and
 // unused font assets do not make otherwise usable scenes fail admission.
+#[cfg(feature = "legacy-runtime")]
 fn validate_required_text_fonts(file: &nuxie::RuntimeFileHandle) -> Result<(), String> {
     for (artboard_index, artboard) in file.with_file(|file| file.artboards()).iter().enumerate() {
         let objects = artboard

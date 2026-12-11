@@ -3,7 +3,62 @@
 use crate::luau::Error;
 
 pub use nuxie_runtime::source::logging_scripting_context::{ScriptingLogLevel, ScriptingLogSink};
+#[cfg(feature = "legacy-runtime")]
 pub(super) use nuxie_runtime::source::lua::logging_scripting_context::LoggingScriptingContext;
+
+#[cfg(not(feature = "legacy-runtime"))]
+type LocalLogSink = std::rc::Rc<dyn Fn(ScriptingLogLevel, &[u8])>;
+
+#[cfg(not(feature = "legacy-runtime"))]
+#[derive(Clone, Default)]
+pub(super) struct LoggingScriptingContext {
+    sink: std::rc::Rc<std::cell::RefCell<Option<LocalLogSink>>>,
+    line: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+}
+
+#[cfg(not(feature = "legacy-runtime"))]
+impl LoggingScriptingContext {
+    pub(super) fn set_sink(&self, sink: LocalLogSink) {
+        *self.sink.borrow_mut() = Some(sink);
+    }
+
+    pub(super) fn clear_sink(&self) {
+        *self.sink.borrow_mut() = None;
+    }
+
+    pub(super) fn begin_line(&self) {
+        self.line.borrow_mut().clear();
+    }
+
+    pub(super) fn append(&self, bytes: &[u8]) {
+        self.line.borrow_mut().extend_from_slice(bytes);
+    }
+
+    pub(super) fn print_separator(&self) {
+        self.line.borrow_mut().push(b'\t');
+    }
+
+    pub(super) fn end_line(&self) {
+        let bytes = std::mem::take(&mut *self.line.borrow_mut());
+        if let Some(sink) = self.sink.borrow().as_ref() {
+            sink(ScriptingLogLevel::Info, &bytes);
+        }
+    }
+
+    pub(super) fn print_warning(&self, message: &[u8]) {
+        if let Some(sink) = self.sink.borrow().as_ref() {
+            sink(ScriptingLogLevel::Warn, message);
+        }
+    }
+
+    pub(super) fn print_error(&self, message: Option<&[u8]>) {
+        if let Some(sink) = self.sink.borrow().as_ref()
+            && let Some(bytes) = message
+        {
+            sink(ScriptingLogLevel::Error, bytes);
+        }
+    }
+}
 
 pub(super) trait LoggingScriptingContextLua {
     fn log_error(&self, error: &Error);

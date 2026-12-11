@@ -1,8 +1,10 @@
 //! Authenticated, factory-first host setup around the translated File importer.
 //! Script programs and object lifecycle belong to the native File, not this seam.
+#[cfg(feature = "legacy-runtime")]
 use crate::import_limits::FileImportLimits;
 use anyhow::{Context, Result};
 use nuxie_render_api::{Factory, GpuCanvasShaderProvenance};
+#[cfg(feature = "legacy-runtime")]
 use nuxie_runtime::mechanical_port::source::{
     assets::{script_asset::ScriptAsset, shader_asset::ShaderAsset},
     core::CoreHandle,
@@ -11,30 +13,29 @@ use nuxie_runtime::mechanical_port::source::{
     file_asset_loader::{FileAssetLoader, FileAssetLoaderRef},
     lua::scripting_vm::RuntimeScriptingVmHandle,
 };
+#[cfg(feature = "legacy-runtime")]
 use nuxie_runtime::{
-    RuntimeScriptProgram, ScriptAssetRegistration, ScriptAssetRegistrationResult, ScriptError,
-    ScriptHost, ScriptInstance, ScriptModule, ScriptModuleFailure, ScriptViewModel,
-    ScriptedContextSource, ScriptingVm,
+    RuntimeScriptProgram, ScriptAssetRegistration, ScriptAssetRegistrationResult, ScriptHost,
+    ScriptModule, ScriptModuleFailure, ScriptedContextSource, ScriptingVm,
 };
+use nuxie_runtime::{ScriptError, ScriptInstance, ScriptViewModel};
 use nuxie_scripting::host_commands::{HostCommand, HostCommandLimits};
 use nuxie_scripting::vm::{ScriptExecutionLimits, ScriptVm};
-use std::{
-    any::Any,
-    cell::RefCell,
-    collections::{BTreeMap, HashMap},
-    rc::Rc,
-    sync::Arc,
-};
+#[cfg(feature = "legacy-runtime")]
+use std::collections::BTreeMap;
+use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 /// The native File plus the one VM and host extension installed before import.
 /// Cloning its native File handle also retains that installed host through the
 /// runtime's VM handle; dropping this wrapper cannot strand live callbacks.
+#[cfg(feature = "legacy-runtime")]
 #[derive(Clone)]
 pub struct ScriptedFile {
     file: RuntimeFileHandle,
     installed: Rc<InstalledScripts>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl ScriptedFile {
     pub fn native_file(&self) -> &RuntimeFileHandle {
         &self.file
@@ -394,6 +395,7 @@ impl ScriptedFile {
 /// Import original bytes with an explicit factory, authenticated script
 /// capability, and nonzero execution limits. Code registration and all source
 /// object initialization remain inside the translated File import lifecycle.
+#[cfg(feature = "legacy-runtime")]
 pub fn import_scripted(
     bytes: &[u8],
     factory: &mut dyn Factory,
@@ -466,7 +468,7 @@ pub fn import_scripted(
 
 /// Explicit unsigned conformance-fixture opt-in. This is absent from ordinary
 /// production builds and installs no product host module or native-code proof.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "legacy-runtime", any(test, feature = "test-support")))]
 pub fn import_unsigned_scripted(
     bytes: &[u8],
     factory: &mut dyn Factory,
@@ -493,6 +495,7 @@ pub fn import_unsigned_scripted(
     )
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct InstalledScripts {
     // The host can own Lua values; release it before the concrete VM.
     host: Box<dyn ScriptHostExtensionInstance>,
@@ -504,11 +507,13 @@ struct InstalledScripts {
 /// Authenticated code is taken only from the original file's in-band bytes.
 /// An ordinary image/font/audio loader cannot replace those bytes or attach
 /// unauthenticated external code under a capability for the containing file.
+#[cfg(feature = "legacy-runtime")]
 struct AdmittedCodeAssetLoader {
     next: Option<FileAssetLoaderRef>,
     installed: Rc<InstalledScripts>,
     native_shaders_are_authorized: bool,
 }
+#[cfg(feature = "legacy-runtime")]
 impl FileAssetLoader for AdmittedCodeAssetLoader {
     fn load_contents(
         &mut self,
@@ -554,6 +559,7 @@ impl FileAssetLoader for AdmittedCodeAssetLoader {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl ScriptingVm for InstalledScripts {
     fn call_layout_resize(
         &self,
@@ -3475,12 +3481,14 @@ end
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct ScriptEffectTransaction {
     scripted: Rc<ScriptedFile>,
     checkpoint: Option<Box<dyn std::any::Any>>,
     script_cycle_active: bool,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl ScriptEffectTransaction {
     fn begin(scripted: Rc<ScriptedFile>) -> Self {
         scripted.begin_script_cycle();
@@ -3540,6 +3548,7 @@ impl ScriptEffectTransaction {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl Drop for ScriptEffectTransaction {
     fn drop(&mut self) {
         if let Some(checkpoint) = self.checkpoint.take() {
@@ -3549,11 +3558,13 @@ impl Drop for ScriptEffectTransaction {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl nuxie_runtime::page_player::Effects for ScriptedFile {
     fn begin(&self) -> Box<dyn nuxie_runtime::page_player::EffectTransaction> {
         Box::new(ScriptEffectTransaction::begin(Rc::new(self.clone())))
     }
 }
+#[cfg(feature = "legacy-runtime")]
 impl nuxie_runtime::page_player::EffectTransaction for ScriptEffectTransaction {
     fn finish(self: Box<Self>) -> Result<Vec<HostCommand>, nuxie_runtime::ScriptError> {
         (*self).commit_host_commands()

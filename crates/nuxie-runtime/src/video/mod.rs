@@ -1,17 +1,23 @@
 //! Nuxie-owned video scene objects. Rive's generated owners remain unchanged.
+#[cfg(feature = "legacy-runtime")]
 pub mod admission;
 pub mod captions;
+#[cfg(feature = "legacy-runtime")]
 mod objects;
 pub mod playback;
 pub mod properties;
 pub mod readiness;
 pub mod resources;
+#[cfg(feature = "legacy-runtime")]
 pub mod sync;
+#[cfg(feature = "legacy-runtime")]
 pub mod visibility;
+#[cfg(feature = "legacy-runtime")]
 pub use objects::{Video, VideoAsset};
 
 /// The hidden `Video` occurrence owned by `handle` when `handle` is a live
 /// `ScriptInputVideo`, or `None` otherwise.
+#[cfg(feature = "legacy-runtime")]
 pub fn script_input_video_playback(
     handle: &crate::source::core::CoreHandle,
 ) -> Option<crate::source::core::CoreHandle> {
@@ -24,18 +30,21 @@ pub fn script_input_video_playback(
 
 /// Monotonic per-thread counter bumped whenever a hidden `Video` owned by a
 /// `ScriptInputVideo` or a command-created `Video` is created or disposed.
+#[cfg(feature = "legacy-runtime")]
 pub fn hidden_video_revision() -> u64 {
     crate::script_input_media::hidden_video_revision()
 }
 
 /// Whether `handle` is inside a row subtree currently put to sleep by
 /// `Command::Sleep` in its own artboard or any enclosing mounted artboard.
+#[cfg(feature = "legacy-runtime")]
 pub fn is_within_sleeping(handle: &crate::source::core::CoreHandle) -> bool {
     crate::source::layout_component::LayoutComponent::is_within_sleeping(handle)
 }
 
 /// Whether `artboard` is mounted inside a sleeping row subtree in any
 /// enclosing artboard.
+#[cfg(feature = "legacy-runtime")]
 pub fn board_is_within_sleeping(artboard: &crate::source::core::CoreHandle) -> bool {
     crate::source::layout_component::LayoutComponent::is_artboard_within_sleeping(artboard)
 }
@@ -43,6 +52,7 @@ pub fn board_is_within_sleeping(artboard: &crate::source::core::CoreHandle) -> b
 /// Every object in `objects` that sits inside a sleeping row subtree of
 /// `artboard`, computed in O(1) when `artboard` has no sleeping roots and O(N)
 /// memoized otherwise.
+#[cfg(feature = "legacy-runtime")]
 pub fn sleeping_objects_in_artboard(
     artboard: &crate::source::core::CoreHandle,
     objects: &[crate::source::core::CoreHandle],
@@ -56,6 +66,7 @@ pub fn sleeping_objects_in_artboard(
 ///    has sleeping roots).
 /// 2. The per-board sleeping object sets already computed for boards that have
 ///    sleeping roots, so callers avoid recomputing them.
+#[cfg(feature = "legacy-runtime")]
 pub fn sleeping_boards_and_objects(
     boards: &[crate::source::core::CoreHandle],
 ) -> (
@@ -145,12 +156,14 @@ pub fn sleeping_boards_and_objects(
     (sleeping_boards, objects_cache)
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn bump_video_revision() {
     crate::script_input_media::bump_hidden_video_revision();
 }
 
 /// Every live `Video` occurrence in `artboard`: authored `Video` scene objects
 /// and hidden `Video` occurrences owned by live `ScriptInputVideo` inputs.
+#[cfg(feature = "legacy-runtime")]
 pub fn artboard_videos(
     artboard: &crate::source::core::CoreHandle,
 ) -> Vec<crate::source::core::CoreHandle> {

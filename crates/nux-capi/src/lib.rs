@@ -28,6 +28,7 @@ mod value_rules;
 pub use rule_groups::*;
 pub use value_policy::{NuxValueMarker, nux_file_set_value_markers};
 pub use value_rules::*;
+#[cfg(feature = "legacy-runtime")]
 mod player_view_models;
 pub use layout_size::*;
 pub use player_driver::*;
@@ -71,7 +72,7 @@ mod asset_hooks;
 ))]
 mod renderer_layout;
 
-#[cfg(feature = "scripting")]
+#[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
 mod value_rule_script;
 
 #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
@@ -93,12 +94,14 @@ pub use render_callbacks::{
 #[cfg(test)]
 use nuxie::RuntimeOwnedViewModelGraphTransaction;
 use nuxie::runtime::input::focusable::{Key, KeyModifiers};
+#[cfg(feature = "legacy-runtime")]
 use nuxie::{
-    ArtboardInstance, Factory, FileImportLimits, PersistentFactory, RuntimeFileHandle,
-    RuntimeHitResult, RuntimeOwnedViewModelHandle, RuntimeOwnedViewModelInstance,
-    RuntimeOwnedViewModelTransaction, RuntimeViewModelChange, RuntimeViewModelChangeCapture,
-    RuntimeViewModelChangeValue, StateMachineInstance, StateMachineReportedEvent,
+    ArtboardInstance, RuntimeFileHandle, RuntimeHitResult, RuntimeOwnedViewModelHandle,
+    RuntimeOwnedViewModelInstance, RuntimeOwnedViewModelTransaction, RuntimeViewModelChange,
+    RuntimeViewModelChangeCapture, RuntimeViewModelChangeValue, StateMachineInstance,
+    StateMachineReportedEvent,
 };
+use nuxie::{Factory, FileImportLimits, PersistentFactory};
 #[cfg(feature = "scripting")]
 use nuxie::{
     HostCommand, HostCommandImportConfig, HostCommandLimits, HostValue, ScriptExecutionCapability,
@@ -123,6 +126,7 @@ thread_local! {
     static VIEW_MODEL_MUTATION_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn reserve_view_model_mutation_generation() -> Result<u64, NuxStatus> {
     VIEW_MODEL_MUTATION_GENERATION.with(|generation| {
         let next = generation
@@ -253,9 +257,13 @@ pub enum NuxStatus {
     LimitExceeded = 11,
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) struct LegacyFileSlot(Option<RuntimeFileHandle>);
 
-#[cfg(test)]
+#[cfg(not(feature = "legacy-runtime"))]
+pub(crate) struct LegacyFileSlot(Option<()>);
+
+#[cfg(all(test, feature = "legacy-runtime"))]
 impl std::ops::Deref for LegacyFileSlot {
     type Target = RuntimeFileHandle;
 
@@ -269,7 +277,7 @@ pub struct NuxFile {
     dod: Option<dod_backend::DodFile>,
     metadata: FileMetadataCatalog,
     view_model_catalog: Arc<NuxViewModelCatalog>,
-    #[cfg(feature = "scripting")]
+    #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
     scripted: Option<Rc<nuxie::ScriptedFile>>,
     #[cfg(feature = "scripting")]
     pending_native_shader_payloads: HashMap<u32, Arc<[u8]>>,
@@ -283,6 +291,7 @@ pub struct NuxFile {
     asset_hooks: Option<Arc<asset_hooks::AssetCatalog>>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 impl NuxFile {
     pub(crate) fn legacy_file(&self) -> Result<&RuntimeFileHandle, NuxStatus> {
         self.file.0.as_ref().ok_or(NuxStatus::InvalidArgument)
@@ -383,6 +392,7 @@ impl FileMetadataCatalog {
         })
     }
 
+    #[cfg(feature = "legacy-runtime")]
     fn from_file(file: &RuntimeFileHandle, bytes: &[u8]) -> Result<Self, String> {
         let artboards = file.with_file(|file| {
             (0..file.artboard_count())
@@ -419,8 +429,13 @@ impl FileMetadataCatalog {
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) struct LegacyInstanceSlot(Option<RefCell<ArtboardInstance>>);
 
+#[cfg(not(feature = "legacy-runtime"))]
+pub(crate) struct LegacyInstanceSlot(Option<()>);
+
+#[cfg(feature = "legacy-runtime")]
 impl LegacyInstanceSlot {
     pub(crate) fn as_ref(&self) -> Option<&RefCell<ArtboardInstance>> {
         self.0.as_ref()
@@ -443,16 +458,19 @@ impl LegacyInstanceSlot {
 struct ArtboardOccurrence {
     // Slots, retained video identities and live-move history belong to this
     // shared scene. Every player uses the same occurrence mutation guard.
+    #[cfg(feature = "legacy-runtime")]
     video_occurrences: RefCell<video::VideoOccurrences>,
     scene_step: Cell<u64>,
     instance: LegacyInstanceSlot,
     dod: Option<RefCell<dod_backend::DodOccurrence>>,
-    #[cfg(feature = "scripting")]
+    #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
     scripted: Option<Rc<nuxie::ScriptedFile>>,
+    #[cfg(feature = "legacy-runtime")]
     bound_view_model: RefCell<Option<RuntimeOwnedViewModelHandle>>,
     /// Explicit host binding operations, not mutations of the bound model.
     view_model_binding_revision: Cell<u64>,
     observed_bound_view_model_generation: Cell<u64>,
+    #[cfg(feature = "legacy-runtime")]
     host_global_view_models: RefCell<Vec<std::rc::Weak<player_globals::GlobalViewModels>>>,
     has_script_assets: bool,
     #[cfg(any(
@@ -482,6 +500,7 @@ struct ArtboardOccurrence {
 }
 
 impl ArtboardOccurrence {
+    #[cfg(feature = "legacy-runtime")]
     pub(crate) fn legacy_instance(&self) -> Result<&RefCell<ArtboardInstance>, NuxStatus> {
         self.instance.as_ref().ok_or(NuxStatus::InvalidArgument)
     }
@@ -495,7 +514,7 @@ impl ArtboardOccurrence {
         feature = "android-vulkan"
     ))]
     fn report_script_pixel_ratio(&self, transform: Option<&nuxie::render_api::Mat2D>) {
-        #[cfg(feature = "scripting")]
+        #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
         if let Some(scripted) = self.scripted.as_ref() {
             let ratio = transform.map_or(1.0, |transform| {
                 let [xx, xy, ..] = transform.0;
@@ -503,7 +522,7 @@ impl ArtboardOccurrence {
             });
             scripted.vm().set_pixel_ratio(ratio);
         }
-        #[cfg(not(feature = "scripting"))]
+        #[cfg(not(all(feature = "scripting", feature = "legacy-runtime")))]
         let _ = transform;
     }
 
@@ -574,29 +593,34 @@ impl ArtboardOccurrence {
     }
 
     fn refresh_bound_view_model_invalidation(&self) -> Result<(), NuxStatus> {
-        let generation = self.bound_view_model.borrow().as_ref().map_or(
-            0,
-            RuntimeOwnedViewModelHandle::observable_mutation_generation,
-        );
-        if generation != self.observed_bound_view_model_generation.get() {
-            self.invalidate_render()?;
-            self.observed_bound_view_model_generation.set(generation);
-        }
-        let mut globals = self.host_global_view_models.borrow_mut();
-        globals.retain(|globals| globals.strong_count() != 0);
-        for globals in globals.iter().filter_map(std::rc::Weak::upgrade) {
-            globals.refresh_invalidation(self)?;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let generation = self.bound_view_model.borrow().as_ref().map_or(
+                0,
+                RuntimeOwnedViewModelHandle::observable_mutation_generation,
+            );
+            if generation != self.observed_bound_view_model_generation.get() {
+                self.invalidate_render()?;
+                self.observed_bound_view_model_generation.set(generation);
+            }
+            let mut globals = self.host_global_view_models.borrow_mut();
+            globals.retain(|globals| globals.strong_count() != 0);
+            for globals in globals.iter().filter_map(std::rc::Weak::upgrade) {
+                globals.refresh_invalidation(self)?;
+            }
         }
         Ok(())
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 struct BoundViewModelChangeCapture {
     root: RuntimeOwnedViewModelHandle,
     owners: Vec<RuntimeOwnedViewModelHandle>,
     capture: RuntimeViewModelChangeCapture,
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn begin_bound_view_model_change_capture(
     occurrence: &ArtboardOccurrence,
 ) -> Result<Option<BoundViewModelChangeCapture>, NuxStatus> {
@@ -630,6 +654,7 @@ fn begin_bound_view_model_change_capture(
 /// ViewModel owners through the shared retained graph. Occurrence-local render
 /// invalidation alone is insufficient because another occurrence can bind the
 /// same root, or a distinct root that retains the same changed child.
+#[cfg(feature = "legacy-runtime")]
 fn commit_legacy_runtime_change_or_poison(
     occurrence: &ArtboardOccurrence,
     runtime_changed: bool,
@@ -695,6 +720,7 @@ fn commit_legacy_runtime_change_or_poison(
     occurrence.commit_runtime_change_or_poison(runtime_changed || view_model_changed)
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn invalidate_unresolved_legacy_view_model_changes(owners: &[RuntimeOwnedViewModelHandle]) {
     if let Ok(generation) = reserve_view_model_mutation_generation() {
         for owner in owners {
@@ -703,6 +729,7 @@ fn invalidate_unresolved_legacy_view_model_changes(owners: &[RuntimeOwnedViewMod
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn file_has_script_assets(file: &RuntimeFileHandle) -> bool {
     file.with_file(|file| {
         file.assets().iter().any(|asset| {
@@ -799,7 +826,10 @@ pub struct NuxArtboardInstance {
 }
 
 enum StateMachineBackend {
-    Dod { motion_id: u64 },
+    Dod {
+        motion_id: u64,
+    },
+    #[cfg(feature = "legacy-runtime")]
     Legacy(StateMachineInstance),
 }
 
@@ -816,6 +846,7 @@ impl Drop for NuxStateMachineInstance {
         if let Ok(StateMachineBackend::Dod { motion_id }) =
             self.instance.try_borrow().map(|b| match *b {
                 StateMachineBackend::Dod { motion_id } => StateMachineBackend::Dod { motion_id },
+                #[cfg(feature = "legacy-runtime")]
                 StateMachineBackend::Legacy(_) => StateMachineBackend::Dod { motion_id: 0 },
             })
             && motion_id != 0
@@ -836,7 +867,10 @@ pub enum NuxPlayerKind {
     LinearAnimation = 2,
 }
 
-use nuxie::page_player::{FocusInput, Input, Playback, Pointer, PointerKind, Step};
+use nuxie::page_player::FocusInput;
+#[cfg(feature = "legacy-runtime")]
+use nuxie::page_player::{Input, Playback, Pointer, PointerKind, Step};
+#[cfg(feature = "legacy-runtime")]
 fn page_status(kind: nuxie::page_player::ErrorKind) -> NuxStatus {
     use nuxie::page_player::ErrorKind;
     match kind {
@@ -851,10 +885,13 @@ fn page_status(kind: nuxie::page_player::ErrorKind) -> NuxStatus {
 /// Product-neutral selected player. This surface establishes selection,
 /// ownership, and metadata; playback operations are exposed separately.
 pub struct NuxPlayer {
+    #[cfg(feature = "legacy-runtime")]
     global_view_models: Rc<player_globals::GlobalViewModels>,
     // Status-only operations use the ordinary mutation boundary. Their script
     // outputs remain player-owned until an externally returned step result.
+    #[cfg(feature = "legacy-runtime")]
     page_player: nuxie::page_player::PagePlayer,
+    #[cfg(feature = "legacy-runtime")]
     instance: RefCell<Playback>,
     observed_view_model_binding_revision: Cell<u64>,
     artboard: Rc<ArtboardOccurrence>,
@@ -887,7 +924,9 @@ impl Drop for NuxPlayer {
 /// compatible artboard occurrence from the same file; legacy instances created
 /// from an artboard retain the exact originating-occurrence restriction.
 pub struct NuxViewModelInstance {
+    #[cfg(feature = "legacy-runtime")]
     instance: RuntimeOwnedViewModelHandle,
+    #[cfg(feature = "legacy-runtime")]
     file: RuntimeFileHandle,
     view_model_catalog: Arc<NuxViewModelCatalog>,
     schema_index: usize,
@@ -1955,7 +1994,7 @@ impl OwnedPlayerSwipe {
 struct OwnedPlayerPress {
     kind: PressKind,
     object: nuxie::page_player::ObjectRef,
-    text: Option<nuxie::runtime::animation::state_machine_instance::FieldText>,
+    text: Option<nuxie::page_player::FieldText>,
     path: Box<[NuxScenePathSegment]>,
     row_keys: Box<[NuxSceneRowKey]>,
     _row_key_bytes: Box<[Box<[u8]>]>,
@@ -1992,7 +2031,9 @@ pub struct NuxPlayerStepResult {
     events: Vec<OwnedPlayerEvent>,
     host_commands: Vec<OwnedHostCommand>,
     host_values: Vec<OwnedHostValue>,
+    #[cfg(feature = "legacy-runtime")]
     view_model_changes: Vec<data_binding::OwnedViewModelChange>,
+    #[cfg(feature = "legacy-runtime")]
     rule_reports: Vec<nuxie::RuntimeValueRuleReport>,
 }
 
@@ -2263,7 +2304,14 @@ fn import_callback_file(
     limits: FileImportLimits,
 ) -> Result<NuxFile, String> {
     let table = Arc::new(callbacks);
-    if dod_backend::can_import_riv_via_dod(bytes) {
+    #[cfg(feature = "legacy-runtime")]
+    let use_dod = dod_backend::can_import_riv_via_dod(bytes);
+    #[cfg(not(feature = "legacy-runtime"))]
+    let use_dod = {
+        limits.preflight(bytes).map_err(|error| error.to_string())?;
+        true
+    };
+    if use_dod {
         let factory_box: Box<dyn nuxie::Factory> = Box::new(CallbackFactory::new(callbacks));
         let (dod_file, converted) = dod_backend::DodFile::from_riv_bytes(bytes, factory_box)?;
         let artboards = converted
@@ -2285,12 +2333,16 @@ fn import_callback_file(
             .collect();
         let assets = FileMetadataCatalog::assets_from_bytes(bytes)?;
         let factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+        let view_model_catalog = Arc::new(
+            data_binding::build_catalog_from_bytes(bytes)
+                .unwrap_or_else(|_| NuxViewModelCatalog::empty()),
+        );
         return Ok(NuxFile {
             file: LegacyFileSlot(None),
             dod: Some(dod_file),
             metadata: FileMetadataCatalog { artboards, assets },
-            view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
-            #[cfg(feature = "scripting")]
+            view_model_catalog,
+            #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
             scripted: None,
             #[cfg(feature = "scripting")]
             pending_native_shader_payloads: HashMap::new(),
@@ -2304,32 +2356,39 @@ fn import_callback_file(
             asset_hooks: None,
         });
     }
-    let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
-    let file = nuxie::import_native(bytes, &mut factory, None, limits)
-        .map_err(|error| error.to_string())?;
-    let metadata = FileMetadataCatalog::from_file(&file, bytes)?;
-    let view_model_catalog = Arc::new(
-        data_binding::build_catalog_from_bytes(bytes)
-            .map_err(|status| format!("view-model metadata import failed: {status:?}"))?,
-    );
-    Ok(NuxFile {
-        file: LegacyFileSlot(Some(file)),
-        dod: None,
-        metadata,
-        view_model_catalog,
-        #[cfg(feature = "scripting")]
-        scripted: None,
-        #[cfg(feature = "scripting")]
-        pending_native_shader_payloads: HashMap::new(),
-        owner_thread: thread::current().id(),
-        data_binding_provenance: Arc::new(()),
-        renderer_domain: RendererDomainBinding::Callbacks { table, factory },
-        #[cfg(any(
-            all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-            feature = "android-vulkan"
-        ))]
-        asset_hooks: None,
-    })
+    #[cfg(feature = "legacy-runtime")]
+    {
+        let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+        let file = nuxie::import_native(bytes, &mut factory, None, limits)
+            .map_err(|error| error.to_string())?;
+        let metadata = FileMetadataCatalog::from_file(&file, bytes)?;
+        let view_model_catalog = Arc::new(
+            data_binding::build_catalog_from_bytes(bytes)
+                .map_err(|status| format!("view-model metadata import failed: {status:?}"))?,
+        );
+        Ok(NuxFile {
+            file: LegacyFileSlot(Some(file)),
+            dod: None,
+            metadata,
+            view_model_catalog,
+            #[cfg(feature = "scripting")]
+            scripted: None,
+            #[cfg(feature = "scripting")]
+            pending_native_shader_payloads: HashMap::new(),
+            owner_thread: thread::current().id(),
+            data_binding_provenance: Arc::new(()),
+            renderer_domain: RendererDomainBinding::Callbacks { table, factory },
+            #[cfg(any(
+                all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+                feature = "android-vulkan"
+            ))]
+            asset_hooks: None,
+        })
+    }
+    #[cfg(not(feature = "legacy-runtime"))]
+    {
+        unreachable!()
+    }
 }
 
 fn empty_surface_metadata() -> FileMetadataCatalog {
@@ -2365,6 +2424,7 @@ fn check_renderer_domain_current(domain: &RendererDomainBinding) -> Result<(), N
     }
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn map_asset_register_error(error: nuxie::AssetRegisterError) -> NuxStatus {
     match error {
         nuxie::AssetRegisterError::EmptyName
@@ -2397,7 +2457,7 @@ pub(crate) fn create_empty_file_with_factory(
         dod: Some(dod),
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
-        #[cfg(feature = "scripting")]
+        #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
         scripted: None,
         #[cfg(feature = "scripting")]
         pending_native_shader_payloads: HashMap::new(),
@@ -2429,7 +2489,7 @@ fn create_empty_callback_file(
         dod: Some(dod),
         metadata: empty_surface_metadata(),
         view_model_catalog: Arc::new(NuxViewModelCatalog::empty()),
-        #[cfg(feature = "scripting")]
+        #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
         scripted: None,
         #[cfg(feature = "scripting")]
         pending_native_shader_payloads: HashMap::new(),
@@ -2517,23 +2577,30 @@ pub unsafe extern "C" fn nux_file_register_font(
                 }
                 return Ok(());
             }
-            let (index, is_new) = file
-                .legacy_file()?
-                .with_file_mut(|inner| inner.register_font(name, bytes))
-                .map_err(map_asset_register_error)?;
-            if is_new {
-                file.metadata.assets.push(FileAssetMetadata {
-                    ordinal: index as usize,
-                    kind: NUX_FILE_ASSET_KIND_FONT,
-                    authored_id: Some(index),
-                    name: name.as_bytes().to_vec().into_boxed_slice(),
-                    file_extension: b"ttf".to_vec().into_boxed_slice(),
-                    is_embedded: true,
-                    has_contents_record: true,
-                    required_provider_flags: 0,
-                });
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let (index, is_new) = file
+                    .legacy_file()?
+                    .with_file_mut(|inner| inner.register_font(name, bytes))
+                    .map_err(map_asset_register_error)?;
+                if is_new {
+                    file.metadata.assets.push(FileAssetMetadata {
+                        ordinal: index as usize,
+                        kind: NUX_FILE_ASSET_KIND_FONT,
+                        authored_id: Some(index),
+                        name: name.as_bytes().to_vec().into_boxed_slice(),
+                        file_extension: b"ttf".to_vec().into_boxed_slice(),
+                        is_embedded: true,
+                        has_contents_record: true,
+                        required_provider_flags: 0,
+                    });
+                }
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                Err(NuxStatus::InvalidArgument)
+            }
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
             Ok(Err(status)) | Err(status) => status,
@@ -2598,34 +2665,43 @@ pub unsafe extern "C" fn nux_file_register_image(
                 }
                 return Ok(());
             }
-            let (index, is_new) = file
-                .legacy_file()?
-                .with_file_mut(|inner| inner.register_image(name, bytes, width, height))
-                .map_err(map_asset_register_error)?;
-            let has_bytes = !bytes.is_empty();
-            let provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE
-                | if has_bytes {
-                    0
-                } else {
-                    NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
-                };
-            if is_new {
-                file.metadata.assets.push(FileAssetMetadata {
-                    ordinal: index as usize,
-                    kind: NUX_FILE_ASSET_KIND_IMAGE,
-                    authored_id: Some(index),
-                    name: name.as_bytes().to_vec().into_boxed_slice(),
-                    file_extension: b"png".to_vec().into_boxed_slice(),
-                    is_embedded: has_bytes,
-                    has_contents_record: has_bytes,
-                    required_provider_flags: provider_flags,
-                });
-            } else if has_bytes && let Some(entry) = file.metadata.assets.get_mut(index as usize) {
-                entry.is_embedded = true;
-                entry.has_contents_record = true;
-                entry.required_provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE;
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let (index, is_new) = file
+                    .legacy_file()?
+                    .with_file_mut(|inner| inner.register_image(name, bytes, width, height))
+                    .map_err(map_asset_register_error)?;
+                let has_bytes = !bytes.is_empty();
+                let provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE
+                    | if has_bytes {
+                        0
+                    } else {
+                        NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES
+                    };
+                if is_new {
+                    file.metadata.assets.push(FileAssetMetadata {
+                        ordinal: index as usize,
+                        kind: NUX_FILE_ASSET_KIND_IMAGE,
+                        authored_id: Some(index),
+                        name: name.as_bytes().to_vec().into_boxed_slice(),
+                        file_extension: b"png".to_vec().into_boxed_slice(),
+                        is_embedded: has_bytes,
+                        has_contents_record: has_bytes,
+                        required_provider_flags: provider_flags,
+                    });
+                } else if has_bytes
+                    && let Some(entry) = file.metadata.assets.get_mut(index as usize)
+                {
+                    entry.is_embedded = true;
+                    entry.has_contents_record = true;
+                    entry.required_provider_flags = NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE;
+                }
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                Err(NuxStatus::InvalidArgument)
+            }
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
             Ok(Err(status)) | Err(status) => status,
@@ -2694,38 +2770,45 @@ pub unsafe extern "C" fn nux_file_register_video(
                         }
                         return Ok(());
                     }
-                    let (index, is_new) = file
-                        .legacy_file()?
-                        .with_file_mut(|inner| {
-                            inner.register_video(
-                                name,
-                                bytes,
-                                source_key,
-                                content_type,
-                                width,
-                                height,
-                            )
-                        })
-                        .map_err(map_asset_register_error)?;
-                    let has_bytes = bytes.is_some();
-                    if is_new {
-                        file.metadata.assets.push(FileAssetMetadata {
-                            ordinal: index as usize,
-                            kind: NUX_FILE_ASSET_KIND_VIDEO,
-                            authored_id: Some(index),
-                            name: name.as_bytes().to_vec().into_boxed_slice(),
-                            file_extension: b"mp4".to_vec().into_boxed_slice(),
-                            is_embedded: has_bytes,
-                            has_contents_record: has_bytes,
-                            required_provider_flags: NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK,
-                        });
-                    } else if has_bytes
-                        && let Some(entry) = file.metadata.assets.get_mut(index as usize)
+                    #[cfg(feature = "legacy-runtime")]
                     {
-                        entry.is_embedded = true;
-                        entry.has_contents_record = true;
+                        let (index, is_new) = file
+                            .legacy_file()?
+                            .with_file_mut(|inner| {
+                                inner.register_video(
+                                    name,
+                                    bytes,
+                                    source_key,
+                                    content_type,
+                                    width,
+                                    height,
+                                )
+                            })
+                            .map_err(map_asset_register_error)?;
+                        let has_bytes = bytes.is_some();
+                        if is_new {
+                            file.metadata.assets.push(FileAssetMetadata {
+                                ordinal: index as usize,
+                                kind: NUX_FILE_ASSET_KIND_VIDEO,
+                                authored_id: Some(index),
+                                name: name.as_bytes().to_vec().into_boxed_slice(),
+                                file_extension: b"mp4".to_vec().into_boxed_slice(),
+                                is_embedded: has_bytes,
+                                has_contents_record: has_bytes,
+                                required_provider_flags: NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK,
+                            });
+                        } else if has_bytes
+                            && let Some(entry) = file.metadata.assets.get_mut(index as usize)
+                        {
+                            entry.is_embedded = true;
+                            entry.has_contents_record = true;
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    #[cfg(not(feature = "legacy-runtime"))]
+                    {
+                        Err(NuxStatus::InvalidArgument)
+                    }
                 })
             })
         }) {
@@ -2790,39 +2873,71 @@ pub unsafe extern "C" fn nux_file_register_script(
                     }
                     return Ok(());
                 }
-                let legacy_file = file.legacy_file()?.clone();
-                let (index, is_new) = if let Some(scripted) = file.scripted.as_ref() {
-                    // SAFETY: choosing this explicit script registration entrypoint
-                    // is the caller's trust assertion for these exact enveloped
-                    // Luau bytecode bytes.
-                    unsafe { scripted.register_script_with_host_authorization(name, bytes) }
-                        .map_err(|error| {
-                            error
-                                .downcast_ref::<nuxie::AssetRegisterError>()
-                                .copied()
-                                .map(map_asset_register_error)
-                                .unwrap_or(NuxStatus::ImportError)
-                        })?
-                } else {
-                    let (index, is_new, rollback) = legacy_file
-                        .with_file_mut(|inner| {
-                            // SAFETY: choosing this explicit script registration entrypoint
-                            // is the caller's trust assertion for these exact enveloped
-                            // Luau bytecode bytes.
-                            unsafe {
-                                inner.register_script_with_host_authorization_with_rollback(
-                                    name, bytes,
-                                )
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    let legacy_file = file.legacy_file()?.clone();
+                    let (index, is_new) = if let Some(scripted) = file.scripted.as_ref() {
+                        // SAFETY: choosing this explicit script registration entrypoint
+                        // is the caller's trust assertion for these exact enveloped
+                        // Luau bytecode bytes.
+                        unsafe { scripted.register_script_with_host_authorization(name, bytes) }
+                            .map_err(|error| {
+                                error
+                                    .downcast_ref::<nuxie::AssetRegisterError>()
+                                    .copied()
+                                    .map(map_asset_register_error)
+                                    .unwrap_or(NuxStatus::ImportError)
+                            })?
+                    } else {
+                        let (index, is_new, rollback) = legacy_file
+                            .with_file_mut(|inner| {
+                                // SAFETY: choosing this explicit script registration entrypoint
+                                // is the caller's trust assertion for these exact enveloped
+                                // Luau bytecode bytes.
+                                unsafe {
+                                    inner.register_script_with_host_authorization_with_rollback(
+                                        name, bytes,
+                                    )
+                                }
+                            })
+                            .map_err(map_asset_register_error)?;
+                        let attach_result = {
+                            #[cfg(any(
+                                feature = "apple-authored-msl",
+                                feature = "android-authored-wgsl"
+                            ))]
+                            {
+                                if file.pending_native_shader_payloads.is_empty() {
+                                    nuxie::ScriptedFile::attach_to_file(
+                                        legacy_file.clone(),
+                                        Arc::new(nuxie::NoopScriptHostExtension),
+                                        ScriptExecutionLimits::new(),
+                                        None,
+                                        None,
+                                    )
+                                } else {
+                                    // SAFETY: every payload in `pending_native_shader_payloads`
+                                    // was recorded by an explicit trusted native-shader
+                                    // registration entrypoint on this file.
+                                    unsafe {
+                                        nuxie::ScriptedFile::attach_to_file_with_trusted_native_shaders(
+                                            legacy_file.clone(),
+                                            Arc::new(nuxie::NoopScriptHostExtension),
+                                            ScriptExecutionLimits::new(),
+                                            None,
+                                            None,
+                                            file.pending_native_shader_payloads
+                                                .iter()
+                                                .map(|(&slot, payload)| (slot, payload.as_ref())),
+                                        )
+                                    }
+                                }
                             }
-                        })
-                        .map_err(map_asset_register_error)?;
-                    let attach_result = {
-                        #[cfg(any(
-                            feature = "apple-authored-msl",
-                            feature = "android-authored-wgsl"
-                        ))]
-                        {
-                            if file.pending_native_shader_payloads.is_empty() {
+                            #[cfg(not(any(
+                                feature = "apple-authored-msl",
+                                feature = "android-authored-wgsl"
+                            )))]
+                            {
                                 nuxie::ScriptedFile::attach_to_file(
                                     legacy_file.clone(),
                                     Arc::new(nuxie::NoopScriptHostExtension),
@@ -2830,69 +2945,44 @@ pub unsafe extern "C" fn nux_file_register_script(
                                     None,
                                     None,
                                 )
-                            } else {
-                                // SAFETY: every payload in `pending_native_shader_payloads`
-                                // was recorded by an explicit trusted native-shader
-                                // registration entrypoint on this file.
-                                unsafe {
-                                    nuxie::ScriptedFile::attach_to_file_with_trusted_native_shaders(
-                                        legacy_file.clone(),
-                                        Arc::new(nuxie::NoopScriptHostExtension),
-                                        ScriptExecutionLimits::new(),
-                                        None,
-                                        None,
-                                        file.pending_native_shader_payloads
-                                            .iter()
-                                            .map(|(&slot, payload)| (slot, payload.as_ref())),
-                                    )
-                                }
+                            }
+                        };
+                        match attach_result {
+                            Ok(scripted) => {
+                                file.scripted = Some(Rc::new(scripted));
+                                #[cfg(any(
+                                    feature = "apple-authored-msl",
+                                    feature = "android-authored-wgsl"
+                                ))]
+                                file.pending_native_shader_payloads.clear();
+                                (index, is_new)
+                            }
+                            Err(_) => {
+                                legacy_file.with_file_mut(|inner| {
+                                    inner.rollback_script_registration(rollback);
+                                });
+                                return Err(NuxStatus::ImportError);
                             }
                         }
-                        #[cfg(not(any(
-                            feature = "apple-authored-msl",
-                            feature = "android-authored-wgsl"
-                        )))]
-                        {
-                            nuxie::ScriptedFile::attach_to_file(
-                                legacy_file.clone(),
-                                Arc::new(nuxie::NoopScriptHostExtension),
-                                ScriptExecutionLimits::new(),
-                                None,
-                                None,
-                            )
-                        }
                     };
-                    match attach_result {
-                        Ok(scripted) => {
-                            file.scripted = Some(Rc::new(scripted));
-                            #[cfg(any(
-                                feature = "apple-authored-msl",
-                                feature = "android-authored-wgsl"
-                            ))]
-                            file.pending_native_shader_payloads.clear();
-                            (index, is_new)
-                        }
-                        Err(_) => {
-                            legacy_file.with_file_mut(|inner| {
-                                inner.rollback_script_registration(rollback);
-                            });
-                            return Err(NuxStatus::ImportError);
-                        }
+                    if is_new {
+                        file.metadata.assets.push(FileAssetMetadata {
+                            ordinal: index as usize,
+                            kind: NUX_FILE_ASSET_KIND_SCRIPT,
+                            authored_id: Some(index),
+                            name: name.as_bytes().to_vec().into_boxed_slice(),
+                            file_extension: b"lua".to_vec().into_boxed_slice(),
+                            is_embedded: true,
+                            has_contents_record: true,
+                            required_provider_flags: 0,
+                        });
                     }
-                };
-                if is_new {
-                    file.metadata.assets.push(FileAssetMetadata {
-                        ordinal: index as usize,
-                        kind: NUX_FILE_ASSET_KIND_SCRIPT,
-                        authored_id: Some(index),
-                        name: name.as_bytes().to_vec().into_boxed_slice(),
-                        file_extension: b"lua".to_vec().into_boxed_slice(),
-                        is_embedded: true,
-                        has_contents_record: true,
-                        required_provider_flags: 0,
-                    });
+                    Ok(())
                 }
-                Ok(())
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    Err(NuxStatus::InvalidArgument)
+                }
             }
         }) {
             Ok(Ok(())) => NuxStatus::Ok,
@@ -2948,51 +3038,58 @@ pub(crate) unsafe fn register_shader_with_authority_unguarded(
             }
             return Ok(());
         }
-        let (index, is_new) = file
-            .legacy_file()?
-            .with_file_mut(|inner| {
-                // SAFETY: choosing this explicit shader registration entrypoint
-                // is the caller's trust assertion for these exact enveloped RSTB
-                // bytes; native Metal/Vulkan provenance is gated separately by
-                // `authorize_native_shader`.
-                unsafe { inner.register_shader_with_host_authorization(name, bytes) }
-            })
-            .map_err(map_asset_register_error)?;
-        if is_new {
-            file.metadata.assets.push(FileAssetMetadata {
-                ordinal: index as usize,
-                kind: NUX_FILE_ASSET_KIND_SHADER,
-                authored_id: Some(index),
-                name: name.as_bytes().to_vec().into_boxed_slice(),
-                file_extension: b"rstb".to_vec().into_boxed_slice(),
-                is_embedded: true,
-                has_contents_record: true,
-                required_provider_flags: 0,
-            });
-        }
-        #[cfg(all(
-            feature = "scripting",
-            any(feature = "apple-authored-msl", feature = "android-authored-wgsl")
-        ))]
-        if authorize_native_shader {
-            if let Some(scripted) = file.scripted.as_ref() {
-                // SAFETY: caller selected an explicit trusted native-shader
-                // registration entrypoint asserting exporter provenance for
-                // these exact bytes.
-                unsafe { scripted.authorize_native_shader_asset(index, bytes) };
-            } else {
-                file.pending_native_shader_payloads
-                    .insert(index, Arc::from(bytes));
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let (index, is_new) = file
+                .legacy_file()?
+                .with_file_mut(|inner| {
+                    // SAFETY: choosing this explicit shader registration entrypoint
+                    // is the caller's trust assertion for these exact enveloped RSTB
+                    // bytes; native Metal/Vulkan provenance is gated separately by
+                    // `authorize_native_shader`.
+                    unsafe { inner.register_shader_with_host_authorization(name, bytes) }
+                })
+                .map_err(map_asset_register_error)?;
+            if is_new {
+                file.metadata.assets.push(FileAssetMetadata {
+                    ordinal: index as usize,
+                    kind: NUX_FILE_ASSET_KIND_SHADER,
+                    authored_id: Some(index),
+                    name: name.as_bytes().to_vec().into_boxed_slice(),
+                    file_extension: b"rstb".to_vec().into_boxed_slice(),
+                    is_embedded: true,
+                    has_contents_record: true,
+                    required_provider_flags: 0,
+                });
             }
-            return Ok(());
-        } else {
-            file.pending_native_shader_payloads.remove(&index);
+            #[cfg(all(
+                feature = "scripting",
+                any(feature = "apple-authored-msl", feature = "android-authored-wgsl")
+            ))]
+            if authorize_native_shader {
+                if let Some(scripted) = file.scripted.as_ref() {
+                    // SAFETY: caller selected an explicit trusted native-shader
+                    // registration entrypoint asserting exporter provenance for
+                    // these exact bytes.
+                    unsafe { scripted.authorize_native_shader_asset(index, bytes) };
+                } else {
+                    file.pending_native_shader_payloads
+                        .insert(index, Arc::from(bytes));
+                }
+                return Ok(());
+            } else {
+                file.pending_native_shader_payloads.remove(&index);
+            }
+            #[cfg(feature = "scripting")]
+            if let Some(scripted) = file.scripted.as_ref() {
+                scripted.revoke_native_shader_asset(index);
+            }
+            Ok(())
         }
-        #[cfg(feature = "scripting")]
-        if let Some(scripted) = file.scripted.as_ref() {
-            scripted.revoke_native_shader_asset(index);
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            Err(NuxStatus::InvalidArgument)
         }
-        Ok(())
     }) {
         Ok(Ok(())) => NuxStatus::Ok,
         Ok(Err(status)) | Err(status) => status,
@@ -3044,11 +3141,18 @@ pub unsafe extern "C" fn nux_file_register_empty_artboard(
             let (index, is_new) = if let Some(dod) = file.dod.as_ref() {
                 dod.register_empty_artboard(name, width, height)?
             } else {
-                let (idx, is_new) = file
-                    .legacy_file()?
-                    .with_file_mut(|inner| inner.register_empty_artboard(name, width, height))
-                    .map_err(map_asset_register_error)?;
-                (idx as usize, is_new)
+                #[cfg(feature = "legacy-runtime")]
+                {
+                    let (idx, is_new) = file
+                        .legacy_file()?
+                        .with_file_mut(|inner| inner.register_empty_artboard(name, width, height))
+                        .map_err(map_asset_register_error)?;
+                    (idx as usize, is_new)
+                }
+                #[cfg(not(feature = "legacy-runtime"))]
+                {
+                    return Err(NuxStatus::InvalidArgument);
+                }
             };
             if is_new {
                 file.metadata.artboards.push(ArtboardMetadata {
@@ -3104,18 +3208,25 @@ pub unsafe extern "C" fn nux_file_commit_artboard_instance(
                 NuxStatus::InvalidArgument
             };
         }
-        let Ok(legacy_file) = file.legacy_file() else {
-            return NuxStatus::InvalidArgument;
-        };
-        let Ok(legacy_inst) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::InvalidArgument;
-        };
-        let native = legacy_inst.borrow().native_handle();
-        let committed = legacy_file
-            .with_file_mut(|inner| inner.commit_artboard_instance(artboard_index, &native));
-        if committed {
-            NuxStatus::Ok
-        } else {
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(legacy_file) = file.legacy_file() else {
+                return NuxStatus::InvalidArgument;
+            };
+            let Ok(legacy_inst) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::InvalidArgument;
+            };
+            let native = legacy_inst.borrow().native_handle();
+            let committed = legacy_file
+                .with_file_mut(|inner| inner.commit_artboard_instance(artboard_index, &native));
+            if committed {
+                NuxStatus::Ok
+            } else {
+                NuxStatus::InvalidArgument
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
             NuxStatus::InvalidArgument
         }
     })
@@ -3395,12 +3506,14 @@ pub(crate) enum NativeShaderImportAuthority {
     TrustedExporter,
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) struct ImportedRuntimeFile {
     pub(crate) file: RuntimeFileHandle,
     #[cfg(feature = "scripting")]
     pub(crate) scripted: Option<nuxie::ScriptedFile>,
 }
 
+#[cfg(feature = "legacy-runtime")]
 pub(crate) fn import_file_with_prepared_host_commands(
     bytes: &[u8],
     factory: &mut dyn Factory,
@@ -3576,59 +3689,82 @@ pub unsafe extern "C" fn nux_file_import_trusted_with_host_commands(
                 return status;
             }
         };
-        let table = Arc::new(callbacks);
-        let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
-        let imported = import_file_with_prepared_host_commands(
-            bytes,
-            &mut factory,
-            None,
-            Some(prepared),
-            NativeShaderImportAuthority::Denied,
-            None,
-            FileImportLimits::default(),
-        );
-        match imported {
-            Ok(imported) => {
-                let metadata = match FileMetadataCatalog::from_file(&imported.file, bytes) {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        publish_result(out_result, NuxStatus::ImportError, error);
-                        return NuxStatus::ImportError;
-                    }
-                };
-                let view_model_catalog = match data_binding::build_catalog_from_bytes(bytes) {
-                    Ok(catalog) => Arc::new(catalog),
-                    Err(status) => {
-                        publish_result(out_result, status, "view-model metadata import failed");
-                        return status;
-                    }
-                };
-                let handle = Box::into_raw(Box::new(NuxFile {
-                    file: LegacyFileSlot(Some(imported.file)),
-                    dod: None,
-                    metadata,
-                    view_model_catalog,
-                    #[cfg(feature = "scripting")]
-                    scripted: imported.scripted.map(Rc::new),
-                    #[cfg(feature = "scripting")]
-                    pending_native_shader_payloads: HashMap::new(),
-                    owner_thread: thread::current().id(),
-                    data_binding_provenance: Arc::new(()),
-                    renderer_domain: RendererDomainBinding::Callbacks { table, factory },
-                    #[cfg(any(
-                        all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
-                        feature = "android-vulkan"
-                    ))]
-                    asset_hooks: None,
-                }));
-                register_handle(handle, HandleKind::File, thread::current().id());
-                unsafe { *out_file = handle };
-                publish_result(out_result, NuxStatus::Ok, "");
-                NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let table = Arc::new(callbacks);
+            let mut factory = PersistentFactory::new(CallbackFactory::new(callbacks));
+            let imported = import_file_with_prepared_host_commands(
+                bytes,
+                &mut factory,
+                None,
+                Some(prepared),
+                NativeShaderImportAuthority::Denied,
+                None,
+                FileImportLimits::default(),
+            );
+            match imported {
+                Ok(imported) => {
+                    let metadata = match FileMetadataCatalog::from_file(&imported.file, bytes) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            publish_result(out_result, NuxStatus::ImportError, error);
+                            return NuxStatus::ImportError;
+                        }
+                    };
+                    let view_model_catalog = match data_binding::build_catalog_from_bytes(bytes) {
+                        Ok(catalog) => Arc::new(catalog),
+                        Err(status) => {
+                            publish_result(out_result, status, "view-model metadata import failed");
+                            return status;
+                        }
+                    };
+                    let handle = Box::into_raw(Box::new(NuxFile {
+                        file: LegacyFileSlot(Some(imported.file)),
+                        dod: None,
+                        metadata,
+                        view_model_catalog,
+                        #[cfg(feature = "scripting")]
+                        scripted: imported.scripted.map(Rc::new),
+                        #[cfg(feature = "scripting")]
+                        pending_native_shader_payloads: HashMap::new(),
+                        owner_thread: thread::current().id(),
+                        data_binding_provenance: Arc::new(()),
+                        renderer_domain: RendererDomainBinding::Callbacks { table, factory },
+                        #[cfg(any(
+                            all(
+                                feature = "apple-metal",
+                                any(target_os = "ios", target_os = "macos")
+                            ),
+                            feature = "android-vulkan"
+                        ))]
+                        asset_hooks: None,
+                    }));
+                    register_handle(handle, HandleKind::File, thread::current().id());
+                    unsafe { *out_file = handle };
+                    publish_result(out_result, NuxStatus::Ok, "");
+                    NuxStatus::Ok
+                }
+                Err(error) => {
+                    publish_result(out_result, NuxStatus::ImportError, error.to_string());
+                    NuxStatus::ImportError
+                }
             }
-            Err(error) => {
-                publish_result(out_result, NuxStatus::ImportError, error.to_string());
-                NuxStatus::ImportError
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = prepared;
+            match import_callback_file(bytes, callbacks, FileImportLimits::default()) {
+                Ok(file) => {
+                    let handle = Box::into_raw(Box::new(file));
+                    register_handle(handle, HandleKind::File, thread::current().id());
+                    unsafe { *out_file = handle };
+                    publish_result(out_result, NuxStatus::Ok, "");
+                    NuxStatus::Ok
+                }
+                Err(error) => {
+                    publish_result(out_result, NuxStatus::ImportError, error);
+                    NuxStatus::ImportError
+                }
             }
         }
     })
@@ -3915,15 +4051,18 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
             };
             let handle = NuxArtboardInstance {
                 occurrence: Rc::new(ArtboardOccurrence {
+                    #[cfg(feature = "legacy-runtime")]
                     video_occurrences: RefCell::new(video::VideoOccurrences::default()),
                     scene_step: Cell::new(0),
                     instance: LegacyInstanceSlot(None),
                     dod: Some(RefCell::new(dod_occ)),
-                    #[cfg(feature = "scripting")]
+                    #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
                     scripted: None,
+                    #[cfg(feature = "legacy-runtime")]
                     bound_view_model: RefCell::new(None),
                     view_model_binding_revision: Cell::new(0),
                     observed_bound_view_model_generation: Cell::new(0),
+                    #[cfg(feature = "legacy-runtime")]
                     host_global_view_models: RefCell::new(Vec::new()),
                     has_script_assets: false,
                     #[cfg(any(
@@ -3957,64 +4096,71 @@ pub unsafe extern "C" fn nux_artboard_instance_new(
             }
             return NuxStatus::Ok;
         }
-        let Ok(legacy_file) = file.legacy_file() else {
-            return NuxStatus::RuntimeError;
-        };
-        match ArtboardInstance::from_native(legacy_file.clone(), artboard_index) {
-            Ok(instance) => {
-                let view_model_index = instance.view_model_index();
-                let handle = NuxArtboardInstance {
-                    occurrence: Rc::new(ArtboardOccurrence {
-                        video_occurrences: RefCell::new(video::VideoOccurrences::default()),
-                        scene_step: Cell::new(0),
-                        instance: LegacyInstanceSlot(Some(RefCell::new(instance))),
-                        dod: None,
-                        #[cfg(feature = "scripting")]
-                        scripted: file.scripted.clone(),
-                        bound_view_model: RefCell::new(None),
-                        view_model_binding_revision: Cell::new(0),
-                        observed_bound_view_model_generation: Cell::new(0),
-                        host_global_view_models: RefCell::new(Vec::new()),
-                        has_script_assets: file_has_script_assets(legacy_file),
-                        #[cfg(any(
-                            all(
-                                feature = "apple-metal",
-                                any(target_os = "ios", target_os = "macos")
-                            ),
-                            feature = "android-vulkan"
-                        ))]
-                        asset_hooks: file.asset_hooks.clone(),
-                        renderer_domain: file.renderer_domain.clone(),
-                        render_revision: Cell::new(1),
-                        presented_render_revision: Cell::new(0),
-                        #[cfg(any(
-                            all(
-                                feature = "apple-metal",
-                                any(target_os = "ios", target_os = "macos")
-                            ),
-                            feature = "android-vulkan"
-                        ))]
-                        observed_renderer_generation: Cell::new(0),
-                        #[cfg(all(feature = "android-vulkan", target_os = "android"))]
-                        video_frame_textures: RefCell::default(),
-                        active: Cell::new(false),
-                        poisoned: Cell::new(false),
-                    }),
-                    owner_thread: file.owner_thread,
-                    file_provenance: Arc::clone(&file.data_binding_provenance),
-                    view_model_catalog: Arc::clone(&file.view_model_catalog),
-                    view_model_index,
-                    provenance: Arc::new(()),
-                };
-                unsafe {
-                    let handle = Box::into_raw(Box::new(handle));
-                    register_handle(handle, HandleKind::Artboard, file.owner_thread);
-                    *out_instance = handle;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(legacy_file) = file.legacy_file() else {
+                return NuxStatus::RuntimeError;
+            };
+            match ArtboardInstance::from_native(legacy_file.clone(), artboard_index) {
+                Ok(instance) => {
+                    let view_model_index = instance.view_model_index();
+                    let handle = NuxArtboardInstance {
+                        occurrence: Rc::new(ArtboardOccurrence {
+                            video_occurrences: RefCell::new(video::VideoOccurrences::default()),
+                            scene_step: Cell::new(0),
+                            instance: LegacyInstanceSlot(Some(RefCell::new(instance))),
+                            dod: None,
+                            #[cfg(feature = "scripting")]
+                            scripted: file.scripted.clone(),
+                            bound_view_model: RefCell::new(None),
+                            view_model_binding_revision: Cell::new(0),
+                            observed_bound_view_model_generation: Cell::new(0),
+                            host_global_view_models: RefCell::new(Vec::new()),
+                            has_script_assets: file_has_script_assets(legacy_file),
+                            #[cfg(any(
+                                all(
+                                    feature = "apple-metal",
+                                    any(target_os = "ios", target_os = "macos")
+                                ),
+                                feature = "android-vulkan"
+                            ))]
+                            asset_hooks: file.asset_hooks.clone(),
+                            renderer_domain: file.renderer_domain.clone(),
+                            render_revision: Cell::new(1),
+                            presented_render_revision: Cell::new(0),
+                            #[cfg(any(
+                                all(
+                                    feature = "apple-metal",
+                                    any(target_os = "ios", target_os = "macos")
+                                ),
+                                feature = "android-vulkan"
+                            ))]
+                            observed_renderer_generation: Cell::new(0),
+                            #[cfg(all(feature = "android-vulkan", target_os = "android"))]
+                            video_frame_textures: RefCell::default(),
+                            active: Cell::new(false),
+                            poisoned: Cell::new(false),
+                        }),
+                        owner_thread: file.owner_thread,
+                        file_provenance: Arc::clone(&file.data_binding_provenance),
+                        view_model_catalog: Arc::clone(&file.view_model_catalog),
+                        view_model_index,
+                        provenance: Arc::new(()),
+                    };
+                    unsafe {
+                        let handle = Box::into_raw(Box::new(handle));
+                        register_handle(handle, HandleKind::Artboard, file.owner_thread);
+                        *out_instance = handle;
+                    }
+                    NuxStatus::Ok
                 }
-                NuxStatus::Ok
+                Err(_) if artboard_index >= file.metadata.artboards.len() => NuxStatus::NotFound,
+                Err(_) => NuxStatus::RuntimeError,
             }
-            Err(_) if artboard_index >= file.metadata.artboards.len() => NuxStatus::NotFound,
-            Err(_) => NuxStatus::RuntimeError,
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
     })
 }
@@ -4110,33 +4256,41 @@ pub unsafe extern "C" fn nux_artboard_instance_advance(
             }
             return NuxStatus::Ok;
         }
-        let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
-            Ok(capture) => capture,
-            Err(status) => return status,
-        };
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let changed = match artboard.advance(elapsed_seconds) {
-            Ok(changed) => changed,
-            Err(_) => return NuxStatus::RuntimeError,
-        };
-        drop(artboard);
-        let status = commit_legacy_runtime_change_or_poison(
-            &instance.occurrence,
-            changed,
-            view_model_capture,
-        );
-        if status != NuxStatus::Ok {
-            return status;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let view_model_capture =
+                match begin_bound_view_model_change_capture(&instance.occurrence) {
+                    Ok(capture) => capture,
+                    Err(status) => return status,
+                };
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let changed = match artboard.advance(elapsed_seconds) {
+                Ok(changed) => changed,
+                Err(_) => return NuxStatus::RuntimeError,
+            };
+            drop(artboard);
+            let status = commit_legacy_runtime_change_or_poison(
+                &instance.occurrence,
+                changed,
+                view_model_capture,
+            );
+            if status != NuxStatus::Ok {
+                return status;
+            }
+            if let Some(out_changed) = unsafe { out_changed.as_mut() } {
+                *out_changed = changed;
+            }
+            NuxStatus::Ok
         }
-        if let Some(out_changed) = unsafe { out_changed.as_mut() } {
-            *out_changed = changed;
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
-        NuxStatus::Ok
     })
 }
 
@@ -4173,15 +4327,22 @@ pub unsafe extern "C" fn nux_artboard_instance_draw(
             dod.draw_with_renderer(&mut renderer);
             return NuxStatus::Ok;
         }
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let Ok(artboard) = artboard_cell.try_borrow() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let mut renderer = CallbackRenderer::new(retained_callbacks);
-        artboard.draw(&mut renderer);
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(artboard) = artboard_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let mut renderer = CallbackRenderer::new(retained_callbacks);
+            artboard.draw(&mut renderer);
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
+        }
     })
 }
 
@@ -4227,25 +4388,32 @@ pub unsafe extern "C" fn nux_state_machine_instance_new(
             }
             return NuxStatus::Ok;
         }
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let Some(state_machine) = artboard.state_machine_instance(state_machine_index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe {
-            let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
-                instance: RefCell::new(StateMachineBackend::Legacy(state_machine)),
-                occurrence: Rc::clone(&instance.occurrence),
-                provenance: Arc::clone(&instance.provenance),
-            }));
-            register_handle(handle, HandleKind::StateMachine, instance.owner_thread);
-            *out_state_machine = handle;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(state_machine) = artboard.state_machine_instance(state_machine_index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe {
+                let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
+                    instance: RefCell::new(StateMachineBackend::Legacy(state_machine)),
+                    occurrence: Rc::clone(&instance.occurrence),
+                    provenance: Arc::clone(&instance.provenance),
+                }));
+                register_handle(handle, HandleKind::StateMachine, instance.owner_thread);
+                *out_state_machine = handle;
+            }
+            NuxStatus::Ok
         }
-        NuxStatus::Ok
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -4277,14 +4445,21 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_named(
                     .position(|m| m.name == name)
                     .ok_or(NuxStatus::NotFound);
             }
-            let artboard = artboard_handle
-                .occurrence
-                .legacy_instance()?
-                .try_borrow()
-                .map_err(|_| NuxStatus::ReentrantCall)?;
-            (0..artboard.state_machine_count())
-                .find(|&index| artboard.state_machine_name_at(index) == name)
-                .ok_or(NuxStatus::NotFound)
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let artboard = artboard_handle
+                    .occurrence
+                    .legacy_instance()?
+                    .try_borrow()
+                    .map_err(|_| NuxStatus::ReentrantCall)?;
+                (0..artboard.state_machine_count())
+                    .find(|&index| artboard.state_machine_name_at(index) == name)
+                    .ok_or(NuxStatus::NotFound)
+            }
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                Err(NuxStatus::NotFound)
+            }
         }) {
             Ok(Ok(index)) => index,
             Ok(Err(status)) => return status,
@@ -4339,54 +4514,42 @@ pub unsafe extern "C" fn nux_state_machine_instance_new_default(
             }
             return NuxStatus::Ok;
         }
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let Some(default_index) = artboard.default_state_machine_index() else {
-            return NuxStatus::NotFound;
-        };
-        let Some(state_machine) = artboard.state_machine_instance(default_index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe {
-            let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
-                instance: RefCell::new(StateMachineBackend::Legacy(state_machine)),
-                occurrence: Rc::clone(&instance.occurrence),
-                provenance: Arc::clone(&instance.provenance),
-            }));
-            register_handle(handle, HandleKind::StateMachine, instance.owner_thread);
-            *out_state_machine = handle;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(default_index) = artboard.default_state_machine_index() else {
+                return NuxStatus::NotFound;
+            };
+            let Some(state_machine) = artboard.state_machine_instance(default_index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe {
+                let handle = Box::into_raw(Box::new(NuxStateMachineInstance {
+                    instance: RefCell::new(StateMachineBackend::Legacy(state_machine)),
+                    occurrence: Rc::clone(&instance.occurrence),
+                    provenance: Arc::clone(&instance.provenance),
+                }));
+                register_handle(handle, HandleKind::StateMachine, instance.owner_thread);
+                *out_state_machine = handle;
+            }
+            NuxStatus::Ok
         }
-        NuxStatus::Ok
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
+        }
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn publish_player(
     artboard: &NuxArtboardInstance,
     player: Playback,
-    selection_index: usize,
-    selection_name: &str,
-    out_player: *mut *mut NuxPlayer,
-) -> NuxStatus {
-    publish_player_with_dod_kind(
-        artboard,
-        player,
-        None,
-        None,
-        selection_index,
-        selection_name,
-        out_player,
-    )
-}
-
-fn publish_player_with_dod_kind(
-    artboard: &NuxArtboardInstance,
-    player: Playback,
-    dod_kind: Option<NuxPlayerKind>,
-    dod_motion_id: Option<u64>,
     selection_index: usize,
     selection_name: &str,
     out_player: *mut *mut NuxPlayer,
@@ -4413,7 +4576,48 @@ fn publish_player_with_dod_kind(
             view_model_catalog: Arc::clone(&artboard.view_model_catalog),
             selection_index,
             selection_name: selection_name.as_bytes().to_vec().into_boxed_slice(),
-            dod_kind,
+            dod_kind: None,
+            dod_motion_id: None,
+        }));
+        register_handle(handle, HandleKind::Player, artboard.owner_thread);
+        *out_player = handle;
+    }
+    NuxStatus::Ok
+}
+
+fn publish_dod_player(
+    artboard: &NuxArtboardInstance,
+    dod_kind: NuxPlayerKind,
+    dod_motion_id: Option<u64>,
+    selection_index: usize,
+    selection_name: &str,
+    out_player: *mut *mut NuxPlayer,
+) -> NuxStatus {
+    unsafe {
+        let handle = Box::into_raw(Box::new(NuxPlayer {
+            #[cfg(feature = "legacy-runtime")]
+            global_view_models: {
+                let globals = Rc::new(player_globals::GlobalViewModels::default());
+                let mut registered = artboard.occurrence.host_global_view_models.borrow_mut();
+                registered.retain(|globals| globals.strong_count() != 0);
+                registered.push(Rc::downgrade(&globals));
+                globals
+            },
+            #[cfg(feature = "legacy-runtime")]
+            page_player: Default::default(),
+            #[cfg(feature = "legacy-runtime")]
+            instance: RefCell::new(Playback::StaticArtboard),
+            observed_view_model_binding_revision: Cell::new(
+                artboard.occurrence.view_model_binding_revision.get(),
+            ),
+            artboard: Rc::clone(&artboard.occurrence),
+            owner_thread: artboard.owner_thread,
+            provenance: Arc::clone(&artboard.provenance),
+            file_provenance: Arc::clone(&artboard.file_provenance),
+            view_model_catalog: Arc::clone(&artboard.view_model_catalog),
+            selection_index,
+            selection_name: selection_name.as_bytes().to_vec().into_boxed_slice(),
+            dod_kind: Some(dod_kind),
             dod_motion_id,
         }));
         register_handle(handle, HandleKind::Player, artboard.owner_thread);
@@ -4470,50 +4674,49 @@ pub unsafe extern "C" fn nux_player_new_default(
                 )
             };
             drop(dod);
-            return publish_player_with_dod_kind(
-                instance,
-                Playback::StaticArtboard,
-                Some(kind),
-                motion_id,
-                index,
-                &name,
-                out_player,
-            );
+            return publish_dod_player(instance, kind, motion_id, index, &name, out_player);
         }
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let selected_machine = artboard
-            .default_state_machine_index()
-            .filter(|&index| index < artboard.state_machine_count())
-            .or_else(|| (artboard.state_machine_count() != 0).then_some(0));
-        let (player, index, name) = if let Some(index) = selected_machine {
-            let Some(machine) = artboard.state_machine_instance(index) else {
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
                 return NuxStatus::RuntimeError;
             };
-            (
-                Playback::StateMachine(Box::new(machine)),
-                index,
-                artboard.state_machine_name_at(index),
-            )
-        } else if artboard.animation_count() != 0 {
-            let index = 0;
-            let Some(animation) = artboard.linear_animation_instance(index) else {
-                return NuxStatus::RuntimeError;
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
             };
-            (
-                Playback::LinearAnimation(Box::new(animation)),
-                index,
-                artboard.animation_name_at(index),
-            )
-        } else {
-            (Playback::StaticArtboard, usize::MAX, String::new())
-        };
-        drop(artboard);
-        publish_player(instance, player, index, &name, out_player)
+            let selected_machine = artboard
+                .default_state_machine_index()
+                .filter(|&index| index < artboard.state_machine_count())
+                .or_else(|| (artboard.state_machine_count() != 0).then_some(0));
+            let (player, index, name) = if let Some(index) = selected_machine {
+                let Some(machine) = artboard.state_machine_instance(index) else {
+                    return NuxStatus::RuntimeError;
+                };
+                (
+                    Playback::StateMachine(Box::new(machine)),
+                    index,
+                    artboard.state_machine_name_at(index),
+                )
+            } else if artboard.animation_count() != 0 {
+                let index = 0;
+                let Some(animation) = artboard.linear_animation_instance(index) else {
+                    return NuxStatus::RuntimeError;
+                };
+                (
+                    Playback::LinearAnimation(Box::new(animation)),
+                    index,
+                    artboard.animation_name_at(index),
+                )
+            } else {
+                (Playback::StaticArtboard, usize::MAX, String::new())
+            };
+            drop(artboard);
+            publish_player(instance, player, index, &name, out_player)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
+        }
     })
 }
 
@@ -4533,20 +4736,30 @@ pub unsafe extern "C" fn nux_player_new_static(
         let Some(instance) = (unsafe { instance.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let dod_kind = instance
-            .occurrence
-            .dod
-            .is_some()
-            .then_some(NuxPlayerKind::StaticArtboard);
-        publish_player_with_dod_kind(
-            instance,
-            Playback::StaticArtboard,
-            dod_kind,
-            None,
-            usize::MAX,
-            "",
-            out_player,
-        )
+        if instance.occurrence.dod.is_some() {
+            return publish_dod_player(
+                instance,
+                NuxPlayerKind::StaticArtboard,
+                None,
+                usize::MAX,
+                "",
+                out_player,
+            );
+        }
+        #[cfg(feature = "legacy-runtime")]
+        {
+            publish_player(
+                instance,
+                Playback::StaticArtboard,
+                usize::MAX,
+                "",
+                out_player,
+            )
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
+        }
     })
 }
 
@@ -4586,38 +4799,44 @@ pub unsafe extern "C" fn nux_player_new_state_machine_named(
                 };
                 let mid = dod.player.start_state_machine(idx);
                 drop(dod);
-                return publish_player_with_dod_kind(
+                return publish_dod_player(
                     instance,
-                    Playback::StaticArtboard,
-                    Some(NuxPlayerKind::StateMachine),
+                    NuxPlayerKind::StateMachine,
                     mid,
                     idx,
                     name,
                     out_player,
                 );
             }
-            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-                return NuxStatus::RuntimeError;
-            };
-            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-                return NuxStatus::ReentrantCall;
-            };
-            let Some(index) = (0..artboard.state_machine_count())
-                .find(|&index| artboard.state_machine_name_at(index) == name)
-            else {
-                return NuxStatus::NotFound;
-            };
-            let Some(machine) = artboard.state_machine_instance(index) else {
-                return NuxStatus::NotFound;
-            };
-            drop(artboard);
-            publish_player(
-                instance,
-                Playback::StateMachine(Box::new(machine)),
-                index,
-                name,
-                out_player,
-            )
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                    return NuxStatus::RuntimeError;
+                };
+                let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                    return NuxStatus::ReentrantCall;
+                };
+                let Some(index) = (0..artboard.state_machine_count())
+                    .find(|&index| artboard.state_machine_name_at(index) == name)
+                else {
+                    return NuxStatus::NotFound;
+                };
+                let Some(machine) = artboard.state_machine_instance(index) else {
+                    return NuxStatus::NotFound;
+                };
+                drop(artboard);
+                publish_player(
+                    instance,
+                    Playback::StateMachine(Box::new(machine)),
+                    index,
+                    name,
+                    out_player,
+                )
+            }
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                NuxStatus::NotFound
+            }
         }) {
             Ok(status) => status,
             Err(status) => status,
@@ -4656,38 +4875,44 @@ pub unsafe extern "C" fn nux_player_new_linear_animation_named(
                 };
                 let mid = dod.player.start_animation(idx);
                 drop(dod);
-                return publish_player_with_dod_kind(
+                return publish_dod_player(
                     instance,
-                    Playback::StaticArtboard,
-                    Some(NuxPlayerKind::LinearAnimation),
+                    NuxPlayerKind::LinearAnimation,
                     mid,
                     idx,
                     name,
                     out_player,
                 );
             }
-            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-                return NuxStatus::RuntimeError;
-            };
-            let Ok(artboard) = artboard_cell.try_borrow() else {
-                return NuxStatus::ReentrantCall;
-            };
-            let Some(index) = (0..artboard.animation_count())
-                .find(|&index| artboard.animation_name_at(index) == name)
-            else {
-                return NuxStatus::NotFound;
-            };
-            let Some(animation) = artboard.linear_animation_instance(index) else {
-                return NuxStatus::NotFound;
-            };
-            drop(artboard);
-            publish_player(
-                instance,
-                Playback::LinearAnimation(Box::new(animation)),
-                index,
-                name,
-                out_player,
-            )
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                    return NuxStatus::RuntimeError;
+                };
+                let Ok(artboard) = artboard_cell.try_borrow() else {
+                    return NuxStatus::ReentrantCall;
+                };
+                let Some(index) = (0..artboard.animation_count())
+                    .find(|&index| artboard.animation_name_at(index) == name)
+                else {
+                    return NuxStatus::NotFound;
+                };
+                let Some(animation) = artboard.linear_animation_instance(index) else {
+                    return NuxStatus::NotFound;
+                };
+                drop(artboard);
+                publish_player(
+                    instance,
+                    Playback::LinearAnimation(Box::new(animation)),
+                    index,
+                    name,
+                    out_player,
+                )
+            }
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                NuxStatus::NotFound
+            }
         }) {
             Ok(status) => status,
             Err(status) => status,
@@ -4711,16 +4936,23 @@ pub unsafe extern "C" fn nux_player_info(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(player_instance) = player.instance.try_borrow() else {
-            return NuxStatus::ReentrantCall;
-        };
         let kind = if let Some(dod_kind) = player.dod_kind {
             dod_kind
         } else {
-            match &*player_instance {
-                Playback::StaticArtboard => NuxPlayerKind::StaticArtboard,
-                Playback::StateMachine(_machine) => NuxPlayerKind::StateMachine,
-                Playback::LinearAnimation(_animation) => NuxPlayerKind::LinearAnimation,
+            #[cfg(feature = "legacy-runtime")]
+            {
+                let Ok(player_instance) = player.instance.try_borrow() else {
+                    return NuxStatus::ReentrantCall;
+                };
+                match &*player_instance {
+                    Playback::StaticArtboard => NuxPlayerKind::StaticArtboard,
+                    Playback::StateMachine(_machine) => NuxPlayerKind::StateMachine,
+                    Playback::LinearAnimation(_animation) => NuxPlayerKind::LinearAnimation,
+                }
+            }
+            #[cfg(not(feature = "legacy-runtime"))]
+            {
+                NuxPlayerKind::StaticArtboard
             }
         };
         // These are deliberately retained by the player for future playback
@@ -4814,7 +5046,9 @@ fn player_step_failure(status: NuxStatus, message: impl AsRef<[u8]>) -> NuxPlaye
         events: Vec::new(),
         host_commands: Vec::new(),
         host_values: Vec::new(),
+        #[cfg(feature = "legacy-runtime")]
         view_model_changes: Vec::new(),
+        #[cfg(feature = "legacy-runtime")]
         rule_reports: Vec::new(),
     }
 }
@@ -4889,6 +5123,7 @@ unsafe fn read_player_step(step: *const NuxPlayerStep) -> Result<NuxPlayerStep, 
     Ok(value)
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn validate_player_inputs(
     machine: &StateMachineInstance,
     inputs: &[NuxPlayerInputChange],
@@ -5030,6 +5265,7 @@ fn validate_focus_inputs(
     Ok(prepared)
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn validate_player_pointers(
     pointers: &[NuxPlayerPointerEvent],
 ) -> Result<Vec<Pointer>, (NuxStatus, &'static str)> {
@@ -5070,6 +5306,7 @@ fn validate_player_pointers(
     Ok(prepared)
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn pointer_hit(result: RuntimeHitResult) -> NuxPlayerPointerHit {
     match result {
         RuntimeHitResult::None => NuxPlayerPointerHit::None,
@@ -5167,16 +5404,19 @@ fn flatten_host_commands(
     (owned_commands, values)
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn checked_owned_items<T>(total: &mut usize, count: usize) -> Option<()> {
     *total = total.checked_add(count.checked_mul(std::mem::size_of::<T>())?)?;
     Some(())
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn checked_owned_bytes(total: &mut usize, count: usize) -> Option<()> {
     *total = total.checked_add(count)?;
     Some(())
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn player_step_owned_result_bytes(
     pointer_results: &[NuxPlayerPointerHit],
     taken_pointers: &[i32],
@@ -5363,12 +5603,44 @@ fn player_operation_body(
         Ok(inputs) => inputs,
         Err((status, message)) => return publish_player_step_failure(out_result, status, message),
     };
+    #[cfg(feature = "legacy-runtime")]
     let prepared_pointers = match validate_player_pointers(pointers) {
         Ok(pointers) => pointers,
         Err((status, message)) => {
             return publish_player_step_failure(out_result, status, message);
         }
     };
+    #[cfg(not(feature = "legacy-runtime"))]
+    {
+        let _ = (inputs, &prepared_focus_inputs);
+        for pointer in pointers {
+            if !pointer.x.is_finite() || !pointer.y.is_finite() {
+                return publish_player_step_failure(
+                    out_result,
+                    NuxStatus::InvalidArgument,
+                    "pointer coordinates must be finite",
+                );
+            }
+            if !pointer.timestamp_seconds.is_finite() || pointer.timestamp_seconds < 0.0 {
+                return publish_player_step_failure(
+                    out_result,
+                    NuxStatus::InvalidArgument,
+                    "pointer timestamp must be finite and nonnegative",
+                );
+            }
+            if pointer.kind != NuxPlayerPointerKind::Down as u32
+                && pointer.kind != NuxPlayerPointerKind::Move as u32
+                && pointer.kind != NuxPlayerPointerKind::Up as u32
+                && pointer.kind != NuxPlayerPointerKind::Exit as u32
+            {
+                return publish_player_step_failure(
+                    out_result,
+                    NuxStatus::InvalidArgument,
+                    "pointer kind is not an ABI-v3 constant",
+                );
+            }
+        }
+    }
 
     let _occurrence_call = match enter_occurrence(&player.artboard) {
         Ok(guard) => guard,
@@ -5381,11 +5653,15 @@ fn player_operation_body(
             "player render revision exhausted",
         );
     }
+    #[cfg(feature = "legacy-runtime")]
     let live_operation = match live_request.map(live_moves::Request::prepare).transpose() {
         Ok(operation) => operation,
         Err(status) => return publish_player_step_failure(out_result, status, status_code(status)),
     };
+    #[cfg(feature = "legacy-runtime")]
     let advances = live_operation.is_none();
+    #[cfg(not(feature = "legacy-runtime"))]
+    let advances = live_request.is_none();
     if let Err(status) = player.artboard.refresh_renderer_domain_invalidation() {
         player.artboard.poisoned.set(true);
         return publish_player_step_failure(
@@ -5402,6 +5678,7 @@ fn player_operation_body(
             "player render revision overflowed during view-model invalidation",
         );
     }
+    #[cfg(feature = "legacy-runtime")]
     let policy = match player.view_model_catalog.value_policy.try_borrow() {
         Ok(policy) => policy,
         Err(_) => {
@@ -5412,9 +5689,12 @@ fn player_operation_body(
             );
         }
     };
+    #[cfg(feature = "legacy-runtime")]
     let policy = policy.as_ref();
+    #[cfg(feature = "legacy-runtime")]
     let has_value_policy = policy
         .is_some_and(|policy| policy.has_markers() || policy.has_rules() || policy.has_groups());
+    #[cfg(feature = "legacy-runtime")]
     let bound_view_model = match player.artboard.bound_view_model.try_borrow() {
         Ok(bound) => bound.clone(),
         Err(_) => {
@@ -5500,7 +5780,9 @@ fn player_operation_body(
                 events: Vec::new(),
                 host_commands: Vec::new(),
                 host_values: Vec::new(),
+                #[cfg(feature = "legacy-runtime")]
                 view_model_changes: Vec::new(),
+                #[cfg(feature = "legacy-runtime")]
                 rule_reports: Vec::new(),
             },
             HandleKind::PlayerStepResult,
@@ -5517,287 +5799,302 @@ fn player_operation_body(
         let _ = pending.finish();
         return NuxStatus::Ok;
     }
-    let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-        return publish_player_step_failure(
-            out_result,
-            NuxStatus::RuntimeError,
-            "artboard occurrence has no legacy instance",
-        );
-    };
-    let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-        return publish_player_step_failure(
-            out_result,
-            NuxStatus::ReentrantCall,
-            "artboard occurrence is already active",
-        );
-    };
-    let Ok(mut player_instance) = player.instance.try_borrow_mut() else {
-        return publish_player_step_failure(
-            out_result,
-            NuxStatus::ReentrantCall,
-            "player is already active",
-        );
-    };
-
-    let planned_inputs = match &*player_instance {
-        Playback::StateMachine(machine) => match validate_player_inputs(machine, inputs) {
-            Ok(planned) => planned,
-            Err((status, message)) => {
-                return publish_player_step_failure(out_result, status, message);
-            }
-        },
-        Playback::LinearAnimation(_) | Playback::StaticArtboard if !inputs.is_empty() => {
+    #[cfg(feature = "legacy-runtime")]
+    {
+        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
             return publish_player_step_failure(
                 out_result,
-                NuxStatus::NotFound,
-                "named inputs require a state-machine player",
+                NuxStatus::RuntimeError,
+                "artboard occurrence has no legacy instance",
+            );
+        };
+        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+            return publish_player_step_failure(
+                out_result,
+                NuxStatus::ReentrantCall,
+                "artboard occurrence is already active",
+            );
+        };
+        let Ok(mut player_instance) = player.instance.try_borrow_mut() else {
+            return publish_player_step_failure(
+                out_result,
+                NuxStatus::ReentrantCall,
+                "player is already active",
+            );
+        };
+
+        let planned_inputs = match &*player_instance {
+            Playback::StateMachine(machine) => match validate_player_inputs(machine, inputs) {
+                Ok(planned) => planned,
+                Err((status, message)) => {
+                    return publish_player_step_failure(out_result, status, message);
+                }
+            },
+            Playback::LinearAnimation(_) | Playback::StaticArtboard if !inputs.is_empty() => {
+                return publish_player_step_failure(
+                    out_result,
+                    NuxStatus::NotFound,
+                    "named inputs require a state-machine player",
+                );
+            }
+            Playback::LinearAnimation(_) | Playback::StaticArtboard => Vec::new(),
+        };
+        let prepared = Step {
+            inputs: planned_inputs,
+            pointers: prepared_pointers,
+            focus_inputs: prepared_focus_inputs,
+            elapsed_seconds: step.elapsed_seconds,
+        };
+
+        #[cfg(feature = "test-support")]
+        live_timer.mark("frame_scope");
+        let mut subscribed_roots = player
+            .global_view_models
+            .values
+            .borrow()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        // Preserve main's post-advance validation unless the host opted into
+        // a policy or an explicit global override.
+        let can_skip_quiet_graphs = has_value_policy || !subscribed_roots.is_empty();
+        subscribed_roots.extend(bound_view_model.iter().cloned());
+        let binding_revision = player.artboard.view_model_binding_revision.get();
+        let binding = (player.observed_view_model_binding_revision.get() != binding_revision)
+            .then_some(bound_view_model.as_ref())
+            .flatten();
+        #[cfg(feature = "scripting")]
+        let effects = player
+            .artboard
+            .scripted
+            .as_deref()
+            .map(|s| s as &dyn nuxie::page_player::Effects);
+        #[cfg(not(feature = "scripting"))]
+        let effects = None;
+        let mut pending_step = match player.page_player.operation(
+            &mut artboard,
+            &mut player_instance,
+            prepared,
+            live_operation,
+            &subscribed_roots,
+            binding,
+            policy,
+            can_skip_quiet_graphs,
+            effects,
+            |operation| {
+                #[cfg(feature = "scripting")]
+                {
+                    value_rule_script::enter(player, bound_view_model.as_ref(), operation)
+                }
+                #[cfg(not(feature = "scripting"))]
+                {
+                    let _ = operation;
+                }
+            },
+        ) {
+            Ok(pending) => pending,
+            Err(error) => {
+                // A preflight refusal stays usable; the runtime stores terminal
+                // failures on the native occurrence shared by every Rust player.
+                if nuxie::page_player::is_poisoned(&artboard.native_handle()) {
+                    player.artboard.poisoned.set(true);
+                }
+                return publish_player_step_failure(
+                    out_result,
+                    page_status(error.kind),
+                    error.message,
+                );
+            }
+        };
+        if advances {
+            player
+                .observed_view_model_binding_revision
+                .set(binding_revision);
+            player
+                .artboard
+                .scene_step
+                .set(player.artboard.scene_step.get().wrapping_add(1));
+        }
+        let output = pending_step.output.take().expect("pending page output");
+        let keep_going = output.keep_going;
+        let runtime_dirty = output.dirty;
+        let runtime_settled = output.settled;
+        let pointer_results = output
+            .pointers
+            .into_iter()
+            .map(pointer_hit)
+            .collect::<Vec<_>>();
+        let taken_pointers = output.taken_pointers;
+        let swipes = output
+            .swipes
+            .into_iter()
+            .map(OwnedPlayerSwipe::from_report)
+            .collect::<Vec<_>>();
+        let presses = output
+            .presses
+            .into_iter()
+            .map(OwnedPlayerPress::from_report)
+            .collect::<Vec<_>>();
+        let focus_input_results = output.focus;
+        let state_changes = output
+            .states
+            .into_iter()
+            .map(|s| OwnedPlayerStateChange {
+                layer_index: s.layer_index,
+                state_core_type: s.state_core_type,
+                state_global_id: s.state_global_id,
+            })
+            .collect::<Vec<_>>();
+        let events = output.events;
+        #[cfg(feature = "scripting")]
+        let (host_commands, host_values) = flatten_host_commands(output.commands);
+        #[cfg(not(feature = "scripting"))]
+        let (host_commands, host_values) = (Vec::new(), Vec::new());
+        let changed_view_model_owners = output.changed_owners;
+        let view_model_changes = data_binding::own_view_model_changes(
+            data_binding::NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME,
+            step.correlation_id,
+            output.changes,
+        );
+        let rule_reports = output.rule_reports;
+        let bound_view_model_generation_commit = if changed_view_model_owners.is_empty() {
+            None
+        } else {
+            match reserve_view_model_mutation_generation() {
+                Ok(next) => Some(next),
+                Err(status) => {
+                    player.artboard.poisoned.set(true);
+                    return publish_player_step_failure(
+                        out_result,
+                        status,
+                        "bound view-model mutation generation overflowed",
+                    );
+                }
+            }
+        };
+        let Some(owned_result_bytes) = player_step_owned_result_bytes(
+            &pointer_results,
+            &taken_pointers,
+            &swipes,
+            &presses,
+            &focus_input_results,
+            &state_changes,
+            &events,
+            &host_commands,
+            &host_values,
+            &view_model_changes,
+        ) else {
+            player.artboard.poisoned.set(true);
+            return publish_player_step_failure(
+                out_result,
+                NuxStatus::LimitExceeded,
+                "player step result size overflowed its aggregate bound",
+            );
+        };
+        if owned_result_bytes > MAX_PLAYER_STEP_RESULT_BYTES {
+            player.artboard.poisoned.set(true);
+            return publish_player_step_failure(
+                out_result,
+                NuxStatus::LimitExceeded,
+                "player step result exceeds its aggregate owned-byte bound",
             );
         }
-        Playback::LinearAnimation(_) | Playback::StaticArtboard => Vec::new(),
-    };
-    let prepared = Step {
-        inputs: planned_inputs,
-        pointers: prepared_pointers,
-        focus_inputs: prepared_focus_inputs,
-        elapsed_seconds: step.elapsed_seconds,
-    };
-
-    #[cfg(feature = "test-support")]
-    live_timer.mark("frame_scope");
-    let mut subscribed_roots = player
-        .global_view_models
-        .values
-        .borrow()
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    // Preserve main's post-advance validation unless the host opted into
-    // a policy or an explicit global override.
-    let can_skip_quiet_graphs = has_value_policy || !subscribed_roots.is_empty();
-    subscribed_roots.extend(bound_view_model.iter().cloned());
-    let binding_revision = player.artboard.view_model_binding_revision.get();
-    let binding = (player.observed_view_model_binding_revision.get() != binding_revision)
-        .then_some(bound_view_model.as_ref())
-        .flatten();
-    #[cfg(feature = "scripting")]
-    let effects = player
-        .artboard
-        .scripted
-        .as_deref()
-        .map(|s| s as &dyn nuxie::page_player::Effects);
-    #[cfg(not(feature = "scripting"))]
-    let effects = None;
-    let mut pending_step = match player.page_player.operation(
-        &mut artboard,
-        &mut player_instance,
-        prepared,
-        live_operation,
-        &subscribed_roots,
-        binding,
-        policy,
-        can_skip_quiet_graphs,
-        effects,
-        |operation| {
-            #[cfg(feature = "scripting")]
-            {
-                value_rule_script::enter(player, bound_view_model.as_ref(), operation)
+        let render_revision = if runtime_dirty {
+            match player.artboard.next_render_revision() {
+                Ok(revision) => revision,
+                Err(status) => {
+                    player.artboard.poisoned.set(true);
+                    return publish_player_step_failure(
+                        out_result,
+                        status,
+                        "player render revision overflowed",
+                    );
+                }
             }
-            #[cfg(not(feature = "scripting"))]
-            {
-                let _ = operation;
-            }
-        },
-    ) {
-        Ok(pending) => pending,
-        Err(error) => {
-            // A preflight refusal stays usable; the runtime stores terminal
-            // failures on the native occurrence shared by every Rust player.
-            if nuxie::page_player::is_poisoned(&artboard.native_handle()) {
-                player.artboard.poisoned.set(true);
-            }
-            return publish_player_step_failure(out_result, page_status(error.kind), error.message);
-        }
-    };
-    if advances {
-        player
-            .observed_view_model_binding_revision
-            .set(binding_revision);
-        player
-            .artboard
-            .scene_step
-            .set(player.artboard.scene_step.get().wrapping_add(1));
-    }
-    let output = pending_step.output.take().expect("pending page output");
-    let keep_going = output.keep_going;
-    let runtime_dirty = output.dirty;
-    let runtime_settled = output.settled;
-    let pointer_results = output
-        .pointers
-        .into_iter()
-        .map(pointer_hit)
-        .collect::<Vec<_>>();
-    let taken_pointers = output.taken_pointers;
-    let swipes = output
-        .swipes
-        .into_iter()
-        .map(OwnedPlayerSwipe::from_report)
-        .collect::<Vec<_>>();
-    let presses = output
-        .presses
-        .into_iter()
-        .map(OwnedPlayerPress::from_report)
-        .collect::<Vec<_>>();
-    let focus_input_results = output.focus;
-    let state_changes = output
-        .states
-        .into_iter()
-        .map(|s| OwnedPlayerStateChange {
-            layer_index: s.layer_index,
-            state_core_type: s.state_core_type,
-            state_global_id: s.state_global_id,
-        })
-        .collect::<Vec<_>>();
-    let events = output.events;
-    #[cfg(feature = "scripting")]
-    let (host_commands, host_values) = flatten_host_commands(output.commands);
-    #[cfg(not(feature = "scripting"))]
-    let (host_commands, host_values) = (Vec::new(), Vec::new());
-    let changed_view_model_owners = output.changed_owners;
-    let view_model_changes = data_binding::own_view_model_changes(
-        data_binding::NUX_VIEW_MODEL_CHANGE_ORIGIN_RUNTIME,
-        step.correlation_id,
-        output.changes,
-    );
-    let rule_reports = output.rule_reports;
-    let bound_view_model_generation_commit = if changed_view_model_owners.is_empty() {
-        None
-    } else {
-        match reserve_view_model_mutation_generation() {
-            Ok(next) => Some(next),
-            Err(status) => {
-                player.artboard.poisoned.set(true);
-                return publish_player_step_failure(
-                    out_result,
-                    status,
-                    "bound view-model mutation generation overflowed",
-                );
-            }
-        }
-    };
-    let Some(owned_result_bytes) = player_step_owned_result_bytes(
-        &pointer_results,
-        &taken_pointers,
-        &swipes,
-        &presses,
-        &focus_input_results,
-        &state_changes,
-        &events,
-        &host_commands,
-        &host_values,
-        &view_model_changes,
-    ) else {
-        player.artboard.poisoned.set(true);
-        return publish_player_step_failure(
-            out_result,
-            NuxStatus::LimitExceeded,
-            "player step result size overflowed its aggregate bound",
-        );
-    };
-    if owned_result_bytes > MAX_PLAYER_STEP_RESULT_BYTES {
-        player.artboard.poisoned.set(true);
-        return publish_player_step_failure(
-            out_result,
-            NuxStatus::LimitExceeded,
-            "player step result exceeds its aggregate owned-byte bound",
-        );
-    }
-    let render_revision = if runtime_dirty {
-        match player.artboard.next_render_revision() {
-            Ok(revision) => revision,
-            Err(status) => {
-                player.artboard.poisoned.set(true);
-                return publish_player_step_failure(
-                    out_result,
-                    status,
-                    "player render revision overflowed",
-                );
-            }
-        }
-    } else {
-        player.artboard.render_revision.get()
-    };
-    let pending = PendingHandlePublication::new(
-        NuxPlayerStepResult {
-            occurrence: Rc::downgrade(&player.artboard),
-            status: NuxStatus::Ok,
-            code: bounded_diagnostic_bytes(status_code(NuxStatus::Ok)),
-            message: Box::default(),
-            keep_going,
-            scheduling: NuxPlayerSchedulingInfo {
-                dirty: runtime_dirty,
-                settled: false,
-                render_required: render_revision != player.artboard.presented_render_revision.get(),
-                render_revision,
-                ..NuxPlayerSchedulingInfo::default()
+        } else {
+            player.artboard.render_revision.get()
+        };
+        let pending = PendingHandlePublication::new(
+            NuxPlayerStepResult {
+                occurrence: Rc::downgrade(&player.artboard),
+                status: NuxStatus::Ok,
+                code: bounded_diagnostic_bytes(status_code(NuxStatus::Ok)),
+                message: Box::default(),
+                keep_going,
+                scheduling: NuxPlayerSchedulingInfo {
+                    dirty: runtime_dirty,
+                    settled: false,
+                    render_required: render_revision
+                        != player.artboard.presented_render_revision.get(),
+                    render_revision,
+                    ..NuxPlayerSchedulingInfo::default()
+                },
+                pointer_results,
+                taken_pointers,
+                swipes,
+                presses,
+                focus_input_results,
+                state_changes,
+                events,
+                host_commands,
+                host_values,
+                view_model_changes,
+                rule_reports,
             },
-            pointer_results,
-            taken_pointers,
-            swipes,
-            presses,
-            focus_input_results,
-            state_changes,
-            events,
-            host_commands,
-            host_values,
-            view_model_changes,
-            rule_reports,
-        },
-        HandleKind::PlayerStepResult,
-    );
-    #[cfg(test)]
-    if PANIC_BEFORE_STEP_RESULT_REGISTRATION.with(|armed| armed.replace(false)) {
-        panic!("injected panic before player-step result registration");
-    }
-    register_handle(
-        pending.handle,
-        HandleKind::PlayerStepResult,
-        thread::current().id(),
-    );
-    unsafe { *out_result = pending.handle };
-    #[cfg(test)]
-    if PANIC_AFTER_STEP_RESULT_PUBLICATION.with(|armed| armed.replace(false)) {
-        panic!("injected panic after player-step result publication");
-    }
-    pending_step.commit_values();
-    if let Some(next) = bound_view_model_generation_commit {
-        for owner in &changed_view_model_owners {
-            owner.mark_observable_mutation(next);
-        }
-        player
-            .artboard
-            .observed_bound_view_model_generation
-            .set(bound_view_model.as_ref().map_or(
-                0,
-                RuntimeOwnedViewModelHandle::observable_mutation_generation,
-            ));
-        player.global_view_models.observed_generation.set(
-            player
-                .global_view_models
-                .values
-                .borrow()
-                .values()
-                .map(RuntimeOwnedViewModelHandle::observable_mutation_generation)
-                .max()
-                .unwrap_or(0),
+            HandleKind::PlayerStepResult,
         );
+        #[cfg(test)]
+        if PANIC_BEFORE_STEP_RESULT_REGISTRATION.with(|armed| armed.replace(false)) {
+            panic!("injected panic before player-step result registration");
+        }
+        register_handle(
+            pending.handle,
+            HandleKind::PlayerStepResult,
+            thread::current().id(),
+        );
+        unsafe { *out_result = pending.handle };
+        #[cfg(test)]
+        if PANIC_AFTER_STEP_RESULT_PUBLICATION.with(|armed| armed.replace(false)) {
+            panic!("injected panic after player-step result publication");
+        }
+        pending_step.commit_values();
+        if let Some(next) = bound_view_model_generation_commit {
+            for owner in &changed_view_model_owners {
+                owner.mark_observable_mutation(next);
+            }
+            player.artboard.observed_bound_view_model_generation.set(
+                bound_view_model.as_ref().map_or(
+                    0,
+                    RuntimeOwnedViewModelHandle::observable_mutation_generation,
+                ),
+            );
+            player.global_view_models.observed_generation.set(
+                player
+                    .global_view_models
+                    .values
+                    .borrow()
+                    .values()
+                    .map(RuntimeOwnedViewModelHandle::observable_mutation_generation)
+                    .max()
+                    .unwrap_or(0),
+            );
+        }
+        pending_step.commit();
+        unsafe { (*pending.handle).scheduling.settled = runtime_settled };
+        if runtime_dirty {
+            player.artboard.render_revision.set(render_revision);
+        }
+        let _ = pending.finish();
+        NuxStatus::Ok
     }
-    pending_step.commit();
-    unsafe { (*pending.handle).scheduling.settled = runtime_settled };
-    if runtime_dirty {
-        player.artboard.render_revision.set(render_revision);
+    #[cfg(not(feature = "legacy-runtime"))]
+    {
+        publish_player_step_failure(
+            out_result,
+            NuxStatus::RuntimeError,
+            "artboard occurrence has no DOD instance",
+        )
     }
-    let _ = pending.finish();
-    NuxStatus::Ok
 }
 
 /// Apply named input changes, pointers, and focus inputs in that order, then
@@ -5877,9 +6174,15 @@ pub unsafe extern "C" fn nux_player_step_result_info(
             state_change_count: result.state_changes.len(),
             event_count: result.events.len(),
             host_command_count: result.host_commands.len(),
+            #[cfg(feature = "legacy-runtime")]
             view_model_change_count: result.view_model_changes.len(),
+            #[cfg(not(feature = "legacy-runtime"))]
+            view_model_change_count: 0,
             focus_input_result_count: result.focus_input_results.len(),
+            #[cfg(feature = "legacy-runtime")]
             rule_report_count: result.rule_reports.len(),
+            #[cfg(not(feature = "legacy-runtime"))]
+            rule_report_count: 0,
             taken_pointer_count: result.taken_pointers.len(),
             swipe_count: result.swipes.len(),
             press_count: result.presses.len(),
@@ -5957,18 +6260,26 @@ pub unsafe extern "C" fn nux_player_step_result_view_model_change(
         let Some(result) = (unsafe { result.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let Some(change) = result.view_model_changes.get(index) else {
-            return NuxStatus::NotFound;
-        };
-        let view = data_binding::view_model_change_view(change);
-        unsafe {
-            write_caller_struct(
-                out_change,
-                &view,
-                data_binding::NUX_VIEW_MODEL_CHANGE_VIEW_V3_MIN_SIZE,
-            )
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(change) = result.view_model_changes.get(index) else {
+                return NuxStatus::NotFound;
+            };
+            let view = data_binding::view_model_change_view(change);
+            unsafe {
+                write_caller_struct(
+                    out_change,
+                    &view,
+                    data_binding::NUX_VIEW_MODEL_CHANGE_VIEW_V3_MIN_SIZE,
+                )
+            }
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
         }
-        .map_or_else(|status| status, |()| NuxStatus::Ok)
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (result, index, out_change);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -5988,17 +6299,25 @@ pub unsafe extern "C" fn nux_player_step_result_view_model_change_list_item(
         let Some(result) = (unsafe { result.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        let Some(change) = result.view_model_changes.get(change_index) else {
-            return NuxStatus::NotFound;
-        };
-        let RuntimeViewModelChangeValue::List(items) = &change.change.value else {
-            return NuxStatus::InvalidArgument;
-        };
-        let Some(identity) = items.get(item_index) else {
-            return NuxStatus::NotFound;
-        };
-        unsafe { *out_instance_id = *identity };
-        NuxStatus::Ok
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Some(change) = result.view_model_changes.get(change_index) else {
+                return NuxStatus::NotFound;
+            };
+            let RuntimeViewModelChangeValue::List(items) = &change.change.value else {
+                return NuxStatus::InvalidArgument;
+            };
+            let Some(identity) = items.get(item_index) else {
+                return NuxStatus::NotFound;
+            };
+            unsafe { *out_instance_id = *identity };
+            NuxStatus::Ok
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (result, change_index, item_index);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -6042,21 +6361,29 @@ pub unsafe extern "C" fn nux_player_focus_state(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(instance) = player.instance.try_borrow() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let state = match player.page_player.focus_state(&instance) {
-            Ok(Some(state)) => state,
-            Ok(None) => return NuxStatus::NotFound,
-            Err(error) => return page_status(error.kind),
-        };
-        let value = NuxPlayerFocusState {
-            has_focus: u32::from(state.has_focus),
-            expects_keyboard_input: u32::from(state.expects_keyboard_input),
-            ..NuxPlayerFocusState::default()
-        };
-        unsafe { write_caller_struct(out_state, &value, NUX_PLAYER_FOCUS_STATE_MIN_SIZE) }
-            .map_or_else(|status| status, |()| NuxStatus::Ok)
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(instance) = player.instance.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let state = match player.page_player.focus_state(&instance) {
+                Ok(Some(state)) => state,
+                Ok(None) => return NuxStatus::NotFound,
+                Err(error) => return page_status(error.kind),
+            };
+            let value = NuxPlayerFocusState {
+                has_focus: u32::from(state.has_focus),
+                expects_keyboard_input: u32::from(state.expects_keyboard_input),
+                ..NuxPlayerFocusState::default()
+            };
+            unsafe { write_caller_struct(out_state, &value, NUX_PLAYER_FOCUS_STATE_MIN_SIZE) }
+                .map_or_else(|status| status, |()| NuxStatus::Ok)
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = out_state;
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -6087,22 +6414,29 @@ pub unsafe extern "C" fn nux_player_trust_pointer_times(player: *mut NuxPlayer) 
                 _ => NuxStatus::NotFound,
             };
         }
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let Ok(artboard) = artboard_cell.try_borrow() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let Ok(mut instance) = player.instance.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        match player
-            .page_player
-            .set_pointer_scroll_clock(&artboard, &mut instance, true)
+        #[cfg(feature = "legacy-runtime")]
         {
-            Ok(true) => NuxStatus::Ok,
-            Ok(false) => NuxStatus::NotFound,
-            Err(error) => page_status(error.kind),
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(artboard) = artboard_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Ok(mut instance) = player.instance.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            match player
+                .page_player
+                .set_pointer_scroll_clock(&artboard, &mut instance, true)
+            {
+                Ok(true) => NuxStatus::Ok,
+                Ok(false) => NuxStatus::NotFound,
+                Err(error) => page_status(error.kind),
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
         }
     })
 }
@@ -6133,9 +6467,16 @@ pub unsafe extern "C" fn nux_player_set_reduce_motion(player: *mut NuxPlayer, on
             dod.player.set_reduce_motion(on);
             return NuxStatus::Ok;
         }
-        match player.page_player.set_reduce_motion(on) {
-            Ok(()) => NuxStatus::Ok,
-            Err(error) => page_status(error.kind),
+        #[cfg(feature = "legacy-runtime")]
+        {
+            match player.page_player.set_reduce_motion(on) {
+                Ok(()) => NuxStatus::Ok,
+                Err(error) => page_status(error.kind),
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
     })
 }
@@ -6165,9 +6506,16 @@ pub unsafe extern "C" fn nux_player_set_drag_start_distance(
             dod.player.set_drag_start_distance(distance_points);
             return NuxStatus::Ok;
         }
-        match player.page_player.set_drag_start_distance(distance_points) {
-            Ok(()) => NuxStatus::Ok,
-            Err(error) => page_status(error.kind),
+        #[cfg(feature = "legacy-runtime")]
+        {
+            match player.page_player.set_drag_start_distance(distance_points) {
+                Ok(()) => NuxStatus::Ok,
+                Err(error) => page_status(error.kind),
+            }
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
     })
 }
@@ -6820,6 +7168,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_set_bool(
                     .motions
                     .set_motion_bool(motion_id, name, value)
             },
+            #[cfg(feature = "legacy-runtime")]
             |state_machine, index| state_machine.set_bool(index, value),
         )
     })
@@ -6844,6 +7193,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_set_number(
                     .motions
                     .set_motion_number(motion_id, name, value)
             },
+            #[cfg(feature = "legacy-runtime")]
             |state_machine, index| state_machine.set_number(index, value),
         )
     })
@@ -6867,6 +7217,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_fire_trigger(
                     .motions
                     .fire_motion_trigger(motion_id, name)
             },
+            #[cfg(feature = "legacy-runtime")]
             |state_machine, index| state_machine.fire_trigger(index),
         )
     })
@@ -6880,7 +7231,10 @@ fn state_machine_input_by_name(
         u64,
         &str,
     ) -> Result<(), nuxie::engine::SmInputError>,
-    apply_legacy: impl FnOnce(&mut StateMachineInstance, usize) -> bool,
+    #[cfg(feature = "legacy-runtime")] apply_legacy: impl FnOnce(
+        &mut StateMachineInstance,
+        usize,
+    ) -> bool,
 ) -> NuxStatus {
     let _state_machine_call = match enter_handle(state_machine, HandleKind::StateMachine) {
         Ok(guard) => guard,
@@ -6919,6 +7273,7 @@ fn state_machine_input_by_name(
                 .occurrence
                 .commit_runtime_change_or_poison(true)
         }
+        #[cfg(feature = "legacy-runtime")]
         StateMachineBackend::Legacy(machine) => {
             let Some(index) = machine.input_index_named(name) else {
                 return NuxStatus::NotFound;
@@ -6983,40 +7338,48 @@ pub unsafe extern "C" fn nux_state_machine_instance_advance(
             }
             return NuxStatus::Ok;
         }
-        let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
-            Ok(capture) => capture,
-            Err(status) => return status,
-        };
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let StateMachineBackend::Legacy(machine) = &mut *backend else {
-            return NuxStatus::HandleMismatch;
-        };
-        let changed = match artboard.advance_state_machine_instance(machine, elapsed_seconds) {
-            Ok(changed) => changed,
-            Err(_) => return NuxStatus::HandleMismatch,
-        };
-        drop(backend);
-        drop(artboard);
-        let status = commit_legacy_runtime_change_or_poison(
-            &instance.occurrence,
-            changed,
-            view_model_capture,
-        );
-        if status != NuxStatus::Ok {
-            return status;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let view_model_capture =
+                match begin_bound_view_model_change_capture(&instance.occurrence) {
+                    Ok(capture) => capture,
+                    Err(status) => return status,
+                };
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let StateMachineBackend::Legacy(machine) = &mut *backend else {
+                return NuxStatus::HandleMismatch;
+            };
+            let changed = match artboard.advance_state_machine_instance(machine, elapsed_seconds) {
+                Ok(changed) => changed,
+                Err(_) => return NuxStatus::HandleMismatch,
+            };
+            drop(backend);
+            drop(artboard);
+            let status = commit_legacy_runtime_change_or_poison(
+                &instance.occurrence,
+                changed,
+                view_model_capture,
+            );
+            if status != NuxStatus::Ok {
+                return status;
+            }
+            if let Some(out_changed) = unsafe { out_changed.as_mut() } {
+                *out_changed = changed;
+            }
+            NuxStatus::Ok
         }
-        if let Some(out_changed) = unsafe { out_changed.as_mut() } {
-            *out_changed = changed;
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::RuntimeError
         }
-        NuxStatus::Ok
     })
 }
 
@@ -7037,6 +7400,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_down(
             state_machine,
             out_hit,
             |dod| dod.player.scene.pointer_down(x, y).hit.is_some(),
+            #[cfg(feature = "legacy-runtime")]
             |state_machine| state_machine.pointer_down(x, y, DEFAULT_POINTER_ID),
         )
     })
@@ -7059,6 +7423,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_move(
             state_machine,
             out_hit,
             |dod| dod.player.scene.pointer_move(x, y, 0.0).hit.is_some(),
+            #[cfg(feature = "legacy-runtime")]
             |state_machine| state_machine.pointer_move(x, y, 0.0, DEFAULT_POINTER_ID),
         )
     })
@@ -7081,6 +7446,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_up(
             state_machine,
             out_hit,
             |dod| dod.player.scene.pointer_up(x, y).hit.is_some(),
+            #[cfg(feature = "legacy-runtime")]
             |state_machine| state_machine.pointer_up(x, y, DEFAULT_POINTER_ID),
         )
     })
@@ -7091,7 +7457,9 @@ fn state_machine_pointer_event(
     state_machine: *mut NuxStateMachineInstance,
     out_hit: *mut bool,
     dispatch_dod: impl FnOnce(&mut dod_backend::DodOccurrence) -> bool,
-    dispatch: impl FnOnce(&mut StateMachineInstance) -> RuntimeHitResult,
+    #[cfg(feature = "legacy-runtime")] dispatch: impl FnOnce(
+        &mut StateMachineInstance,
+    ) -> RuntimeHitResult,
 ) -> NuxStatus {
     if let Some(out_hit) = unsafe { out_hit.as_mut() } {
         *out_hit = false;
@@ -7132,27 +7500,34 @@ fn state_machine_pointer_event(
         }
         return NuxStatus::Ok;
     }
-    let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
-        Ok(capture) => capture,
-        Err(status) => return status,
-    };
-    let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
-        return NuxStatus::ReentrantCall;
-    };
-    let StateMachineBackend::Legacy(machine) = &mut *backend else {
-        return NuxStatus::HandleMismatch;
-    };
-    let hit = dispatch(machine).is_hit();
-    drop(backend);
-    let status =
-        commit_legacy_runtime_change_or_poison(&instance.occurrence, true, view_model_capture);
-    if status != NuxStatus::Ok {
-        return status;
+    #[cfg(feature = "legacy-runtime")]
+    {
+        let view_model_capture = match begin_bound_view_model_change_capture(&instance.occurrence) {
+            Ok(capture) => capture,
+            Err(status) => return status,
+        };
+        let Ok(mut backend) = state_machine.instance.try_borrow_mut() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let StateMachineBackend::Legacy(machine) = &mut *backend else {
+            return NuxStatus::HandleMismatch;
+        };
+        let hit = dispatch(machine).is_hit();
+        drop(backend);
+        let status =
+            commit_legacy_runtime_change_or_poison(&instance.occurrence, true, view_model_capture);
+        if status != NuxStatus::Ok {
+            return status;
+        }
+        if let Some(out_hit) = unsafe { out_hit.as_mut() } {
+            *out_hit = hit;
+        }
+        NuxStatus::Ok
     }
-    if let Some(out_hit) = unsafe { out_hit.as_mut() } {
-        *out_hit = hit;
+    #[cfg(not(feature = "legacy-runtime"))]
+    {
+        NuxStatus::RuntimeError
     }
-    NuxStatus::Ok
 }
 
 /// Instantiate the artboard's authored default view-model occurrence (mirrors
@@ -7166,11 +7541,24 @@ pub unsafe extern "C" fn nux_view_model_instance_new_default(
     out_view_model: *mut *mut NuxViewModelInstance,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        view_model_instance_new(instance, out_view_model, |file, _schema_index, artboard| {
-            let native = file
-                .with_file(|file| file.create_default_view_model_instance_for_artboard(artboard))?;
-            RuntimeOwnedViewModelInstance::from_native(file, native)
-        })
+        #[cfg(feature = "legacy-runtime")]
+        {
+            view_model_instance_new(instance, out_view_model, |file, _schema_index, artboard| {
+                let native = file.with_file(|file| {
+                    file.create_default_view_model_instance_for_artboard(artboard)
+                })?;
+                RuntimeOwnedViewModelInstance::from_native(file, native)
+            })
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            if out_view_model.is_null() {
+                return NuxStatus::NullArgument;
+            }
+            unsafe { *out_view_model = ptr::null_mut() };
+            let _artboard_call = enter_status_handle!(instance, HandleKind::Artboard);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -7185,12 +7573,26 @@ pub unsafe extern "C" fn nux_view_model_instance_new_instance(
     out_view_model: *mut *mut NuxViewModelInstance,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        view_model_instance_new(instance, out_view_model, |file, schema_index, _artboard| {
-            RuntimeOwnedViewModelInstance::from_instance(file, schema_index, instance_index)
-        })
+        #[cfg(feature = "legacy-runtime")]
+        {
+            view_model_instance_new(instance, out_view_model, |file, schema_index, _artboard| {
+                RuntimeOwnedViewModelInstance::from_instance(file, schema_index, instance_index)
+            })
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = instance_index;
+            if out_view_model.is_null() {
+                return NuxStatus::NullArgument;
+            }
+            unsafe { *out_view_model = ptr::null_mut() };
+            let _artboard_call = enter_status_handle!(instance, HandleKind::Artboard);
+            NuxStatus::NotFound
+        }
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn view_model_instance_new(
     artboard: *const NuxArtboardInstance,
     out_view_model: *mut *mut NuxViewModelInstance,
@@ -7282,13 +7684,22 @@ pub unsafe extern "C" fn nux_view_model_instance_set_number(
     value: f32,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        view_model_set(view_model, name_path, |transaction, view_model, name| {
-            let matches_number = view_model
-                .borrow()
-                .number_value_by_property_name_path(name)
-                .is_some();
-            matches_number.then(|| transaction.set_number(view_model, name, value))
-        })
+        #[cfg(feature = "legacy-runtime")]
+        {
+            view_model_set(view_model, name_path, |transaction, view_model, name| {
+                let matches_number = view_model
+                    .borrow()
+                    .number_value_by_property_name_path(name)
+                    .is_some();
+                matches_number.then(|| transaction.set_number(view_model, name, value))
+            })
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (name_path, value);
+            let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -7302,13 +7713,22 @@ pub unsafe extern "C" fn nux_view_model_instance_set_bool(
     value: bool,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || {
-        view_model_set(view_model, name_path, |transaction, view_model, name| {
-            let matches_boolean = view_model
-                .borrow()
-                .boolean_value_by_property_name_path(name)
-                .is_some();
-            matches_boolean.then(|| transaction.set_boolean(view_model, name, value))
-        })
+        #[cfg(feature = "legacy-runtime")]
+        {
+            view_model_set(view_model, name_path, |transaction, view_model, name| {
+                let matches_boolean = view_model
+                    .borrow()
+                    .boolean_value_by_property_name_path(name)
+                    .is_some();
+                matches_boolean.then(|| transaction.set_boolean(view_model, name, value))
+            })
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (name_path, value);
+            let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
+            NuxStatus::NotFound
+        }
     })
 }
 
@@ -7328,16 +7748,26 @@ pub unsafe extern "C" fn nux_view_model_instance_set_string(
         let Ok(value) = (unsafe { CStr::from_ptr(value) }).to_str() else {
             return NuxStatus::InvalidArgument;
         };
-        view_model_set(view_model, name_path, |transaction, view_model, name| {
-            let matches_string = view_model
-                .borrow()
-                .string_value_by_property_name_path(name)
-                .is_some();
-            matches_string.then(|| transaction.set_string(view_model, name, value.as_bytes()))
-        })
+        #[cfg(feature = "legacy-runtime")]
+        {
+            view_model_set(view_model, name_path, |transaction, view_model, name| {
+                let matches_string = view_model
+                    .borrow()
+                    .string_value_by_property_name_path(name)
+                    .is_some();
+                matches_string.then(|| transaction.set_string(view_model, name, value.as_bytes()))
+            })
+        }
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            let _ = (name_path, value);
+            let _view_model_call = enter_status_handle!(view_model, HandleKind::ViewModel);
+            NuxStatus::NotFound
+        }
     })
 }
 
+#[cfg(feature = "legacy-runtime")]
 fn view_model_set(
     view_model: *mut NuxViewModelInstance,
     name_path: *const c_char,
@@ -7426,40 +7856,48 @@ pub unsafe extern "C" fn nux_artboard_instance_bind_view_model(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let Ok(mut bound_view_model) = instance.occurrence.bound_view_model.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
-            return NuxStatus::RuntimeError;
-        };
-        let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
-            return NuxStatus::ReentrantCall;
-        };
-        if view_model.instance.try_borrow().is_err() {
-            return NuxStatus::ReentrantCall;
+        #[cfg(feature = "legacy-runtime")]
+        {
+            let Ok(mut bound_view_model) = instance.occurrence.bound_view_model.try_borrow_mut()
+            else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Ok(artboard_cell) = instance.occurrence.legacy_instance() else {
+                return NuxStatus::RuntimeError;
+            };
+            let Ok(mut artboard) = artboard_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            if view_model.instance.try_borrow().is_err() {
+                return NuxStatus::ReentrantCall;
+            }
+            let Some(binding_revision) = instance
+                .occurrence
+                .view_model_binding_revision
+                .get()
+                .checked_add(1)
+            else {
+                return NuxStatus::LimitExceeded;
+            };
+            if let Some(policy) = instance.view_model_catalog.value_policy.borrow().as_ref() {
+                policy.invalidate();
+            }
+            artboard.bind_owned_view_model_handle(view_model.instance.clone());
+            *bound_view_model = Some(view_model.instance.clone());
+            instance
+                .occurrence
+                .view_model_binding_revision
+                .set(binding_revision);
+            instance
+                .occurrence
+                .observed_bound_view_model_generation
+                .set(view_model.instance.observable_mutation_generation());
+            instance.occurrence.commit_runtime_change_or_poison(true)
         }
-        let Some(binding_revision) = instance
-            .occurrence
-            .view_model_binding_revision
-            .get()
-            .checked_add(1)
-        else {
-            return NuxStatus::LimitExceeded;
-        };
-        if let Some(policy) = instance.view_model_catalog.value_policy.borrow().as_ref() {
-            policy.invalidate();
+        #[cfg(not(feature = "legacy-runtime"))]
+        {
+            NuxStatus::NotFound
         }
-        artboard.bind_owned_view_model_handle(view_model.instance.clone());
-        *bound_view_model = Some(view_model.instance.clone());
-        instance
-            .occurrence
-            .view_model_binding_revision
-            .set(binding_revision);
-        instance
-            .occurrence
-            .observed_bound_view_model_generation
-            .set(view_model.instance.observable_mutation_generation());
-        instance.occurrence.commit_runtime_change_or_poison(true)
     })
 }
 

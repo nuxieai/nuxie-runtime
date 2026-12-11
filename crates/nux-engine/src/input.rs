@@ -399,6 +399,29 @@ impl InputTable {
         )
     }
 
+    /// Front-to-back reverse paint-order hit-test collecting every drawn node
+    /// whose geometry or layout box contains `(x, y)`, along with its world AABB.
+    pub fn hit_test_all_with_bounds(
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        texts: &TextTable,
+        x: f32,
+        y: f32,
+    ) -> Vec<(NodeIdx, Aabb)> {
+        let mut out = Vec::new();
+        collect_hits_subtree(
+            tree,
+            transforms,
+            layout,
+            texts,
+            NodeIdx::ROOT,
+            Vec2D::new(x, y),
+            &mut out,
+        );
+        out
+    }
+
     /// Handle pointer down at `(x, y)`.
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
@@ -836,6 +859,141 @@ fn hit_test_subtree(
         _ => {}
     }
     None
+}
+
+#[inline]
+fn transform_local_bounds(world: Mat2D, width: f32, height: f32) -> Aabb {
+    let corners = [
+        world * Vec2D::new(0.0, 0.0),
+        world * Vec2D::new(width, 0.0),
+        world * Vec2D::new(0.0, height),
+        world * Vec2D::new(width, height),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for c in corners {
+        min_x = min_x.min(c.x);
+        min_y = min_y.min(c.y);
+        max_x = max_x.max(c.x);
+        max_y = max_y.max(c.y);
+    }
+    Aabb::new(min_x, min_y, max_x, max_y)
+}
+
+fn collect_hits_subtree(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    texts: &TextTable,
+    node: NodeIdx,
+    point: Vec2D,
+    out: &mut Vec<(NodeIdx, Aabb)>,
+) {
+    let flags = tree.flags(node);
+    if flags.intersects(NodeFlags(
+        NodeFlags::ASLEEP.0
+            | NodeFlags::COLLAPSED.0
+            | NodeFlags::HIDDEN_IN_PLACE.0
+            | NodeFlags::LEAVING.0,
+    )) {
+        return;
+    }
+    let ni = node.as_usize();
+    if transforms.opacity.get(ni).copied().unwrap_or(1.0) <= 0.0 {
+        return;
+    }
+
+    let kind = tree.kind(node);
+    if kind == NodeKind::Box {
+        let box_id = BoxId(tree.payload(node));
+        if flags.contains(NodeFlags::CLIPS) || layout.box_clips_overflow(box_id) {
+            let Some(local) = world_to_local(transforms.world(node), point) else {
+                return;
+            };
+            let rect = layout.solved_rect(box_id);
+            let bounds = Aabb::new(0.0, 0.0, rect.width, rect.height);
+            let radii = layout.box_radii(box_id);
+            if !overflow_clip_contains(local, bounds, radii, (true, true)) {
+                return;
+            }
+        }
+    }
+
+    // Visit children in reverse sibling (front-to-back paint) order.
+    let mut child = tree.last_child(node);
+    while child.is_some() {
+        collect_hits_subtree(tree, transforms, layout, texts, child, point, out);
+        child = tree.prev_sibling(child);
+    }
+
+    match kind {
+        NodeKind::Text => {
+            let text_id = TextId(tree.payload(node));
+            let world = transforms.world(node);
+            if let Some(local) = world_to_local(world, point) {
+                let rect = layout.leaf_solved_rect(node);
+                let (w, h) = if rect.width > 0.0 || rect.height > 0.0 {
+                    (rect.width, rect.height)
+                } else if let Some(entry) = texts.text(text_id) {
+                    (entry.width.max(0.0), entry.height.max(0.0))
+                } else {
+                    (0.0, 0.0)
+                };
+                if let Some(run_node) = texts.hit_test_pressable_run(text_id, local) {
+                    out.push((run_node, transform_local_bounds(world, w, h)));
+                }
+                if w > 0.0
+                    && h > 0.0
+                    && local.x >= 0.0
+                    && local.y >= 0.0
+                    && local.x <= w
+                    && local.y <= h
+                {
+                    out.push((node, transform_local_bounds(world, w, h)));
+                }
+            }
+        }
+        NodeKind::Box => {
+            let box_id = BoxId(tree.payload(node));
+            let world = transforms.world(node);
+            if let Some(local) = world_to_local(world, point) {
+                let rect = layout.solved_rect(box_id);
+                if rect.width > 0.0 && rect.height > 0.0 {
+                    let bounds = Aabb::new(0.0, 0.0, rect.width, rect.height);
+                    let radii = layout.box_radii(box_id);
+                    if overflow_clip_contains(local, bounds, radii, (true, true)) {
+                        out.push((node, transform_local_bounds(world, rect.width, rect.height)));
+                    }
+                }
+            }
+        }
+        NodeKind::Image | NodeKind::Video | NodeKind::TextInput | NodeKind::ScriptedLayout => {
+            let world = transforms.world(node);
+            if let Some(local) = world_to_local(world, point) {
+                let rect = layout.leaf_solved_rect(node);
+                let (w, h) = if rect.width > 0.0 || rect.height > 0.0 {
+                    (rect.width, rect.height)
+                } else {
+                    (
+                        transforms.width.get(ni).copied().unwrap_or(0.0),
+                        transforms.height.get(ni).copied().unwrap_or(0.0),
+                    )
+                };
+                if w > 0.0
+                    && h > 0.0
+                    && local.x >= 0.0
+                    && local.y >= 0.0
+                    && local.x <= w
+                    && local.y <= h
+                {
+                    out.push((node, transform_local_bounds(world, w, h)));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[inline]

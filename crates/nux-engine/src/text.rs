@@ -252,6 +252,11 @@ impl TextTable {
     }
 
     #[inline]
+    pub fn run(&self, id: TextRunId) -> Option<&TextRunEntry> {
+        self.runs.get(id.as_usize()).filter(|r| r.alive)
+    }
+
+    #[inline]
     pub fn style_paints(&self, id: TextStyleId) -> &[PaintId] {
         self.style(id).map_or(&[], |s| &s.paints)
     }

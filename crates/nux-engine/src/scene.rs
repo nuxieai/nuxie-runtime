@@ -436,6 +436,69 @@ pub enum DriverPropertyKind {
     Text,
 }
 
+/// Owned runtime property value returned by [`Scene::read_property`] and
+/// [`default_property_value`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum OwnedPropertyValue {
+    Number(f32),
+    Unsigned(u32),
+    Bool(bool),
+    Color(u32),
+    Text(String),
+}
+
+/// Returns the schema-defined default value for `(type_key, property)` matching
+/// `kind` (without constructing a legacy `CoreObject`), falling back to
+/// `LayoutCssStyle` defaults for Nux CSS keys (`>= 60000`).
+pub fn default_property_value(
+    type_key: u16,
+    property: u16,
+    kind: DriverPropertyKind,
+) -> Option<OwnedPropertyValue> {
+    if let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(type_key, property)
+        && let Some(init) = prop.stored_field_initializer()
+    {
+        return match (kind, init) {
+            (DriverPropertyKind::Number, nuxie_schema::StoredFieldInitializer::Double(v)) => {
+                Some(OwnedPropertyValue::Number(v as f32))
+            }
+            (DriverPropertyKind::Unsigned, nuxie_schema::StoredFieldInitializer::Uint(v)) => {
+                Some(OwnedPropertyValue::Unsigned(v as u32))
+            }
+            (DriverPropertyKind::Unsigned, nuxie_schema::StoredFieldInitializer::Int(v)) => {
+                Some(OwnedPropertyValue::Unsigned(v as u32))
+            }
+            (DriverPropertyKind::Bool, nuxie_schema::StoredFieldInitializer::Bool(v)) => {
+                Some(OwnedPropertyValue::Bool(v))
+            }
+            (DriverPropertyKind::Color, nuxie_schema::StoredFieldInitializer::Color(v)) => {
+                Some(OwnedPropertyValue::Color(v as u32))
+            }
+            (DriverPropertyKind::Text, nuxie_schema::StoredFieldInitializer::String(s)) => {
+                Some(OwnedPropertyValue::Text(s.to_owned()))
+            }
+            _ => None,
+        };
+    }
+    if css_keys::owner(property).is_some_and(|(owner, _)| owner == css_keys::LAYOUT_CSS_STYLE) {
+        let def = css_keys::default_value(property);
+        return match kind {
+            DriverPropertyKind::Number => Some(OwnedPropertyValue::Number(def)),
+            DriverPropertyKind::Unsigned => Some(OwnedPropertyValue::Unsigned(def as u32)),
+            DriverPropertyKind::Bool => Some(OwnedPropertyValue::Bool(def != 0.0)),
+            DriverPropertyKind::Color => Some(OwnedPropertyValue::Color(0)),
+            DriverPropertyKind::Text => Some(OwnedPropertyValue::Text(String::new())),
+        };
+    }
+    match kind {
+        DriverPropertyKind::Number => Some(OwnedPropertyValue::Number(0.0)),
+        DriverPropertyKind::Unsigned => Some(OwnedPropertyValue::Unsigned(0)),
+        DriverPropertyKind::Bool => Some(OwnedPropertyValue::Bool(false)),
+        DriverPropertyKind::Color => Some(OwnedPropertyValue::Color(0)),
+        DriverPropertyKind::Text => Some(OwnedPropertyValue::Text(String::new())),
+    }
+}
+
 impl Scene {
     /// Create a new command-tree scene with an empty root artboard (`Loaded(0)`).
     pub fn new() -> Self {
@@ -996,6 +1059,345 @@ impl Scene {
             x,
             y,
         )
+    }
+
+    /// Front-to-back reverse paint-order hit-test returning every drawn node slot
+    /// and its world AABB containing `(x, y)`, respecting ancestor clips.
+    pub fn hit_test_nodes_with_bounds(&self, x: f32, y: f32) -> Vec<(u32, Aabb)> {
+        InputTable::hit_test_all_with_bounds(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &self.texts,
+            x,
+            y,
+        )
+        .into_iter()
+        .map(|(idx, bounds)| (idx.0, bounds))
+        .collect()
+    }
+
+    /// Look up the live slot index (`NodeIdx::0`) for a command-created `cmd_id`.
+    #[inline]
+    pub fn command_slot(&self, cmd_id: CommandId) -> Option<u32> {
+        self.resolve_ref(ObjectRef::Id(cmd_id)).map(|idx| idx.0)
+    }
+
+    /// Whether `slot` corresponds to an alive node in this scene.
+    #[inline]
+    pub fn is_slot_alive(&self, slot: u32) -> bool {
+        self.tree.is_idx_alive(NodeIdx(slot))
+    }
+
+    /// Return the direct parent slot of `slot`, or `None` for root / invalid slots.
+    pub fn node_parent(&self, slot: u32) -> Option<u32> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) || idx == NodeIdx::ROOT {
+            return None;
+        }
+        let parent = self.tree.parent(idx);
+        parent.is_some().then_some(parent.0)
+    }
+
+    /// Return the ordered child slots of `slot`.
+    pub fn node_children(&self, slot: u32) -> Vec<u32> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut child = self.tree.first_child(idx);
+        while child.is_some() {
+            out.push(child.0);
+            child = self.tree.next_sibling(child);
+        }
+        out
+    }
+
+    /// Nearest-first live slot parent chain starting at `slot` up to the root (`0`).
+    pub fn node_ancestry(&self, slot: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cursor = NodeIdx(slot);
+        if !self.tree.is_idx_alive(cursor) {
+            return out;
+        }
+        let mut guard = 0usize;
+        while cursor.is_some() && guard < 1024 {
+            out.push(cursor.0);
+            cursor = self.tree.parent(cursor);
+            guard += 1;
+        }
+        out
+    }
+
+    /// Whether `slot` clips its descendants (layout clip or CSS overflow clip).
+    pub fn node_clips(&self, slot: u32) -> bool {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
+            return false;
+        }
+        if self.tree.flags(idx).contains(NodeFlags::CLIPS) {
+            return true;
+        }
+        if self.tree.kind(idx).is_layout_box() {
+            let box_id = BoxId(self.tree.payload(idx));
+            return self.layout.box_clips_overflow(box_id);
+        }
+        false
+    }
+
+    /// Whether `slot` is live, not sleeping/collapsed/hidden-in-place, and has
+    /// non-zero effective opacity along its ancestor chain.
+    pub fn node_is_drawn(&self, slot: u32) -> bool {
+        let mut cursor = NodeIdx(slot);
+        if !self.tree.is_idx_alive(cursor) {
+            return false;
+        }
+        while cursor.is_some() {
+            let flags = self.tree.flags(cursor);
+            if flags.intersects(NodeFlags(
+                NodeFlags::ASLEEP.0
+                    | NodeFlags::COLLAPSED.0
+                    | NodeFlags::HIDDEN_IN_PLACE.0
+                    | NodeFlags::LEAVING.0,
+            )) {
+                return false;
+            }
+            if self
+                .transforms
+                .opacity
+                .get(cursor.as_usize())
+                .copied()
+                .unwrap_or(1.0)
+                <= 0.0
+            {
+                return false;
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        true
+    }
+
+    /// Laid-out world-space AABB for `slot` (`Box`, `Root`, `Text`, `Image`,
+    /// `Video`, `TextInput`, `ScriptedLayout`).
+    pub fn node_world_bounds(&self, slot: u32) -> Option<Aabb> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
+            return None;
+        }
+        let (w, h) = match self.tree.kind(idx) {
+            NodeKind::Root | NodeKind::Box => {
+                let box_id = BoxId(self.tree.payload(idx));
+                if !self.layout.is_alive(box_id) {
+                    return None;
+                }
+                let r = self.layout.solved_rect(box_id);
+                (r.width, r.height)
+            }
+            NodeKind::Text | NodeKind::Image | NodeKind::Video | NodeKind::ScriptedLayout => {
+                let r = self.layout.leaf_solved_rect(idx);
+                (r.width, r.height)
+            }
+            NodeKind::TextInput => {
+                let r = self.layout.leaf_solved_rect(idx);
+                if r.width > 0.0 || r.height > 0.0 {
+                    (r.width, r.height)
+                } else {
+                    let ni = idx.as_usize();
+                    (
+                        self.transforms.width.get(ni).copied().unwrap_or(0.0),
+                        self.transforms.height.get(ni).copied().unwrap_or(0.0),
+                    )
+                }
+            }
+            _ => return None,
+        };
+        let world = self.transforms.world(idx);
+        let corners = [
+            world * Vec2D::new(0.0, 0.0),
+            world * Vec2D::new(w, 0.0),
+            world * Vec2D::new(0.0, h),
+            world * Vec2D::new(w, h),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in corners {
+            min_x = min_x.min(c.x);
+            min_y = min_y.min(c.y);
+            max_x = max_x.max(c.x);
+            max_y = max_y.max(c.y);
+        }
+        Some(Aabb::new(min_x, min_y, max_x, max_y))
+    }
+
+    /// Re-solve dirty layout and transforms without advancing clocks or animations.
+    pub fn refresh_layout(&mut self) {
+        let layout = self.layout.solve(
+            &mut self.tree,
+            &mut self.transforms,
+            &mut self.texts,
+            &mut self.media,
+            &mut self.videos,
+            &mut self.scripts,
+        );
+        if layout.taffy_ran {
+            let _ = self.scrolls.sync_and_advance(
+                0.0,
+                &mut self.tree,
+                &self.layout,
+                &mut self.transforms,
+            );
+        }
+        let _ = self
+            .transforms
+            .update_dirty(&mut self.tree, &mut self.walk_scratch);
+    }
+
+    /// Read the current live value of `(slot, property)` matching `kind` (used by
+    /// editor live-preview save/restore).
+    pub fn read_property(
+        &self,
+        slot: u32,
+        property: u16,
+        kind: DriverPropertyKind,
+    ) -> Option<OwnedPropertyValue> {
+        let idx = NodeIdx(slot);
+        if !self.tree.is_idx_alive(idx) {
+            return None;
+        }
+        match kind {
+            DriverPropertyKind::Number => {
+                if let Some(v) = self.read_property_number(idx, property) {
+                    return Some(OwnedPropertyValue::Number(v));
+                }
+                match self.tree.kind(idx) {
+                    NodeKind::TextStyle => {
+                        let s = self.texts.style(TextStyleId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::text::PROP_TEXT_STYLE_FONT_SIZE => {
+                                Some(OwnedPropertyValue::Number(s.font_size))
+                            }
+                            crate::text::PROP_TEXT_STYLE_LINE_HEIGHT => {
+                                Some(OwnedPropertyValue::Number(s.line_height))
+                            }
+                            crate::text::PROP_TEXT_STYLE_LETTER_SPACING => {
+                                Some(OwnedPropertyValue::Number(s.letter_spacing))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::Text => {
+                        let t = self.texts.text(TextId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::text::PROP_TEXT_WIDTH => {
+                                Some(OwnedPropertyValue::Number(t.width))
+                            }
+                            crate::text::PROP_TEXT_HEIGHT => {
+                                Some(OwnedPropertyValue::Number(t.height))
+                            }
+                            crate::text::PROP_TEXT_PARAGRAPH_SPACING => {
+                                Some(OwnedPropertyValue::Number(t.paragraph_spacing))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            DriverPropertyKind::Unsigned => {
+                if self.tree.kind(idx) == NodeKind::CssStyle {
+                    let owner_box = BoxId(self.tree.payload(idx));
+                    if let Some(v) = self.layout.read_css_number(owner_box, property) {
+                        return Some(OwnedPropertyValue::Unsigned(v as u32));
+                    }
+                }
+                match self.tree.kind(idx) {
+                    NodeKind::Text => {
+                        let t = self.texts.text(TextId(self.tree.payload(idx)))?;
+                        use nux_kernels::text::text_engine::{
+                            TextAlign, TextOverflow, TextSizing, TextWrap,
+                        };
+                        match property {
+                            crate::text::PROP_TEXT_ALIGN => {
+                                Some(OwnedPropertyValue::Unsigned(match t.align {
+                                    TextAlign::Right => 1,
+                                    TextAlign::Center => 2,
+                                    _ => 0,
+                                }))
+                            }
+                            crate::text::PROP_TEXT_SIZING => {
+                                Some(OwnedPropertyValue::Unsigned(match t.sizing {
+                                    TextSizing::AutoHeight => 1,
+                                    TextSizing::Fixed => 2,
+                                    _ => 0,
+                                }))
+                            }
+                            crate::text::PROP_TEXT_OVERFLOW => {
+                                Some(OwnedPropertyValue::Unsigned(match t.overflow {
+                                    TextOverflow::Hidden => 1,
+                                    TextOverflow::Clipped => 2,
+                                    TextOverflow::Ellipsis => 3,
+                                    TextOverflow::Fit => 4,
+                                    TextOverflow::FitFontSize => 5,
+                                    _ => 0,
+                                }))
+                            }
+                            crate::text::PROP_TEXT_WRAP => {
+                                Some(OwnedPropertyValue::Unsigned(match t.wrap {
+                                    TextWrap::NoWrap => 1,
+                                    _ => 0,
+                                }))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::TextDecoration if property == PROP_TEXT_DECORATION_LINE => self
+                        .texts
+                        .style(TextStyleId(self.tree.payload(idx)))
+                        .map(|s| OwnedPropertyValue::Unsigned(s.decoration_line)),
+                    _ => None,
+                }
+            }
+            DriverPropertyKind::Bool => {
+                if self.tree.kind(idx) == NodeKind::CssStyle {
+                    let owner_box = BoxId(self.tree.payload(idx));
+                    if let Some(v) = self.layout.read_css_number(owner_box, property) {
+                        return Some(OwnedPropertyValue::Bool(v != 0.0));
+                    }
+                }
+                if property == PROP_LAYOUT_CLIP {
+                    return Some(OwnedPropertyValue::Bool(
+                        self.tree.flags(idx).contains(NodeFlags::CLIPS),
+                    ));
+                }
+                match self.tree.kind(idx) {
+                    NodeKind::TextRun if property == crate::text::PROP_TEXT_RUN_PRESSABLE => self
+                        .texts
+                        .run(TextRunId(self.tree.payload(idx)))
+                        .map(|r| OwnedPropertyValue::Bool(r.pressable)),
+                    _ => None,
+                }
+            }
+            DriverPropertyKind::Color => self
+                .read_property_color(idx, property)
+                .map(OwnedPropertyValue::Color),
+            DriverPropertyKind::Text => {
+                if property == crate::script::PROP_COMPONENT_NAME {
+                    return Some(OwnedPropertyValue::Text(
+                        self.node_names.get(&idx).cloned().unwrap_or_default(),
+                    ));
+                }
+                match self.tree.kind(idx) {
+                    NodeKind::TextRun if property == crate::text::PROP_TEXT_RUN_TEXT => self
+                        .texts
+                        .run(TextRunId(self.tree.payload(idx)))
+                        .map(|r| OwnedPropertyValue::Text(r.text.clone())),
+                    _ => None,
+                }
+            }
+        }
     }
 
     /// Dispatch pointer down at `(x, y)`.

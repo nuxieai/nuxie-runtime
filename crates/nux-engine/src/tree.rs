@@ -60,6 +60,7 @@ pub enum NodeKind {
     ScriptedTransition = 47,
     ScriptedInterpolator = 48,
     ScriptInput = 49,
+    TextInputText = 50,
 }
 
 impl NodeKind {
@@ -71,6 +72,7 @@ impl NodeKind {
             nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
             nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
             524 | 525 => return Some(Self::ScrollPhysics),
+            572 => return Some(Self::TextInputText),
             603 => return Some(Self::ScriptedDrawable),
             611 | 621 | 626 | 627 | 631 => return Some(Self::ScriptInput),
             637 => return Some(Self::ScriptedLayout),

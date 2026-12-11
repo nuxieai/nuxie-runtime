@@ -17,6 +17,7 @@ use crate::tree::{NodeFlags, NodeKind, TreeTable};
 pub const TYPE_TEXT_INPUT: u16 = 569;
 
 /// Schema property keys for `TextInput` (569).
+pub const PROP_TEXT_INPUT_ALIGN: u16 = 222;
 pub const PROP_TEXT_INPUT_MAX_CHARS: u16 = 489;
 pub const PROP_TEXT_INPUT_MAX_LINES: u16 = 490;
 pub const PROP_TEXT_INPUT_TEXT: u16 = 817;
@@ -52,6 +53,7 @@ pub struct TextInputEntry {
     pub selection_anchor_byte: usize,
     pub max_characters: u32,
     pub max_lines: u32,
+    pub align_value: u32,
     pub multiline: bool,
     pub obscured: bool,
     pub select_all_on_focus: bool,
@@ -216,6 +218,7 @@ impl InputTable {
                     selection_anchor_byte: 0,
                     max_characters: 0,
                     max_lines: 0,
+                    align_value: 0,
                     multiline: true,
                     obscured: false,
                     select_all_on_focus: false,
@@ -232,6 +235,7 @@ impl InputTable {
                 selection_anchor_byte: 0,
                 max_characters: 0,
                 max_lines: 0,
+                align_value: 0,
                 multiline: true,
                 obscured: false,
                 select_all_on_focus: false,
@@ -295,6 +299,10 @@ impl InputTable {
             }
             (PROP_TEXT_INPUT_MAX_LINES, BorrowedValue::Unsigned(v)) => {
                 entry.max_lines = v;
+                true
+            }
+            (PROP_TEXT_INPUT_ALIGN, BorrowedValue::Unsigned(v)) => {
+                entry.align_value = v;
                 true
             }
             (PROP_TEXT_INPUT_MULTILINE, BorrowedValue::Bool(b)) => {

@@ -296,6 +296,7 @@ pub enum PaintOwner {
     Shape(ShapeId),
     TextStyle(TextStyleId),
     Box(BoxId),
+    Detached,
 }
 
 #[derive(Clone, Debug)]
@@ -1665,6 +1666,9 @@ impl ShapeTable {
                 }
                 NodeKind::Box | NodeKind::Root => {
                     return Some((PaintOwner::Box(BoxId(tree.payload(cursor))), cursor));
+                }
+                NodeKind::TextInputText => {
+                    return Some((PaintOwner::Detached, cursor));
                 }
                 _ => cursor = tree.parent(cursor),
             }

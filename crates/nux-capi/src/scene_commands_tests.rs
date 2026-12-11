@@ -5159,3 +5159,701 @@ fn empty_file_capi_uses_dod_engine_with_zero_mechanical_port_objects() {
         assert_eq!(nux_file_free(file), NuxStatus::Ok);
     }
 }
+
+/// Stage 5c-2 DOD C ABI coverage: `nux_player_island_frames`,
+/// `nux_player_text_field_looks`, `nux_player_scene_text_copy`,
+/// `nux_player_semantic_snapshot` (scroll regions), `nux_player_semantic_node_for_object`,
+/// `nux_player_scroll_region_by`, and `nux_player_reveal_semantic_node` on
+/// `nux_file_new_empty` (`DodFile`, zero `mechanical_port` objects).
+#[test]
+fn empty_file_capi_dod_island_frames_text_fields_and_semantic_scroll_regions() {
+    use crate::island_frames::{NuxIslandClip, NuxIslandFrame, nux_player_island_frames};
+    use crate::semantic_snapshot::{
+        NuxScrollRegionView, NuxSemanticSnapshotInfo, nux_player_enable_semantics,
+        nux_player_reveal_semantic_node, nux_player_scroll_region_by,
+        nux_player_semantic_node_for_object, nux_player_semantic_snapshot,
+        nux_semantic_snapshot_free, nux_semantic_snapshot_info,
+        nux_semantic_snapshot_scroll_region,
+    };
+    use crate::text_fields::{
+        NuxTextFieldLook, NuxTextFieldObjects, nux_player_scene_text_copy, nux_player_text_fields,
+    };
+    use crate::*;
+    use nuxie::page_player::{Command, CommandValue, ObjectRef, command_buffer::encode_commands};
+
+    let css_type = nuxie_runtime::css_layout::keys::LAYOUT_CSS_STYLE;
+    let css_w_kind = nuxie_runtime::css_layout::keys::WIDTH_KIND;
+    let css_w_val = css_w_kind + 1;
+    let css_h_kind = nuxie_runtime::css_layout::keys::HEIGHT_KIND;
+    let css_h_val = css_h_kind + 1;
+    let css_tl_pct = nuxie_runtime::css_layout::keys::RADIUS_TOP_LEFT_PERCENT;
+    let p_solid_color = nuxie_schema::definition_by_name("SolidColor")
+        .expect("SolidColor")
+        .properties
+        .iter()
+        .find(|p| p.name == "colorValue")
+        .expect("SolidColor.colorValue")
+        .key
+        .int;
+    let t_box = nuxie_schema::definition_by_name("LayoutComponent")
+        .expect("LayoutComponent")
+        .type_key
+        .int;
+    let t_text_input = nuxie_schema::definition_by_name("TextInput")
+        .expect("TextInput")
+        .type_key
+        .int;
+    let t_text_style = nuxie_schema::definition_by_name("TextStyle")
+        .expect("TextStyle")
+        .type_key
+        .int;
+    let t_text_input_text = nuxie_schema::definition_by_name("TextInputText")
+        .expect("TextInputText")
+        .type_key
+        .int;
+    let t_fill = nuxie_schema::definition_by_name("Fill")
+        .expect("Fill")
+        .type_key
+        .int;
+    let t_solid = nuxie_schema::definition_by_name("SolidColor")
+        .expect("SolidColor")
+        .type_key
+        .int;
+    let t_text = nuxie_schema::definition_by_name("Text")
+        .expect("Text")
+        .type_key
+        .int;
+    let t_text_run = nuxie_schema::definition_by_name("TextValueRun")
+        .expect("TextValueRun")
+        .type_key
+        .int;
+    let t_sem = nuxie_schema::definition_by_name("SemanticData")
+        .expect("SemanticData")
+        .type_key
+        .int;
+    let t_scroll = nuxie_schema::definition_by_name("ScrollConstraint")
+        .expect("ScrollConstraint")
+        .type_key
+        .int;
+
+    let commands = vec![
+        Command::Create {
+            id: 10,
+            kind: t_box,
+            parent: Some(ObjectRef::Loaded(0)),
+            after: None,
+        },
+        Command::Create {
+            id: 11,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_w_val,
+            value: CommandValue::Number(200.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_h_val,
+            value: CommandValue::Number(100.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: nuxie_runtime::css_layout::keys::OVERFLOW_X,
+            value: CommandValue::Unsigned(3),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: nuxie_runtime::css_layout::keys::OVERFLOW_Y,
+            value: CommandValue::Unsigned(3),
+        },
+        Command::Set {
+            object: ObjectRef::Id(11),
+            property: css_tl_pct,
+            value: CommandValue::Number(10.0),
+        },
+        Command::Create {
+            id: 12,
+            kind: t_scroll,
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(12),
+            property: 722,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Create {
+            id: 20,
+            kind: t_box,
+            parent: Some(ObjectRef::Id(10)),
+            after: None,
+        },
+        Command::Create {
+            id: 21,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_w_val,
+            value: CommandValue::Number(200.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: css_h_val,
+            value: CommandValue::Number(320.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(21),
+            property: nuxie_runtime::css_layout::keys::FLEX_DIRECTION,
+            value: CommandValue::Unsigned(2),
+        },
+        Command::Create {
+            id: 30,
+            kind: t_box,
+            parent: Some(ObjectRef::Id(20)),
+            after: None,
+        },
+        Command::Create {
+            id: 31,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(31),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(31),
+            property: css_w_val,
+            value: CommandValue::Number(180.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(31),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(31),
+            property: css_h_val,
+            value: CommandValue::Number(40.0),
+        },
+        Command::Create {
+            id: 32,
+            kind: t_sem,
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(32),
+            property: 982,
+            value: CommandValue::Unsigned(7),
+        },
+        Command::Set {
+            object: ObjectRef::Id(32),
+            property: 983,
+            value: CommandValue::Text("Email".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(32),
+            property: 1002,
+            value: CommandValue::Bool(true),
+        },
+        Command::Create {
+            id: 40,
+            kind: t_text_input,
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(40),
+            property: 817,
+            value: CommandValue::Text("hello@nuxie.ai".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(40),
+            property: 489,
+            value: CommandValue::Unsigned(64),
+        },
+        Command::Set {
+            object: ObjectRef::Id(40),
+            property: 222,
+            value: CommandValue::Unsigned(2),
+        },
+        Command::Set {
+            object: ObjectRef::Id(40),
+            property: 1095,
+            value: CommandValue::Bool(true),
+        },
+        Command::Create {
+            id: 41,
+            kind: t_text_style,
+            parent: Some(ObjectRef::Id(40)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(41),
+            property: 274,
+            value: CommandValue::Number(17.0),
+        },
+        Command::Create {
+            id: 42,
+            kind: t_text_input_text,
+            parent: Some(ObjectRef::Id(40)),
+            after: None,
+        },
+        Command::Create {
+            id: 43,
+            kind: t_fill,
+            parent: Some(ObjectRef::Id(42)),
+            after: None,
+        },
+        Command::Create {
+            id: 44,
+            kind: t_solid,
+            parent: Some(ObjectRef::Id(43)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(44),
+            property: p_solid_color,
+            value: CommandValue::Color(0xff11_2233),
+        },
+        Command::Create {
+            id: 50,
+            kind: t_text,
+            parent: Some(ObjectRef::Id(30)),
+            after: None,
+        },
+        Command::Create {
+            id: 51,
+            kind: t_text_style,
+            parent: Some(ObjectRef::Id(50)),
+            after: None,
+        },
+        Command::Create {
+            id: 52,
+            kind: t_fill,
+            parent: Some(ObjectRef::Id(51)),
+            after: None,
+        },
+        Command::Create {
+            id: 53,
+            kind: t_solid,
+            parent: Some(ObjectRef::Id(52)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(53),
+            property: p_solid_color,
+            value: CommandValue::Color(0xff88_99aa),
+        },
+        Command::Create {
+            id: 54,
+            kind: t_text_run,
+            parent: Some(ObjectRef::Id(50)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(54),
+            property: 268,
+            value: CommandValue::Text("Enter email".to_owned()),
+        },
+        Command::Set {
+            object: ObjectRef::Id(54),
+            property: 272,
+            value: CommandValue::Id(ObjectRef::Id(51)),
+        },
+        Command::Create {
+            id: 57,
+            kind: t_box,
+            parent: Some(ObjectRef::Id(20)),
+            after: Some(ObjectRef::Id(30)),
+        },
+        Command::Create {
+            id: 58,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(57)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(58),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(58),
+            property: css_w_val,
+            value: CommandValue::Number(180.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(58),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(58),
+            property: css_h_val,
+            value: CommandValue::Number(220.0),
+        },
+        Command::Create {
+            id: 60,
+            kind: t_box,
+            parent: Some(ObjectRef::Id(20)),
+            after: Some(ObjectRef::Id(57)),
+        },
+        Command::Create {
+            id: 61,
+            kind: css_type,
+            parent: Some(ObjectRef::Id(60)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(61),
+            property: css_w_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(61),
+            property: css_w_val,
+            value: CommandValue::Number(180.0),
+        },
+        Command::Set {
+            object: ObjectRef::Id(61),
+            property: css_h_kind,
+            value: CommandValue::Unsigned(1),
+        },
+        Command::Set {
+            object: ObjectRef::Id(61),
+            property: css_h_val,
+            value: CommandValue::Number(40.0),
+        },
+        Command::Create {
+            id: 62,
+            kind: t_sem,
+            parent: Some(ObjectRef::Id(60)),
+            after: None,
+        },
+        Command::Set {
+            object: ObjectRef::Id(62),
+            property: 983,
+            value: CommandValue::Text("Bottom CTA".to_owned()),
+        },
+    ];
+    let nxcb = encode_commands(&commands).expect("encode stage5c2 nxcb");
+
+    fn scene_obj_root() -> NuxSceneObject {
+        NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: 0,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_LOADED,
+            created_id: 0,
+        }
+    }
+    fn scene_obj_id(created_id: u64) -> NuxSceneObject {
+        NuxSceneObject {
+            struct_size: size_of_u32::<NuxSceneObject>(),
+            local_id: 0,
+            path: std::ptr::null(),
+            path_len: 0,
+            row_keys: std::ptr::null(),
+            row_key_count: 0,
+            object_kind: NUX_SCENE_COMMAND_OBJECT_ID,
+            created_id,
+        }
+    }
+
+    struct OneShot {
+        bytes: Option<Vec<u8>>,
+        status: Option<NuxStatus>,
+        refusal: u32,
+        problem: u32,
+        command_index: usize,
+    }
+    unsafe extern "C" fn drive(
+        context: *mut std::ffi::c_void,
+        _round: *const NuxPlayerDriverRound,
+        writer: *mut NuxSceneWriter,
+    ) -> NuxStatus {
+        let state = unsafe { &mut *context.cast::<OneShot>() };
+        if let Some(bytes) = state.bytes.take() {
+            let target = scene_obj_root();
+            let mut out = empty_outcome();
+            let status = unsafe {
+                nux_scene_writer_apply_commands(
+                    writer,
+                    &raw const target,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    &raw mut out,
+                )
+            };
+            state.status = Some(status);
+            state.refusal = out.refusal;
+            state.problem = out.problem;
+            state.command_index = out.command_index;
+        }
+        NuxStatus::Ok
+    }
+
+    let callbacks = NuxRenderCallbacks {
+        struct_size: std::mem::size_of::<NuxRenderCallbacks>() as u32,
+        ..NuxRenderCallbacks::default()
+    };
+    let mut file = std::ptr::null_mut();
+    let mut instance = std::ptr::null_mut();
+    let mut player = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            nux_file_new_empty(200.0, 200.0, &callbacks, &mut file),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_artboard_instance_new(file, 0, &mut instance),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_new_default(instance, &mut player), NuxStatus::Ok);
+        assert_eq!(nux_player_enable_semantics(player), NuxStatus::Ok);
+
+        let mut one_shot = OneShot {
+            bytes: Some(nxcb),
+            status: None,
+            refusal: u32::MAX,
+            problem: 0,
+            command_index: 0,
+        };
+        let drv = NuxPlayerDriver {
+            struct_size: std::mem::size_of::<NuxPlayerDriver>() as u32,
+            context: (&raw mut one_shot).cast(),
+            drive: Some(drive),
+            release: None,
+        };
+        assert_eq!(nux_player_driver_set(player, &drv), NuxStatus::Ok);
+
+        let step_in = NuxPlayerStep {
+            struct_size: std::mem::size_of::<NuxPlayerStep>() as u32,
+            elapsed_seconds: 0.0,
+            ..NuxPlayerStep::default()
+        };
+        let mut step_out = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_step(player, &step_in, &mut step_out),
+            NuxStatus::Ok
+        );
+        assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
+        assert_eq!(
+            one_shot.status,
+            Some(NuxStatus::Ok),
+            "apply_commands failed: refusal={} problem={} cmd_index={}",
+            one_shot.refusal,
+            one_shot.problem,
+            one_shot.command_index
+        );
+        assert_eq!(one_shot.refusal, NUX_SCENE_COMMAND_REFUSAL_NONE);
+
+        let obj30 = scene_obj_id(30);
+        let mut frame = NuxIslandFrame {
+            struct_size: std::mem::size_of::<NuxIslandFrame>() as u32,
+            ..NuxIslandFrame::default()
+        };
+        let mut clips = [NuxIslandClip {
+            struct_size: std::mem::size_of::<NuxIslandClip>() as u32,
+            ..NuxIslandClip::default()
+        }; 4];
+        let mut clip_total = 0usize;
+        assert_eq!(
+            nux_player_island_frames(
+                player,
+                step_out,
+                &obj30,
+                1,
+                &mut frame,
+                clips.as_mut_ptr(),
+                clips.len(),
+                &mut clip_total,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(frame.visible, 1);
+        assert_eq!(frame.placeable, 1);
+        assert!((frame.frame_max_x - 180.0).abs() < 0.01);
+        assert!((frame.frame_max_y - 40.0).abs() < 0.01);
+        assert_eq!(clip_total, 1);
+        assert_eq!(clips[0].bounded_x, 1);
+        assert_eq!(clips[0].bounded_y, 1);
+        assert!(clips[0].radii[0] > 0.0, "expected non-zero TL radius");
+
+        let obj40 = scene_obj_id(40);
+        let obj50 = scene_obj_id(50);
+        let req = NuxTextFieldObjects {
+            struct_size: std::mem::size_of::<NuxTextFieldObjects>() as u32,
+            field: obj40,
+            has_placeholder: 1,
+            placeholder: obj50,
+        };
+        let mut look = NuxTextFieldLook {
+            struct_size: std::mem::size_of::<NuxTextFieldLook>() as u32,
+            ..NuxTextFieldLook::default()
+        };
+        assert_eq!(
+            nux_player_text_fields(player, step_out, &req, 1, &mut look),
+            NuxStatus::Ok
+        );
+        assert!((look.font_size - 17.0).abs() < 0.01);
+        assert_eq!(look.color, 0xff11_2233);
+        assert_eq!(look.has_placeholder, 1);
+        assert_eq!(look.placeholder_color, 0xff88_99aa);
+        assert_eq!(look.align, 2);
+        assert_eq!(look.obscured, 1);
+        assert_eq!(look.max_characters, 64);
+        assert_eq!(look.disabled, 1);
+        assert_eq!(look.value_length, "hello@nuxie.ai".len());
+        assert_eq!(look.placeholder_length, "Enter email".len());
+
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        assert_eq!(
+            nux_player_scene_text_copy(
+                player,
+                step_out,
+                &obj40,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(&buf[..len], b"hello@nuxie.ai");
+        assert_eq!(
+            nux_player_scene_text_copy(
+                player,
+                step_out,
+                &obj50,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut len,
+            ),
+            NuxStatus::Ok
+        );
+        assert_eq!(&buf[..len], b"Enter email");
+
+        let mut sched1 = NuxPlayerSchedulingInfo::default();
+        assert_eq!(
+            nux_player_step_result_scheduling(step_out, &mut sched1),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_acknowledge_presented(player, sched1.render_revision),
+            NuxStatus::Ok
+        );
+        let mut snapshot = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_semantic_snapshot(player, &mut snapshot),
+            NuxStatus::Ok
+        );
+        let mut sinfo = NuxSemanticSnapshotInfo {
+            struct_size: std::mem::size_of::<NuxSemanticSnapshotInfo>() as u32,
+            ..NuxSemanticSnapshotInfo::default()
+        };
+        assert_eq!(
+            nux_semantic_snapshot_info(snapshot, &mut sinfo),
+            NuxStatus::Ok
+        );
+        assert_eq!(sinfo.node_count, 2);
+        assert_eq!(sinfo.scroll_region_count, 1);
+
+        let mut region = NuxScrollRegionView {
+            struct_size: std::mem::size_of::<NuxScrollRegionView>() as u32,
+            ..NuxScrollRegionView::default()
+        };
+        assert_eq!(
+            nux_semantic_snapshot_scroll_region(snapshot, 0, &mut region),
+            NuxStatus::Ok
+        );
+        assert!(region.range_y > 100.0);
+        assert_ne!(
+            region.can_scroll & (1 << 1),
+            0,
+            "scroller should scroll down"
+        );
+
+        let obj60 = scene_obj_id(60);
+        let mut node60_id = 0u32;
+        assert_eq!(
+            nux_player_semantic_node_for_object(player, snapshot, &obj60, &mut node60_id),
+            NuxStatus::Ok
+        );
+        assert_ne!(node60_id, 0);
+
+        let mut moved = false;
+        assert_eq!(
+            nux_player_reveal_semantic_node(player, snapshot, node60_id, &mut moved),
+            NuxStatus::Ok
+        );
+        assert!(moved, "off-screen semantic node 60 must scroll into view");
+        assert_eq!(nux_semantic_snapshot_free(snapshot), NuxStatus::Ok);
+
+        let mut step2 = std::ptr::null_mut();
+        assert_eq!(nux_player_step(player, &step_in, &mut step2), NuxStatus::Ok);
+        let mut sched2 = NuxPlayerSchedulingInfo::default();
+        assert_eq!(
+            nux_player_step_result_scheduling(step2, &mut sched2),
+            NuxStatus::Ok
+        );
+        assert_eq!(
+            nux_player_acknowledge_presented(player, sched2.render_revision),
+            NuxStatus::Ok
+        );
+        let mut snapshot2 = std::ptr::null_mut();
+        assert_eq!(
+            nux_player_semantic_snapshot(player, &mut snapshot2),
+            NuxStatus::Ok
+        );
+        let mut moved2 = false;
+        assert_eq!(
+            nux_player_scroll_region_by(player, snapshot2, 0, 0.0, 50.0, &mut moved2),
+            NuxStatus::Ok
+        );
+        assert!(
+            moved2,
+            "scroll_region_by upward delta must move scrolled region"
+        );
+
+        assert_eq!(nux_semantic_snapshot_free(snapshot2), NuxStatus::Ok);
+        assert_eq!(nux_player_step_result_free(step2), NuxStatus::Ok);
+        assert_eq!(nux_player_step_result_free(step_out), NuxStatus::Ok);
+        assert_eq!(nux_player_free(player), NuxStatus::Ok);
+        assert_eq!(nux_artboard_instance_free(instance), NuxStatus::Ok);
+        assert_eq!(nux_file_free(file), NuxStatus::Ok);
+    }
+}

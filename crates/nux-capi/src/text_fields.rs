@@ -296,50 +296,108 @@ pub unsafe extern "C" fn nux_player_text_fields(
                 Err(status) => return status,
             }
         }
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let artboard = artboard_cell.borrow();
         let mut looks = Vec::with_capacity(count);
-        for (field, placeholder) in &objects {
-            let look = match text_field_look(&artboard, field, placeholder.as_ref()) {
-                Ok(look) => look,
-                Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,
-                Err(
-                    TextFieldReadError::NotATextInput
-                    | TextFieldReadError::NotAText
-                    | TextFieldReadError::NotText,
-                ) => return NuxStatus::InvalidArgument,
+        if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
             };
-            if ![
-                look.font_size,
-                look.weight.unwrap_or(0.0),
-                look.letter_spacing,
-            ]
-            .iter()
-            .all(|number| number.is_finite())
-            {
-                return NuxStatus::RuntimeError;
+            for (field, placeholder) in &objects {
+                let Some(field_ref) = super::dod_backend::scene_object_to_engine_ref(field) else {
+                    return NuxStatus::NotFound;
+                };
+                let ph_ref = match placeholder.as_ref() {
+                    None => None,
+                    Some(ph) => match super::dod_backend::scene_object_to_engine_ref(ph) {
+                        Some(r) => Some(r),
+                        None => return NuxStatus::NotFound,
+                    },
+                };
+                let look = match dod.player.scene.text_field_look(field_ref, ph_ref) {
+                    Ok(look) => look,
+                    Err(nuxie::engine::EngineTextFieldError::NotFound) => {
+                        return NuxStatus::NotFound;
+                    }
+                    Err(
+                        nuxie::engine::EngineTextFieldError::NotATextInput
+                        | nuxie::engine::EngineTextFieldError::NotAText
+                        | nuxie::engine::EngineTextFieldError::NotText,
+                    ) => return NuxStatus::InvalidArgument,
+                };
+                if ![
+                    look.font_size,
+                    look.weight.unwrap_or(0.0),
+                    look.letter_spacing,
+                ]
+                .iter()
+                .all(|number| number.is_finite())
+                {
+                    return NuxStatus::RuntimeError;
+                }
+                looks.push(NuxTextFieldLook {
+                    struct_size: std::mem::size_of::<NuxTextFieldLook>() as u32,
+                    render_revision: step.scheduling.render_revision,
+                    font_asset: look.font_asset.unwrap_or(u32::MAX),
+                    font_from_host: u32::from(look.font_from_host),
+                    font_size: look.font_size,
+                    has_weight: u32::from(look.weight.is_some()),
+                    weight: look.weight.unwrap_or(0.0),
+                    letter_spacing: look.letter_spacing,
+                    color: look.color,
+                    has_placeholder: u32::from(look.placeholder_color.is_some()),
+                    placeholder_color: look.placeholder_color.unwrap_or(0),
+                    align: look.align,
+                    obscured: u32::from(look.obscured),
+                    max_characters: look.max_characters,
+                    disabled: u32::from(look.disabled),
+                    value_length: look.value_len,
+                    placeholder_length: look.placeholder_len,
+                });
             }
-            looks.push(NuxTextFieldLook {
-                struct_size: std::mem::size_of::<NuxTextFieldLook>() as u32,
-                render_revision: step.scheduling.render_revision,
-                font_asset: look.font_asset.unwrap_or(u32::MAX),
-                font_from_host: u32::from(look.font_from_host),
-                font_size: look.font_size,
-                has_weight: u32::from(look.weight.is_some()),
-                weight: look.weight.unwrap_or(0.0),
-                letter_spacing: look.letter_spacing,
-                color: look.color,
-                has_placeholder: u32::from(look.placeholder_color.is_some()),
-                placeholder_color: look.placeholder_color.unwrap_or(0),
-                align: look.align,
-                obscured: u32::from(look.obscured),
-                max_characters: look.max_characters,
-                disabled: u32::from(look.disabled),
-                value_length: look.value_len,
-                placeholder_length: look.placeholder_len,
-            });
+        } else {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let artboard = artboard_cell.borrow();
+            for (field, placeholder) in &objects {
+                let look = match text_field_look(&artboard, field, placeholder.as_ref()) {
+                    Ok(look) => look,
+                    Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,
+                    Err(
+                        TextFieldReadError::NotATextInput
+                        | TextFieldReadError::NotAText
+                        | TextFieldReadError::NotText,
+                    ) => return NuxStatus::InvalidArgument,
+                };
+                if ![
+                    look.font_size,
+                    look.weight.unwrap_or(0.0),
+                    look.letter_spacing,
+                ]
+                .iter()
+                .all(|number| number.is_finite())
+                {
+                    return NuxStatus::RuntimeError;
+                }
+                looks.push(NuxTextFieldLook {
+                    struct_size: std::mem::size_of::<NuxTextFieldLook>() as u32,
+                    render_revision: step.scheduling.render_revision,
+                    font_asset: look.font_asset.unwrap_or(u32::MAX),
+                    font_from_host: u32::from(look.font_from_host),
+                    font_size: look.font_size,
+                    has_weight: u32::from(look.weight.is_some()),
+                    weight: look.weight.unwrap_or(0.0),
+                    letter_spacing: look.letter_spacing,
+                    color: look.color,
+                    has_placeholder: u32::from(look.placeholder_color.is_some()),
+                    placeholder_color: look.placeholder_color.unwrap_or(0),
+                    align: look.align,
+                    obscured: u32::from(look.obscured),
+                    max_characters: look.max_characters,
+                    disabled: u32::from(look.disabled),
+                    value_length: look.value_len,
+                    placeholder_length: look.placeholder_len,
+                });
+            }
         }
         // Every element's size was checked above, so no write is refused.
         for (index, look) in looks.iter().enumerate() {
@@ -407,14 +465,28 @@ pub unsafe extern "C" fn nux_player_scene_text_copy(
             Ok(object) => object,
             Err(status) => return status,
         };
-        let Ok(artboard_cell) = player.artboard.legacy_instance() else {
-            return NuxStatus::NotFound;
-        };
-        let artboard = artboard_cell.borrow();
-        let text = match scene_text(&artboard, &object) {
-            Ok(text) => text,
-            Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,
-            Err(_) => return NuxStatus::InvalidArgument,
+        let text = if let Some(dod_cell) = player.artboard.dod.as_ref() {
+            let Ok(dod) = dod_cell.try_borrow() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(obj_ref) = super::dod_backend::scene_object_to_engine_ref(&object) else {
+                return NuxStatus::NotFound;
+            };
+            match dod.player.scene.scene_text(obj_ref) {
+                Ok(text) => text,
+                Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+                Err(_) => return NuxStatus::InvalidArgument,
+            }
+        } else {
+            let Ok(artboard_cell) = player.artboard.legacy_instance() else {
+                return NuxStatus::NotFound;
+            };
+            let artboard = artboard_cell.borrow();
+            match scene_text(&artboard, &object) {
+                Ok(text) => text,
+                Err(TextFieldReadError::NotFound) => return NuxStatus::NotFound,
+                Err(_) => return NuxStatus::InvalidArgument,
+            }
         };
         if text.len() > NUX_PLAYER_SCENE_TEXT_MAX {
             return NuxStatus::LimitExceeded;

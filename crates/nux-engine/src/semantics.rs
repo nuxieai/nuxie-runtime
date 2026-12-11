@@ -45,11 +45,13 @@ pub const PROP_SEMANTIC_IS_OBSCURED: u16 = 1008;
 pub const PROP_SEMANTIC_IS_MULTILINE: u16 = 1009;
 
 pub const TRAIT_BIT_FOCUSABLE: u32 = 1 << 6;
+pub const STATE_BIT_DISABLED: u32 = 1 << 6;
 pub const STATE_BIT_FOCUSED: u32 = 1 << 7;
 pub const STATE_BIT_HIDDEN: u32 = 1 << 8;
 
 pub struct SemanticEntry {
     pub alive: bool,
+    pub semantic_id: u32,
     pub node: NodeIdx,
     pub owner_node: NodeIdx,
     pub role: u32,
@@ -64,6 +66,9 @@ pub struct SemanticEntry {
 /// Immutable snapshot entry emitted for platform accessibility bridges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticNodeSnapshot {
+    pub semantic_id: u32,
+    pub parent_id: u32,
+    pub sibling_index: u32,
     pub node: NodeIdx,
     pub role: u32,
     pub label: String,
@@ -81,6 +86,8 @@ pub struct SemanticsTable {
     entries: Vec<SemanticEntry>,
     free_list: Vec<SemanticId>,
     owner_to_semantic: HashMap<NodeIdx, SemanticId>,
+    id_to_semantic: HashMap<u32, SemanticId>,
+    next_semantic_id: u32,
 }
 
 impl SemanticsTable {
@@ -89,6 +96,8 @@ impl SemanticsTable {
             entries: Vec::new(),
             free_list: Vec::new(),
             owner_to_semantic: HashMap::new(),
+            id_to_semantic: HashMap::new(),
+            next_semantic_id: 1,
         }
     }
 
@@ -103,16 +112,44 @@ impl SemanticsTable {
     }
 
     #[inline]
+    pub fn semantic_id_for_owner(&self, owner: NodeIdx) -> Option<u32> {
+        let &sem_id = self.owner_to_semantic.get(&owner)?;
+        self.entry(sem_id).map(|e| e.semantic_id)
+    }
+
+    #[inline]
+    pub fn entry_by_semantic_id(&self, semantic_id: u32) -> Option<&SemanticEntry> {
+        let &sem_id = self.id_to_semantic.get(&semantic_id)?;
+        self.entry(sem_id)
+    }
+
+    /// Whether the nearest `SemanticData` on `start` or an ancestor is disabled.
+    pub fn nearest_disabled(&self, tree: &TreeTable, mut cursor: NodeIdx) -> bool {
+        while cursor.is_some() {
+            if let Some(&sem_id) = self.owner_to_semantic.get(&cursor)
+                && let Some(e) = self.entry(sem_id)
+            {
+                return (e.state_flags & STATE_BIT_DISABLED) != 0;
+            }
+            cursor = tree.parent(cursor);
+        }
+        false
+    }
+
+    #[inline]
     pub fn is_focusable(&self, id: SemanticId) -> bool {
         self.entry(id)
             .is_some_and(|e| (e.trait_flags & TRAIT_BIT_FOCUSABLE) != 0)
     }
 
     pub fn alloc_semantic(&mut self, node: NodeIdx, owner_node: NodeIdx) -> SemanticId {
+        let semantic_id = self.next_semantic_id;
+        self.next_semantic_id = self.next_semantic_id.saturating_add(1).max(1);
         let id = if let Some(reused) = self.free_list.pop() {
             if let Some(e) = self.entries.get_mut(reused.as_usize()) {
                 *e = SemanticEntry {
                     alive: true,
+                    semantic_id,
                     node,
                     owner_node,
                     role: 0,
@@ -129,6 +166,7 @@ impl SemanticsTable {
             let id = SemanticId(self.entries.len() as u32);
             self.entries.push(SemanticEntry {
                 alive: true,
+                semantic_id,
                 node,
                 owner_node,
                 role: 0,
@@ -142,6 +180,7 @@ impl SemanticsTable {
             id
         };
         self.owner_to_semantic.insert(owner_node, id);
+        self.id_to_semantic.insert(semantic_id, id);
         id
     }
 
@@ -151,6 +190,7 @@ impl SemanticsTable {
         {
             e.alive = false;
             self.owner_to_semantic.remove(&e.owner_node);
+            self.id_to_semantic.remove(&e.semantic_id);
             e.label.clear();
             e.value.clear();
             e.hint.clear();
@@ -215,10 +255,21 @@ impl SemanticsTable {
         input: &InputTable,
     ) -> Vec<SemanticNodeSnapshot> {
         let mut out = Vec::new();
-        self.collect_preorder(tree, transforms, layout, input, NodeIdx::ROOT, &mut out);
+        let mut root_sibling = 0u32;
+        self.collect_preorder(
+            tree,
+            transforms,
+            layout,
+            input,
+            NodeIdx::ROOT,
+            0,
+            &mut root_sibling,
+            &mut out,
+        );
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_preorder(
         &self,
         tree: &TreeTable,
@@ -226,6 +277,8 @@ impl SemanticsTable {
         layout: &LayoutTable,
         input: &InputTable,
         node: NodeIdx,
+        parent_semantic_id: u32,
+        sibling_counter: &mut u32,
         out: &mut Vec<SemanticNodeSnapshot>,
     ) {
         let flags = tree.flags(node);
@@ -237,6 +290,8 @@ impl SemanticsTable {
         )) {
             return;
         }
+        let mut child_parent_id = parent_semantic_id;
+        let mut child_sibling_counter = 0u32;
         if let Some(&sem_id) = self.owner_to_semantic.get(&node)
             && let Some(e) = self.entry(sem_id)
         {
@@ -262,7 +317,12 @@ impl SemanticsTable {
             if focused {
                 state_flags |= STATE_BIT_FOCUSED;
             }
+            let sib_idx = *sibling_counter;
+            *sibling_counter = sibling_counter.saturating_add(1);
             out.push(SemanticNodeSnapshot {
+                semantic_id: e.semantic_id,
+                parent_id: parent_semantic_id,
+                sibling_index: sib_idx,
                 node,
                 role: e.role,
                 label: e.label.clone(),
@@ -274,10 +334,25 @@ impl SemanticsTable {
                 bounds,
                 focused,
             });
+            child_parent_id = e.semantic_id;
         }
         let mut child = tree.first_child(node);
         while child.is_some() {
-            self.collect_preorder(tree, transforms, layout, input, child, out);
+            let counter = if child_parent_id == parent_semantic_id {
+                &mut *sibling_counter
+            } else {
+                &mut child_sibling_counter
+            };
+            self.collect_preorder(
+                tree,
+                transforms,
+                layout,
+                input,
+                child,
+                child_parent_id,
+                counter,
+                out,
+            );
             child = tree.next_sibling(child);
         }
     }

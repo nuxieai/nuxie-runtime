@@ -56,8 +56,9 @@ pub use rig::{
     WeightEntry, deform_point_with_matrices,
 };
 pub use scene::{
-    AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, FrameDrawStats, PressReport,
-    Scene, StepReport,
+    AdvanceStats, ApplyError, BatchError, BatchProblem, BatchReceipt, EngineClipLayer,
+    EngineIslandError, EngineIslandFrame, EngineScrollRegion, EngineTextFieldError,
+    EngineTextFieldLook, FrameDrawStats, PressReport, Scene, StepReport,
 };
 pub use script::{
     DEFAULT_SCRIPT_STEP_BUDGET, ExternalScriptBackend, ExternalScriptInstance, ScriptAdvanceStats,

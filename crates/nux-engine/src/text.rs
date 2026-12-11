@@ -1608,6 +1608,44 @@ impl TextTable {
         }
         None
     }
+
+    /// Read a variable-font axis value (e.g. `wght` = `u32::from_be_bytes(*b"wght")`) on `id`.
+    pub fn style_axis_value(&self, id: TextStyleId, tag: u32) -> Option<f32> {
+        let style = self.style(id)?;
+        style.axes.iter().find_map(|&axis_id| {
+            let axis = self.axes.get(axis_id as usize).filter(|a| a.alive)?;
+            (axis.tag == tag).then_some(axis.value)
+        })
+    }
+
+    /// Whether a font asset with `asset_id` is currently registered in this table.
+    #[inline]
+    pub fn has_font_asset(&self, asset_id: u32) -> bool {
+        self.fonts.contains_key(&asset_id)
+    }
+
+    /// Concatenated text across all live runs of `TextId` in run order.
+    pub fn settled_text(&self, id: TextId) -> String {
+        let Some(text) = self.text(id) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        for &run_id in &text.runs {
+            if let Some(run) = self.runs.get(run_id.as_usize()).filter(|r| r.alive) {
+                out.push_str(&run.text);
+            }
+        }
+        out
+    }
+
+    /// First live run's `TextStyleId` on `id`, if any.
+    pub fn first_run_style(&self, id: TextId) -> Option<TextStyleId> {
+        let text = self.text(id)?;
+        text.runs.iter().find_map(|&run_id| {
+            let run = self.runs.get(run_id.as_usize()).filter(|r| r.alive)?;
+            (run.style_id != TextStyleId::NONE).then_some(run.style_id)
+        })
+    }
 }
 
 impl Default for TextTable {

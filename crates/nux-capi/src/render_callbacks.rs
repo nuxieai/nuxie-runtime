@@ -160,6 +160,7 @@ impl NuxRenderCallbacks {
     /// address per occurrence, while a scripted File needs one stable Factory
     /// identity. `user_data` is part of the resource domain because callback
     /// handles are opaque to Rust and may be namespaced by that context.
+    #[allow(dead_code)]
     pub(crate) fn same_resource_domain(&self, other: &Self) -> bool {
         macro_rules! same_callbacks {
             ($($field:ident),+ $(,)?) => {

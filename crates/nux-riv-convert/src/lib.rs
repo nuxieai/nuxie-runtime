@@ -17,7 +17,7 @@ use nux_engine::motion::{MotionPart, PROP_KEYED_OBJECT_ID};
 use nux_engine::nxcb::NxcbBuilder;
 use nux_engine::player::{EngineArtboardDef, EngineFile, EngineMotionMeta};
 use nux_engine::scene::{
-    PROP_LAYOUT_HEIGHT, PROP_LAYOUT_WIDTH, PROP_PARENT_ID, TYPE_LAYOUT_COMPONENT,
+    PROP_LAYOUT_CLIP, PROP_LAYOUT_HEIGHT, PROP_LAYOUT_WIDTH, PROP_PARENT_ID, TYPE_LAYOUT_COMPONENT,
 };
 use nux_engine::video::VideoAssetEntry;
 use nux_engine::{CommandId, ObjectRef};
@@ -397,6 +397,11 @@ fn convert_artboard(
                 height,
             );
     }
+    // Rive `Artboard` defaults to `clip = true` (property key 196).
+    let artboard_clips = artboard.bool_property("clip").unwrap_or(true);
+    if artboard_clips {
+        builder.set_bool(ObjectRef::Id(wrapper_id), PROP_LAYOUT_CLIP, true);
+    }
 
     // Classify every artboard-local object (`slots[1..]`).
     let mut component_children: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -700,6 +705,28 @@ fn convert_artboard(
                 }
             }
         }
+    }
+
+    if animations.is_empty() && state_machines.is_empty() {
+        // Mirror upstream `Artboard::initialize` (artboard.cpp): an artboard with
+        // no authored animations or state machines synthesizes a default empty
+        // "Auto Generated State Machine".
+        const TYPE_STATE_MACHINE: u16 = 53;
+        const PROP_ANIMATION_NAME: u16 = 55;
+        let sm_cmd = alloc_id();
+        builder
+            .create(sm_cmd, TYPE_STATE_MACHINE, None, None)
+            .set_text(
+                ObjectRef::Id(sm_cmd),
+                PROP_ANIMATION_NAME,
+                "Auto Generated State Machine",
+            );
+        state_machines.push(ConvertedMotion {
+            name: "Auto Generated State Machine".to_string(),
+            kind: MotionKind::StateMachine,
+            definition_id: sm_cmd,
+            targets: Vec::new(),
+        });
     }
 
     for anim in &mut animations {

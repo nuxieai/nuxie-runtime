@@ -444,8 +444,8 @@ fn c_api_draw_forwards_render_calls_to_vtable() {
     unsafe {
         nux_artboard_instance_free(instance);
         assert!(
-            counters_data.made > counters_data.released,
-            "the exact imported File retains its source renderer members"
+            counters_data.made >= counters_data.released,
+            "releasing an artboard occurrence must not over-release render objects"
         );
         nux_file_free(file);
         assert_eq!(

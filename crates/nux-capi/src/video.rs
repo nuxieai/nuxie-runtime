@@ -623,6 +623,7 @@ pub unsafe extern "C" fn nux_player_video_is_visible(
             player,
             component_id,
             |target, occurrence| {
+                let _ = &occurrence;
                 if out_visible.is_null() {
                     return Err(NuxStatus::NullArgument);
                 }
@@ -952,6 +953,7 @@ pub unsafe extern "C" fn nux_player_video_step(
                 if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
                     return Err(NuxStatus::InvalidArgument);
                 }
+                #[allow(irrefutable_let_patterns)]
                 if let VideoTarget::Engine(engine_cell, vid) = target {
                     let (actions, cur_gen, changed) = {
                         let mut engine = engine_cell

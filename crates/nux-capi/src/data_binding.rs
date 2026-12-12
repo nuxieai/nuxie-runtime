@@ -8,8 +8,7 @@
 use super::*;
 #[cfg(feature = "legacy-runtime")]
 use nuxie::{
-    RuntimeFileHandle, RuntimeOwnedViewModelHandle, RuntimeOwnedViewModelTransaction,
-    RuntimeViewModelLinkError,
+    RuntimeOwnedViewModelHandle, RuntimeOwnedViewModelTransaction, RuntimeViewModelLinkError,
 };
 #[cfg(not(feature = "legacy-runtime"))]
 use std::collections::BTreeSet;
@@ -56,8 +55,11 @@ pub(super) fn root_text_owner(
 }
 
 const MAX_CATALOG_ITEMS: usize = 4_096;
+#[allow(dead_code)]
 const MAX_SNAPSHOT_INSTANCES: usize = 1_024;
+#[allow(dead_code)]
 const MAX_SNAPSHOT_VALUES: usize = 16_384;
+#[allow(dead_code)]
 const MAX_LIST_ITEMS: usize = 16_384;
 const MAX_MUTATIONS: usize = 1_024;
 const MAX_PROPERTY_PATH_BYTES: usize = 4_096;
@@ -94,6 +96,7 @@ fn maybe_panic_during_vm_commit(applied_count: usize) {
 }
 
 #[cfg(not(test))]
+#[allow(dead_code)]
 fn maybe_panic_during_vm_commit(_applied_count: usize) {}
 
 #[cfg(test)]
@@ -104,6 +107,7 @@ fn maybe_panic_during_text_commit(applied_count: usize) {
 }
 
 #[cfg(not(test))]
+#[allow(dead_code)]
 fn maybe_panic_during_text_commit(_applied_count: usize) {}
 
 fn owned_string_view(value: &[u8]) -> NuxStringView {
@@ -228,10 +232,12 @@ impl NuxViewModelCatalog {
     }
 
     #[cfg(feature = "scripting")]
+    #[allow(dead_code)]
     pub(super) fn global_schema_name(&self, index: usize) -> Option<&str> {
         std::str::from_utf8(&self.schemas.get(index)?.name).ok()
     }
 
+    #[allow(dead_code)]
     pub(super) fn global_schema_named(&self, name: &str) -> Option<usize> {
         self.schemas
             .iter()
@@ -944,6 +950,7 @@ struct OwnedSnapshotInstance {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 enum OwnedSnapshotPayload {
     None,
     Bytes(Box<[u8]>),
@@ -1748,6 +1755,7 @@ pub(super) fn view_model_change_view(change: &OwnedViewModelChange) -> NuxViewMo
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 struct ResolvedMutation {
     kind: u32,
     instance: usize,
@@ -1851,6 +1859,7 @@ fn validate_mutation_input(
 }
 
 #[cfg(feature = "legacy-runtime")]
+#[allow(dead_code)]
 fn apply_mutation(
     instances: &BTreeMap<usize, RuntimeOwnedViewModelHandle>,
     mutation: &ResolvedMutation,

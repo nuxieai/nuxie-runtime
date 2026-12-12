@@ -97,9 +97,7 @@ pub const PROP_MOD_RANGE_CLAMP: u16 = 333;
 pub const PROP_MOD_RANGE_STRENGTH: u16 = 334;
 pub const PROP_MOD_RANGE_MODIFY_TO: u16 = 336;
 
-const MOD_FLAG_ORIGIN: u32 = 1 << 0;
 const MOD_FLAG_TRANSLATION: u32 = 1 << 2;
-const MOD_FLAG_ROTATION: u32 = 1 << 3;
 const MOD_FLAG_SCALE: u32 = 1 << 4;
 const MOD_FLAG_OPACITY: u32 = 1 << 5;
 const MOD_FLAG_INVERT_OPACITY: u32 = 1 << 6;

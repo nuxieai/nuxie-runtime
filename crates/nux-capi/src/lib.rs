@@ -91,17 +91,25 @@ pub use render_callbacks::{
     NUX_RENDER_CALLBACKS_V3_MIN_SIZE, NuxImageSampler, NuxRawPathView, NuxRenderCallbacks,
 };
 
+#[cfg(any(
+    feature = "legacy-runtime",
+    feature = "scripting",
+    all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
+    feature = "android-vulkan"
+))]
+use nuxie::Factory;
 #[cfg(test)]
 use nuxie::RuntimeOwnedViewModelGraphTransaction;
+#[cfg(all(test, feature = "legacy-runtime"))]
+use nuxie::StateMachineReportedEvent;
 use nuxie::runtime::input::focusable::{Key, KeyModifiers};
 #[cfg(feature = "legacy-runtime")]
 use nuxie::{
     ArtboardInstance, RuntimeFileHandle, RuntimeHitResult, RuntimeOwnedViewModelHandle,
     RuntimeOwnedViewModelInstance, RuntimeOwnedViewModelTransaction, RuntimeViewModelChange,
     RuntimeViewModelChangeCapture, RuntimeViewModelChangeValue, StateMachineInstance,
-    StateMachineReportedEvent,
 };
-use nuxie::{Factory, FileImportLimits, PersistentFactory};
+use nuxie::{FileImportLimits, PersistentFactory};
 #[cfg(feature = "scripting")]
 use nuxie::{
     HostCommand, HostCommandImportConfig, HostCommandLimits, HostValue, ScriptExecutionCapability,
@@ -261,6 +269,7 @@ pub enum NuxStatus {
 pub(crate) struct LegacyFileSlot(Option<RuntimeFileHandle>);
 
 #[cfg(not(feature = "legacy-runtime"))]
+#[allow(dead_code)]
 pub(crate) struct LegacyFileSlot(Option<()>);
 
 #[cfg(all(test, feature = "legacy-runtime"))]
@@ -273,6 +282,7 @@ impl std::ops::Deref for LegacyFileSlot {
 }
 
 pub struct NuxFile {
+    #[allow(dead_code)]
     file: LegacyFileSlot,
     engine: Option<engine_backend::EngineFileBackend>,
     metadata: FileMetadataCatalog,
@@ -280,6 +290,7 @@ pub struct NuxFile {
     #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
     scripted: Option<Rc<nuxie::ScriptedFile>>,
     #[cfg(feature = "scripting")]
+    #[allow(dead_code)]
     pending_native_shader_payloads: HashMap<u32, Arc<[u8]>>,
     owner_thread: ThreadId,
     data_binding_provenance: Arc<()>,
@@ -385,6 +396,7 @@ impl FileMetadataCatalog {
             .map_err(str::to_owned)
     }
 
+    #[allow(dead_code)]
     fn assets_only_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         Ok(Self {
             artboards: Vec::new(),
@@ -433,6 +445,7 @@ impl FileMetadataCatalog {
 pub(crate) struct LegacyInstanceSlot(Option<RefCell<ArtboardInstance>>);
 
 #[cfg(not(feature = "legacy-runtime"))]
+#[allow(dead_code)]
 pub(crate) struct LegacyInstanceSlot(Option<()>);
 
 #[cfg(feature = "legacy-runtime")]
@@ -461,6 +474,7 @@ struct ArtboardOccurrence {
     #[cfg(feature = "legacy-runtime")]
     video_occurrences: RefCell<video::VideoOccurrences>,
     scene_step: Cell<u64>,
+    #[allow(dead_code)]
     instance: LegacyInstanceSlot,
     engine: Option<RefCell<engine_backend::EngineOccurrence>>,
     #[cfg(all(feature = "scripting", feature = "legacy-runtime"))]
@@ -469,9 +483,11 @@ struct ArtboardOccurrence {
     bound_view_model: RefCell<Option<RuntimeOwnedViewModelHandle>>,
     /// Explicit host binding operations, not mutations of the bound model.
     view_model_binding_revision: Cell<u64>,
+    #[allow(dead_code)]
     observed_bound_view_model_generation: Cell<u64>,
     #[cfg(feature = "legacy-runtime")]
     host_global_view_models: RefCell<Vec<std::rc::Weak<player_globals::GlobalViewModels>>>,
+    #[allow(dead_code)]
     has_script_assets: bool,
     #[cfg(any(
         all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")),
@@ -747,6 +763,7 @@ fn file_has_script_assets(file: &RuntimeFileHandle) -> bool {
 enum RendererDomainBinding {
     Callbacks {
         table: Arc<NuxRenderCallbacks>,
+        #[allow(dead_code)]
         factory: PersistentFactory<CallbackFactory>,
     },
     #[cfg(all(feature = "apple-metal", any(target_os = "ios", target_os = "macos")))]
@@ -895,11 +912,14 @@ pub struct NuxPlayer {
     page_player: nuxie::page_player::PagePlayer,
     #[cfg(feature = "legacy-runtime")]
     instance: RefCell<Playback>,
+    #[allow(dead_code)]
     observed_view_model_binding_revision: Cell<u64>,
     artboard: Rc<ArtboardOccurrence>,
     owner_thread: ThreadId,
     provenance: Arc<()>,
+    #[allow(dead_code)]
     file_provenance: Arc<()>,
+    #[allow(dead_code)]
     view_model_catalog: Arc<NuxViewModelCatalog>,
     selection_index: usize,
     selection_name: Box<[u8]>,
@@ -930,14 +950,17 @@ pub struct NuxViewModelInstance {
     instance: RuntimeOwnedViewModelHandle,
     #[cfg(feature = "legacy-runtime")]
     file: RuntimeFileHandle,
+    #[allow(dead_code)]
     view_model_catalog: Arc<NuxViewModelCatalog>,
     schema_index: usize,
     identity: u64,
+    #[allow(dead_code)]
     owner_thread: ThreadId,
     file_provenance: Arc<()>,
     /// Legacy occurrence lineage. Generic file-level instances leave this
     /// empty and may bind to any compatible occurrence from the same file.
     binding_provenance: Option<Arc<()>>,
+    #[allow(dead_code)]
     provenance: Arc<()>,
 }
 
@@ -2298,6 +2321,7 @@ pub unsafe extern "C" fn nux_capi_runtime_info(out_info: *mut NuxRuntimeInfo) ->
 }
 
 /// Pointer id reported to the runtime for the single-pointer C surface.
+#[cfg(feature = "legacy-runtime")]
 const DEFAULT_POINTER_ID: i32 = 0;
 
 fn import_callback_file(
@@ -3398,6 +3422,7 @@ unsafe fn read_host_command_import_config(
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct PreparedHostCommandImport {
     module_name: String,
     max_script_memory_bytes: usize,
@@ -3426,6 +3451,7 @@ pub(crate) fn test_file_import_calls() -> usize {
     TEST_FILE_IMPORT_CALLS.with(Cell::get)
 }
 
+#[allow(dead_code)]
 fn record_file_import_call() {
     #[cfg(test)]
     TEST_FILE_IMPORT_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
@@ -3504,6 +3530,7 @@ pub(crate) unsafe fn prepare_optional_host_command_import(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum NativeShaderImportAuthority {
     Denied,
     #[cfg(any(feature = "apple-authored-msl", feature = "android-authored-wgsl"))]
@@ -3523,7 +3550,7 @@ pub(crate) fn import_file_with_prepared_host_commands(
     factory: &mut dyn Factory,
     loader: Option<nuxie::FileAssetLoaderRef>,
     prepared: Option<PreparedHostCommandImport>,
-    native_shader_authority: NativeShaderImportAuthority,
+    #[allow(unused_variables)] native_shader_authority: NativeShaderImportAuthority,
     program_adapter: Option<Arc<dyn nuxie::ScriptProgramAdapter>>,
     limits: FileImportLimits,
 ) -> Result<ImportedRuntimeFile, String> {
@@ -4988,8 +5015,11 @@ pub const NUX_PLAYER_STEP_MAX_FOCUS_INPUTS: usize = 4 * 1024;
 pub const NUX_PLAYER_STEP_MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL: usize = 4 * 1024 * 1024;
 pub const NUX_PLAYER_STEP_MAX_INPUT_NAME_BYTES: usize = 4 * 1024;
+#[allow(dead_code)]
 const MAX_PLAYER_STEP_INPUT_NAME_BYTES_TOTAL: usize = 4 * 1024 * 1024;
+#[allow(dead_code)]
 const MAX_PLAYER_STEP_STATE_CHANGES: usize = 4 * 1024;
+#[allow(dead_code)]
 const MAX_PLAYER_STEP_RESULT_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -5722,7 +5752,13 @@ fn player_operation_body(
                 "artboard occurrence is already active",
             );
         };
-        let converted = match engine_backend::run_engine_step(&mut engine, &step) {
+        let player_kind = player.engine_kind.unwrap_or(NuxPlayerKind::StaticArtboard);
+        let converted = match engine_backend::run_engine_step(
+            &mut engine,
+            player_kind,
+            player.engine_motion_id,
+            &step,
+        ) {
             Ok(converted) => converted,
             Err(status) => {
                 if status == NuxStatus::RuntimeError {
@@ -5754,8 +5790,9 @@ fn player_operation_body(
         } else {
             player.artboard.render_revision.get()
         };
-        let keep_going = converted.out.owes_time;
-        let settled = !keep_going;
+        let is_static = player.engine_kind == Some(NuxPlayerKind::StaticArtboard);
+        let keep_going = is_static || converted.out.owes_time;
+        let settled = !converted.out.owes_time;
         let pending = PendingHandlePublication::new(
             NuxPlayerStepResult {
                 occurrence: Rc::downgrade(&player.artboard),
@@ -7411,7 +7448,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_down(
             instance,
             state_machine,
             out_hit,
-            |engine| engine.player.scene.pointer_down(x, y).hit.is_some(),
+            |engine| engine.player.scene.pointer_down(x, y).is_interactive_hit(),
             #[cfg(feature = "legacy-runtime")]
             |state_machine| state_machine.pointer_down(x, y, DEFAULT_POINTER_ID),
         )
@@ -7434,7 +7471,13 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_move(
             instance,
             state_machine,
             out_hit,
-            |engine| engine.player.scene.pointer_move(x, y, 0.0).hit.is_some(),
+            |engine| {
+                engine
+                    .player
+                    .scene
+                    .pointer_move(x, y, 0.0)
+                    .is_interactive_hit()
+            },
             #[cfg(feature = "legacy-runtime")]
             |state_machine| state_machine.pointer_move(x, y, 0.0, DEFAULT_POINTER_ID),
         )
@@ -7457,7 +7500,7 @@ pub unsafe extern "C" fn nux_state_machine_instance_pointer_up(
             instance,
             state_machine,
             out_hit,
-            |engine| engine.player.scene.pointer_up(x, y).hit.is_some(),
+            |engine| engine.player.scene.pointer_up(x, y).is_interactive_hit(),
             #[cfg(feature = "legacy-runtime")]
             |state_machine| state_machine.pointer_up(x, y, DEFAULT_POINTER_ID),
         )

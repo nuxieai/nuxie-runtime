@@ -1076,7 +1076,7 @@ where
             let pending = PendingHandlePublication::new(
                 NuxFile {
                     file: super::LegacyFileSlot(Some(imported.file)),
-                    dod: None,
+                    engine: None,
                     metadata,
                     view_model_catalog,
                     #[cfg(feature = "scripting")]
@@ -1100,8 +1100,11 @@ where
         {
             let _ = (host_commands, native_shader_authority, program_adapter);
             let import_factory: Box<dyn Factory> = Box::new(factory.clone());
-            let (dod_file, converted) =
-                match super::dod_backend::DodFile::from_riv_bytes(bytes, import_factory) {
+            let (engine_file, converted) =
+                match super::engine_backend::EngineFileBackend::from_riv_bytes(
+                    bytes,
+                    import_factory,
+                ) {
                     Ok(result) => result,
                     Err(error) => {
                         publish_result(out_result, NuxStatus::ImportError, error);
@@ -1112,9 +1115,9 @@ where
                 for ext in &assets.external {
                     let res = match ext.kind {
                         NUX_ASSET_KIND_FONT => {
-                            dod_file.register_font(&ext.name, &ext.bytes).map(|_| ())
+                            engine_file.register_font(&ext.name, &ext.bytes).map(|_| ())
                         }
-                        NUX_ASSET_KIND_IMAGE => dod_file
+                        NUX_ASSET_KIND_IMAGE => engine_file
                             .register_image(&ext.name, &ext.bytes, 0.0, 0.0)
                             .map(|_| ()),
                         _ => Ok(()),
@@ -1159,7 +1162,7 @@ where
             let pending = PendingHandlePublication::new(
                 NuxFile {
                     file: super::LegacyFileSlot(None),
-                    dod: Some(dod_file),
+                    engine: Some(engine_file),
                     metadata: super::FileMetadataCatalog { artboards, assets },
                     view_model_catalog,
                     #[cfg(feature = "scripting")]

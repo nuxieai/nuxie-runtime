@@ -767,8 +767,13 @@ end
 
         let initialized = {
             let ab = unsafe { &*artboard };
-            if let Some(dod) = ab.occurrence.dod.as_ref() {
-                dod.borrow().player.scene.scripts.has_initialized_script()
+            if let Some(engine) = ab.occurrence.engine.as_ref() {
+                engine
+                    .borrow()
+                    .player
+                    .scene
+                    .scripts
+                    .has_initialized_script()
             } else {
                 let instance = ab.occurrence.instance.borrow();
                 (0..instance.object_count())

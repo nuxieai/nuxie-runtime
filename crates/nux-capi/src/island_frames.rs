@@ -253,15 +253,16 @@ pub unsafe extern "C" fn nux_player_island_frames(
         };
         let mut frames = Vec::with_capacity(count);
         let mut layers = Vec::new();
-        if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(dod) = dod_cell.try_borrow() else {
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(engine) = engine_cell.try_borrow() else {
                 return NuxStatus::ReentrantCall;
             };
             for object in &objects {
-                let Some(obj_ref) = super::dod_backend::scene_object_to_engine_ref(object) else {
+                let Some(obj_ref) = super::engine_backend::scene_object_to_engine_ref(object)
+                else {
                     return NuxStatus::NotFound;
                 };
-                let island = match dod.player.scene.island_frame(obj_ref) {
+                let island = match engine.player.scene.island_frame(obj_ref) {
                     Ok(island) => island,
                     Err(nuxie::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
                     Err(nuxie::engine::EngineIslandError::NotABox) => {

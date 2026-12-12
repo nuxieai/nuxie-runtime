@@ -133,11 +133,11 @@ pub unsafe extern "C" fn nux_player_video_reclaim_decoder(
                     return Err(NuxStatus::InvalidArgument);
                 }
                 let generation = match target {
-                    video::VideoTarget::Dod(dod_cell, id) => {
-                        let mut dod = dod_cell
+                    video::VideoTarget::Engine(engine_cell, id) => {
+                        let mut engine = engine_cell
                             .try_borrow_mut()
                             .map_err(|_| NuxStatus::ReentrantCall)?;
-                        let entry = dod
+                        let entry = engine
                             .player
                             .scene
                             .videos

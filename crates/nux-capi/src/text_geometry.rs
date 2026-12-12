@@ -125,7 +125,7 @@ pub unsafe extern "C" fn nux_player_text_input_content_offset_set(
         if validity == NuxStatus::Ok
             && !player.is_null()
             && !snapshot.is_null()
-            && unsafe { (&*player).artboard.dod.is_some() }
+            && unsafe { (&*player).artboard.engine.is_some() }
         {
             if name.len > 4096 {
                 return NuxStatus::LimitExceeded;
@@ -142,13 +142,13 @@ pub unsafe extern "C" fn nux_player_text_input_content_offset_set(
                 Ok(guard) => guard,
                 Err(status) => return status,
             };
-            let Some(dod_cell) = player.artboard.dod.as_ref() else {
+            let Some(engine_cell) = player.artboard.engine.as_ref() else {
                 return NuxStatus::NotFound;
             };
-            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
                 return NuxStatus::ReentrantCall;
             };
-            return match dod
+            return match engine
                 .player
                 .scene
                 .set_text_input_content_offset(node_id, &name, offset_x, offset_y)
@@ -274,7 +274,7 @@ pub unsafe extern "C" fn nux_player_text_input_geometry(
     out_geometry: *mut NuxTextInputGeometry,
 ) -> NuxStatus {
     ffi_guard(NuxStatus::RuntimeError, || unsafe {
-        if !player.is_null() && !snapshot.is_null() && (&*player).artboard.dod.is_some() {
+        if !player.is_null() && !snapshot.is_null() && (&*player).artboard.engine.is_some() {
             let validity =
                 semantic_snapshot::nux_player_validate_semantic_snapshot(player, snapshot);
             if validity != NuxStatus::Ok {
@@ -295,13 +295,13 @@ pub unsafe extern "C" fn nux_player_text_input_geometry(
                 Ok(guard) => guard,
                 Err(status) => return status,
             };
-            let Some(dod_cell) = player.artboard.dod.as_ref() else {
+            let Some(engine_cell) = player.artboard.engine.as_ref() else {
                 return NuxStatus::NotFound;
             };
-            let Ok(dod) = dod_cell.try_borrow() else {
+            let Ok(engine) = engine_cell.try_borrow() else {
                 return NuxStatus::ReentrantCall;
             };
-            let geom = match dod.player.scene.text_input_geometry(node_id, &name) {
+            let geom = match engine.player.scene.text_input_geometry(node_id, &name) {
                 Ok(g) => g,
                 Err(nuxie::engine::EngineTextGeometryError::NotFound) => {
                     return NuxStatus::NotFound;
@@ -548,11 +548,11 @@ pub unsafe extern "C" fn nux_player_text_run_geometry(
             Ok(_) => return NuxStatus::InvalidArgument,
             Err(status) => return status,
         };
-        if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(dod) = dod_cell.try_borrow() else {
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(engine) = engine_cell.try_borrow() else {
                 return NuxStatus::ReentrantCall;
             };
-            let geom = match dod.player.scene.text_run_geometry(&name) {
+            let geom = match engine.player.scene.text_run_geometry(&name) {
                 Ok(g) => g,
                 Err(nuxie::engine::EngineTextGeometryError::NotFound) => {
                     return NuxStatus::NotFound;

@@ -5118,7 +5118,7 @@ fn surface_flight_commands_round_trip_and_apply_through_c_api() {
 }
 
 #[test]
-fn empty_file_capi_uses_dod_engine_with_zero_mechanical_port_objects() {
+fn empty_file_capi_uses_engine_with_zero_mechanical_port_objects() {
     use crate::*;
 
     let callbacks = NuxRenderCallbacks::default();
@@ -5131,7 +5131,10 @@ fn empty_file_capi_uses_dod_engine_with_zero_mechanical_port_objects() {
             NuxStatus::Ok
         );
         let file_ref = &*file;
-        assert!(file_ref.dod.is_some(), "empty file must use DOD backend");
+        assert!(
+            file_ref.engine.is_some(),
+            "empty file must use nux-engine backend"
+        );
         assert!(
             file_ref.legacy_file().is_err(),
             "empty file must allocate zero mechanical_port File handles"
@@ -5142,8 +5145,8 @@ fn empty_file_capi_uses_dod_engine_with_zero_mechanical_port_objects() {
         );
         let inst_ref = &*instance;
         assert!(
-            inst_ref.occurrence.dod.is_some(),
-            "empty artboard occurrence must use DOD backend"
+            inst_ref.occurrence.engine.is_some(),
+            "empty artboard occurrence must use nux-engine backend"
         );
         assert!(
             inst_ref.occurrence.legacy_instance().is_err(),
@@ -5160,13 +5163,13 @@ fn empty_file_capi_uses_dod_engine_with_zero_mechanical_port_objects() {
     }
 }
 
-/// Stage 5c-2 DOD C ABI coverage: `nux_player_island_frames`,
+/// Stage 5c-2 nux-engine C ABI coverage: `nux_player_island_frames`,
 /// `nux_player_text_field_looks`, `nux_player_scene_text_copy`,
 /// `nux_player_semantic_snapshot` (scroll regions), `nux_player_semantic_node_for_object`,
 /// `nux_player_scroll_region_by`, and `nux_player_reveal_semantic_node` on
-/// `nux_file_new_empty` (`DodFile`, zero `mechanical_port` objects).
+/// `nux_file_new_empty` (`EngineFileBackend`, zero `mechanical_port` objects).
 #[test]
-fn empty_file_capi_dod_island_frames_text_fields_and_semantic_scroll_regions() {
+fn empty_file_capi_engine_island_frames_text_fields_and_semantic_scroll_regions() {
     use crate::island_frames::{NuxIslandClip, NuxIslandFrame, nux_player_island_frames};
     use crate::semantic_snapshot::{
         NuxScrollRegionView, NuxSemanticSnapshotInfo, nux_player_enable_semantics,
@@ -5859,7 +5862,7 @@ fn empty_file_capi_dod_island_frames_text_fields_and_semantic_scroll_regions() {
 }
 
 #[test]
-fn empty_file_capi_dod_video_semantic_actions_and_text_geometry() {
+fn empty_file_capi_engine_video_semantic_actions_and_text_geometry() {
     use crate::semantic_snapshot::{
         NuxSemanticNodeView, NuxSemanticSnapshotInfo, nux_player_enable_semantics,
         nux_player_queue_semantic_action, nux_player_semantic_node_for_text_run,
@@ -6244,7 +6247,7 @@ fn empty_file_capi_dod_video_semantic_actions_and_text_geometry() {
         assert_eq!(nux_player_driver_clear(player), NuxStatus::Ok);
         assert_eq!(one_shot.status, Some(NuxStatus::Ok));
 
-        // 1. Video lifecycle over DOD backend.
+        // 1. Video lifecycle over nux-engine backend.
         let mut visited: Vec<(usize, String, u32)> = Vec::new();
         assert_eq!(
             nux_player_visit_videos(player, Some(visit_video_cb), (&raw mut visited).cast()),

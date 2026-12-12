@@ -1,6 +1,6 @@
 //! Host-facing session and player facade (`EngineFile` & `EnginePlayer`).
 //!
-//! Bridges `nux-engine`'s flat DOD [`Scene`] to embedding hosts (`nux-capi`,
+//! Bridges `nux-engine`'s flat [`Scene`] to embedding hosts (`nux-capi`,
 //! native SDKs, Editor / WASM) with zero `mechanical_port` dependency:
 //! - [`EngineFile`] owns named & indexed assets (fonts, images, videos, scripts)
 //!   and artboard definitions (either empty CSS-mode surfaces or `.riv` artboards
@@ -361,7 +361,7 @@ impl EngineAssetStore {
     }
 }
 
-/// DOD runtime file owning artboard definitions and named/indexed assets.
+/// Command-tree runtime file owning artboard definitions and named/indexed assets.
 #[derive(Clone)]
 pub struct EngineFile {
     artboards: Rc<RefCell<Vec<EngineArtboardDef>>>,
@@ -878,7 +878,7 @@ pub trait EngineDriver {
     ) -> Result<(), String>;
 }
 
-/// Single-source-of-truth DOD player wrapping [`Scene`] and [`EngineDriver`].
+/// Single-source-of-truth runtime player wrapping [`Scene`] and [`EngineDriver`].
 pub struct EnginePlayer {
     id: u64,
     pub scene: Scene,

@@ -1088,7 +1088,7 @@ fn mint_shader_provenance(
 }
 
 /// Host-owned `ScriptVm` backing [`nux_engine::ExternalScriptBackend`] for
-/// DOD `EngineFile` / `EnginePlayer` surfaces (including GPU Canvas Ore,
+/// `nux-engine` `EngineFile` / `EnginePlayer` surfaces (including GPU Canvas Ore,
 /// trusted native Metal MSL / Android Vulkan WGSL shaders, and `Input<Artboard>`).
 pub struct EngineScriptHost {
     vm: Option<ScriptVm>,
@@ -1187,7 +1187,7 @@ impl Default for EngineScriptHost {
 }
 
 /// [`nux_engine::ExternalScriptBackend`] adapter sharing one [`EngineScriptHost`]
-/// and retained [`Factory`] across all `EnginePlayer` occurrences of a `DodFile`.
+/// and retained [`Factory`] across all `EnginePlayer` occurrences of an `EngineFile`.
 pub struct EngineScriptBackend {
     host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,

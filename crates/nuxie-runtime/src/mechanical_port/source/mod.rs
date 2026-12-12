@@ -103,16 +103,16 @@ pub mod draw_target_placement;
 pub mod drawable;
 #[cfg(feature = "legacy-runtime")]
 pub mod drawable_flag;
-pub(crate) mod engine_clock;
+pub(crate) use crate::engine_clock;
 /// Monotonic engine time in microseconds, also used for scripting deadlines.
-pub use engine_clock::now_micros as engine_now_micros;
+pub use crate::engine_clock::now_micros as engine_now_micros;
 /// Sets the monotonic clock for the whole engine, including text input and scrolling.
 #[cfg(all(
     target_arch = "wasm32",
     target_os = "unknown",
     not(feature = "js-host-seed")
 ))]
-pub use engine_clock::set_clock as set_engine_clock;
+pub use crate::engine_clock::set_clock as set_engine_clock;
 #[cfg(feature = "legacy-runtime")]
 pub mod enums;
 #[cfg(feature = "legacy-runtime")]

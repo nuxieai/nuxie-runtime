@@ -81,6 +81,21 @@ pub enum DrawOp {
     ChildCtx(StackingCtxId),
 }
 
+/// Flattened CSS paint-order stream entry for hosts that interleave external
+/// layers (such as recording devices) with the engine's scene graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterleavedDrawOp {
+    /// Entering a non-root `NodeKind::Box` container subtree (balanced with `LeaveContainer`).
+    EnterContainer(NodeIdx),
+    /// Concrete engine draw/clip operation.
+    Op(DrawOp),
+    /// Explicit CSS paint-order position for a requested marker node (emitted even if the node
+    /// itself has no box paint or clip).
+    Marker(NodeIdx),
+    /// Leaving a non-root `NodeKind::Box` container subtree.
+    LeaveContainer(NodeIdx),
+}
+
 struct StackingCtx {
     alive: bool,
     owner: NodeIdx,
@@ -456,6 +471,367 @@ impl DrawOrder {
         }
         self.dirty_ctxs.clear();
         rebuilt
+    }
+
+    /// Collect a flattened CSS paint-order stream with explicit container brackets
+    /// (`EnterContainer`/`LeaveContainer`) and `Marker` entries for `marker_nodes`.
+    pub fn collect_interleaved_ops(
+        &mut self,
+        tree: &TreeTable,
+        layout: &LayoutTable,
+        flights: &FlightTable,
+        marker_nodes: &[NodeIdx],
+    ) -> Vec<InterleavedDrawOp> {
+        let _ = self.rebuild_dirty(tree, layout, flights);
+        let mut out = Vec::new();
+        self.collect_interleaved_ctx(StackingCtxId::ROOT, tree, flights, marker_nodes, &mut out);
+        out
+    }
+
+    /// Execute one single [`DrawOp`] into `renderer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_single_op(
+        &mut self,
+        op: DrawOp,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &mut LayoutTable,
+        shapes: &mut ShapeTable,
+        texts: &mut TextTable,
+        media: &MediaTable,
+        videos: &VideoTable,
+        scripts: &mut ScriptTable,
+        input: &InputTable,
+        flights: &FlightTable,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) {
+        let mut stats = DrawStats::default();
+        self.execute_op(
+            op, tree, transforms, layout, shapes, texts, media, videos, scripts, input, flights,
+            renderer, factory, &mut stats,
+        );
+    }
+
+    fn collect_interleaved_ctx(
+        &self,
+        ctx_id: StackingCtxId,
+        tree: &TreeTable,
+        flights: &FlightTable,
+        marker_nodes: &[NodeIdx],
+        out: &mut Vec<InterleavedDrawOp>,
+    ) {
+        let Some(owner) = self
+            .ctxs
+            .get(ctx_id.as_usize())
+            .filter(|c| c.alive)
+            .map(|c| c.owner)
+        else {
+            return;
+        };
+        if !tree.is_idx_alive(owner) {
+            return;
+        }
+        let mut neg_ctxs: Vec<(i32, usize, StackingCtxId)> = Vec::new();
+        let mut pos_ctxs: Vec<(bool, i32, f32, usize, StackingCtxId)> = Vec::new();
+        let mut flow: Vec<InterleavedDrawOp> = Vec::new();
+
+        let is_non_root_box = owner != NodeIdx::ROOT && tree.kind(owner) == NodeKind::Box;
+        if is_non_root_box {
+            flow.push(InterleavedDrawOp::EnterContainer(owner));
+        }
+        let mut pushed_owner_clip = false;
+        if is_non_root_box {
+            let box_id = BoxId(tree.payload(owner));
+            let flags = tree.flags(owner);
+            if flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                flow.push(InterleavedDrawOp::Op(DrawOp::BoxPaint {
+                    node: owner,
+                    box_id,
+                }));
+            }
+            if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0)) {
+                flow.push(InterleavedDrawOp::Op(DrawOp::PushClipBox {
+                    node: owner,
+                    box_id,
+                }));
+                pushed_owner_clip = true;
+            }
+        }
+        let mut owner_shape_clips = 0usize;
+        if !self.owner_to_clips.is_empty() {
+            let mut clip_ops = Vec::new();
+            owner_shape_clips = push_node_shape_clips(
+                &self.owner_to_clips,
+                &self.clips,
+                tree,
+                owner,
+                &mut clip_ops,
+            );
+            for op in clip_ops {
+                flow.push(InterleavedDrawOp::Op(op));
+            }
+        }
+        if marker_nodes.contains(&owner) {
+            flow.push(InterleavedDrawOp::Marker(owner));
+        }
+
+        self.collect_interleaved_subtree(
+            tree,
+            flights,
+            owner,
+            ctx_id,
+            marker_nodes,
+            &mut flow,
+            &mut neg_ctxs,
+            &mut pos_ctxs,
+        );
+
+        for _ in 0..owner_shape_clips {
+            flow.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+        }
+        if pushed_owner_clip {
+            flow.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+        }
+        if is_non_root_box {
+            flow.push(InterleavedDrawOp::LeaveContainer(owner));
+        }
+
+        // CSS stacking-context order: negative z-index -> in-flow / z:0 -> positive z-index / aboveRank.
+        // Note: negative/positive child contexts are painted inside the owner's container bracket
+        // (matching how isolated group opacity applies to the entire stacking context!).
+        if !neg_ctxs.is_empty() {
+            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
+        if !pos_ctxs.is_empty() {
+            pos_ctxs.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then(a.2.total_cmp(&b.2))
+                    .then(a.3.cmp(&b.3))
+            });
+        }
+        if is_non_root_box {
+            // Keep EnterContainer .. LeaveContainer wrapping negative & positive child contexts too.
+            let enter = flow.first().copied();
+            let leave = flow.last().copied();
+            if let Some(e) = enter {
+                out.push(e);
+            }
+            for &(_, _, cid) in &neg_ctxs {
+                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+            }
+            if flow.len() >= 2 {
+                out.extend_from_slice(&flow[1..flow.len() - 1]);
+            }
+            for &(_, _, _, _, cid) in &pos_ctxs {
+                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+            }
+            if let Some(l) = leave {
+                out.push(l);
+            }
+        } else {
+            for &(_, _, cid) in &neg_ctxs {
+                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+            }
+            out.extend_from_slice(&flow);
+            for &(_, _, _, _, cid) in &pos_ctxs {
+                self.collect_interleaved_ctx(cid, tree, flights, marker_nodes, out);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_interleaved_subtree(
+        &self,
+        tree: &TreeTable,
+        flights: &FlightTable,
+        parent: NodeIdx,
+        current_ctx: StackingCtxId,
+        marker_nodes: &[NodeIdx],
+        out: &mut Vec<InterleavedDrawOp>,
+        neg_ctxs: &mut Vec<(i32, usize, StackingCtxId)>,
+        pos_ctxs: &mut Vec<(bool, i32, f32, usize, StackingCtxId)>,
+    ) {
+        let mut child = tree.first_child(parent);
+        while child.is_some() {
+            let flags = tree.flags(child);
+            if !flags.intersects(NodeFlags::ASLEEP)
+                && !flags.intersects(NodeFlags::COLLAPSED)
+                && !flights.is_surface_lifted(child)
+            {
+                let child_ctx = tree.stacking_ctx(child);
+                if flags.contains(NodeFlags::IS_STACKING_CTX) && child_ctx != current_ctx {
+                    if let Some(c) = self.ctxs.get(child_ctx.as_usize()).filter(|c| c.alive) {
+                        if c.fade_outside == 3 {
+                            pos_ctxs.push((
+                                true,
+                                c.z_index,
+                                c.above_rank,
+                                pos_ctxs.len(),
+                                child_ctx,
+                            ));
+                        } else if c.z_index < 0 {
+                            neg_ctxs.push((c.z_index, neg_ctxs.len(), child_ctx));
+                        } else if c.z_index > 0 {
+                            pos_ctxs.push((
+                                false,
+                                c.z_index,
+                                c.above_rank,
+                                pos_ctxs.len(),
+                                child_ctx,
+                            ));
+                        } else {
+                            self.collect_interleaved_ctx(
+                                child_ctx,
+                                tree,
+                                flights,
+                                marker_nodes,
+                                out,
+                            );
+                        }
+                    }
+                } else {
+                    let kind = tree.kind(child);
+                    let is_box = kind == NodeKind::Box;
+                    if is_box {
+                        out.push(InterleavedDrawOp::EnterContainer(child));
+                    }
+                    let pushed_clip = is_box
+                        && flags.intersects(NodeFlags(
+                            NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0,
+                        ));
+                    if is_box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                        out.push(InterleavedDrawOp::Op(DrawOp::BoxPaint {
+                            node: child,
+                            box_id: BoxId(tree.payload(child)),
+                        }));
+                    }
+                    if pushed_clip {
+                        out.push(InterleavedDrawOp::Op(DrawOp::PushClipBox {
+                            node: child,
+                            box_id: BoxId(tree.payload(child)),
+                        }));
+                    }
+                    let mut shape_clips = 0usize;
+                    if !self.owner_to_clips.is_empty() {
+                        let mut clip_ops = Vec::new();
+                        shape_clips = push_node_shape_clips(
+                            &self.owner_to_clips,
+                            &self.clips,
+                            tree,
+                            child,
+                            &mut clip_ops,
+                        );
+                        for op in clip_ops {
+                            out.push(InterleavedDrawOp::Op(op));
+                        }
+                    }
+                    if marker_nodes.contains(&child) {
+                        out.push(InterleavedDrawOp::Marker(child));
+                    }
+                    match kind {
+                        NodeKind::Shape => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Shape {
+                                node: child,
+                                shape_id: ShapeId(tree.payload(child)),
+                            }));
+                        }
+                        NodeKind::Text => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Text {
+                                node: child,
+                                text_id: TextId(tree.payload(child)),
+                            }));
+                        }
+                        NodeKind::TextInput => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::TextInput {
+                                node: child,
+                                text_input_id: TextInputId(tree.payload(child)),
+                            }));
+                        }
+                        NodeKind::Image => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Image {
+                                node: child,
+                                image_id: ImageId(tree.payload(child)),
+                            }));
+                        }
+                        NodeKind::Video => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Video {
+                                node: child,
+                                video_id: VideoId(tree.payload(child)),
+                            }));
+                        }
+                        NodeKind::ScriptedDrawable | NodeKind::ScriptedLayout => {
+                            out.push(InterleavedDrawOp::Op(DrawOp::Scripted {
+                                node: child,
+                                script_id: ScriptId(tree.payload(child)),
+                            }));
+                        }
+                        _ => {}
+                    }
+                    if !matches!(
+                        kind,
+                        NodeKind::CssStyle
+                            | NodeKind::LayoutStyle
+                            | NodeKind::LayoutParticipant
+                            | NodeKind::Path
+                            | NodeKind::Paint
+                            | NodeKind::PaintColor
+                            | NodeKind::Gradient
+                            | NodeKind::GradientStop
+                            | NodeKind::Feather
+                            | NodeKind::TrimPath
+                            | NodeKind::DashPath
+                            | NodeKind::Dash
+                            | NodeKind::BoxBorder
+                            | NodeKind::BoxShadow
+                            | NodeKind::BoxGradient
+                            | NodeKind::Clip
+                            | NodeKind::Text
+                            | NodeKind::TextInput
+                            | NodeKind::TextInputText
+                            | NodeKind::TextInputCursor
+                            | NodeKind::TextInputSelection
+                            | NodeKind::TextStyle
+                            | NodeKind::TextRun
+                            | NodeKind::TextStyleAxis
+                            | NodeKind::TextStyleFeature
+                            | NodeKind::TextDecoration
+                            | NodeKind::TextCssText
+                            | NodeKind::TextModifierGroup
+                            | NodeKind::TextModifierRange
+                            | NodeKind::Image
+                            | NodeKind::Video
+                            | NodeKind::ScrollConstraint
+                            | NodeKind::ScrollPhysics
+                            | NodeKind::DraggableConstraint
+                            | NodeKind::SemanticData
+                            | NodeKind::FocusData
+                    ) {
+                        self.collect_interleaved_subtree(
+                            tree,
+                            flights,
+                            child,
+                            current_ctx,
+                            marker_nodes,
+                            out,
+                            neg_ctxs,
+                            pos_ctxs,
+                        );
+                    }
+                    for _ in 0..shape_clips {
+                        out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+                    }
+                    if pushed_clip {
+                        out.push(InterleavedDrawOp::Op(DrawOp::PopClip));
+                    }
+                    if is_box {
+                        out.push(InterleavedDrawOp::LeaveContainer(child));
+                    }
+                }
+            }
+            child = tree.next_sibling(child);
+        }
     }
 
     /// Rebuild dirty contexts and emit draw calls directly into `renderer`.

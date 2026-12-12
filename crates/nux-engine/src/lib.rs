@@ -24,7 +24,7 @@ pub mod transform;
 pub mod tree;
 pub mod video;
 
-pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats};
+pub use draw_order::{ClipEntry, DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 pub use flight::{
     FlightRenderOverride, FlightShadowOverride, FlightTable, LiveFlightRecord, LiveStepRecord,
     LiveStepUnitRecord, ResolvedSurfaceFlight, WorldRect,

@@ -11,7 +11,7 @@ use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, vec2d::Vec2D};
 use nux_kernels::text::text_engine::FontRef;
 use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, StrokeJoin};
 
-use crate::draw_order::{DrawOrder, DrawStats};
+use crate::draw_order::{DrawOp, DrawOrder, DrawStats, InterleavedDrawOp};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
     BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, ImageId, NodeId, NodeIdx,
@@ -3157,6 +3157,104 @@ impl Scene {
             texts,
             draw,
         }
+    }
+
+    /// Evaluate a `LinearAnimation` definition at an explicit timestamp (`time_sec`),
+    /// apply all resulting property writes, and settle layout and transforms (`advance(0.0)`).
+    pub fn apply_linear_animation_at(
+        &mut self,
+        def_id: CommandId,
+        target_ids: &[CommandId],
+        time_sec: f32,
+    ) -> bool {
+        let targets: Vec<Option<NodeIdx>> = target_ids
+            .iter()
+            .map(|&cid| self.resolve_ref(ObjectRef::Id(cid)))
+            .collect();
+        self.motion_writes_scratch.clear();
+        if !self.motions.apply_linear_animation_at(
+            def_id,
+            &targets,
+            time_sec,
+            &mut self.motion_writes_scratch,
+        ) {
+            return false;
+        }
+        let writes_len = self.motion_writes_scratch.len();
+        for i in 0..writes_len {
+            let w = self.motion_writes_scratch[i];
+            if !self.tree.is_idx_alive(w.target) {
+                continue;
+            }
+            let val = match w.value {
+                MotionValue::Number(n) => BorrowedValue::Number(n),
+                MotionValue::Color(c) => BorrowedValue::Color(c),
+                MotionValue::Bool(b) => BorrowedValue::Bool(b),
+                MotionValue::Unsigned(u) => BorrowedValue::Unsigned(u),
+            };
+            self.apply_property(w.target, w.property, val);
+        }
+        self.refresh_layout();
+        true
+    }
+
+    /// Rebuild dirty shapes/texts/draw order and return a flattened CSS paint-order
+    /// stream with `EnterContainer`/`LeaveContainer` brackets and explicit `Marker`
+    /// entries for `marker_nodes`.
+    pub fn prepare_interleaved_draw_ops(
+        &mut self,
+        marker_nodes: &[NodeIdx],
+        factory: &mut dyn Factory,
+    ) -> Vec<InterleavedDrawOp> {
+        let _ = self
+            .shapes
+            .rebuild_dirty(&self.tree, &self.transforms, &self.rigs, factory);
+        let _ = self.texts.rebuild_dirty(factory);
+        self.draw_order.collect_interleaved_ops(
+            &self.tree,
+            &self.layout,
+            &self.flights,
+            marker_nodes,
+        )
+    }
+
+    /// Execute one [`DrawOp`] into `renderer` (used with [`Self::prepare_interleaved_draw_ops`]).
+    pub fn execute_draw_op(
+        &mut self,
+        op: DrawOp,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) {
+        self.draw_order.execute_single_op(
+            op,
+            &self.tree,
+            &self.transforms,
+            &mut self.layout,
+            &mut self.shapes,
+            &mut self.texts,
+            &self.media,
+            &self.videos,
+            &mut self.scripts,
+            &self.input,
+            &self.flights,
+            renderer,
+            factory,
+        );
+    }
+
+    /// Temporarily override `node`'s local opacity, immediately recomputing
+    /// `transforms.render_opacity` for its subtree, and return the previous local opacity.
+    pub fn set_node_opacity_override(&mut self, node: NodeIdx, opacity: f32) -> f32 {
+        let idx = node.as_usize();
+        let prev = self.transforms.opacity.get(idx).copied().unwrap_or(1.0);
+        if let Some(slot) = self.transforms.opacity.get_mut(idx) {
+            *slot = opacity;
+        }
+        self.tree.mark_dirty(node, DirtyBits::OPACITY);
+        let _ = self
+            .transforms
+            .update_dirty(&mut self.tree, &mut self.walk_scratch);
+        prev
     }
 
     /// Validate and apply an `NXCB` command buffer atomically.

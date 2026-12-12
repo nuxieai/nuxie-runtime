@@ -91,7 +91,23 @@ pub struct ConvertedArtboard {
     pub state_machines: Vec<ConvertedMotion>,
     pub default_state_machine_index: Option<usize>,
     pub object_count: usize,
+    /// Sorted `(riv_local_slot, command_id)` table mapping `.riv` artboard-local object
+    /// indices to the `CommandId` created in `nxcb`.
+    pub local_slot_to_id: Vec<(u32, CommandId)>,
+    /// Sorted/deduped `.riv` local object slots that owned a `LayerMask` (type key 154)
+    /// child in the source artboard.
+    pub layer_mask_parents: Vec<u32>,
     pub diagnostics: Vec<ConvertDiagnostic>,
+}
+
+impl ConvertedArtboard {
+    /// Look up the `CommandId` emitted for a `.riv` artboard-local object slot.
+    pub fn command_id_for_local_slot(&self, local_id: u32) -> Option<CommandId> {
+        self.local_slot_to_id
+            .binary_search_by_key(&local_id, |&(slot, _)| slot)
+            .ok()
+            .and_then(|idx| self.local_slot_to_id.get(idx).map(|&(_, id)| id))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -407,11 +423,25 @@ fn convert_artboard(
     let mut component_children: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut motion_indices: Vec<usize> = Vec::new();
     let mut retired_slots: HashSet<usize> = HashSet::new();
+    let mut layer_mask_parents: Vec<u32> = Vec::new();
 
     for (local_idx, slot) in slots.iter().enumerate().skip(1) {
         let Some(obj) = slot else {
             continue;
         };
+        if obj.type_key == 154 {
+            let parent_local = read_u32_prop(obj, PROP_PARENT_ID).unwrap_or(0);
+            layer_mask_parents.push(parent_local);
+            retired_slots.insert(local_idx);
+            diagnostics.push(ConvertDiagnostic {
+                severity: DiagnosticSeverity::SkippedUnsupported,
+                artboard_index,
+                object_index: Some(local_idx),
+                type_name: obj.type_name.to_string(),
+                message: "LayerMask is not supported as a scene node in nux-engine".to_string(),
+            });
+            continue;
+        }
         if let Some(reason) = is_retired_kind(obj.type_key) {
             retired_slots.insert(local_idx);
             diagnostics.push(ConvertDiagnostic {
@@ -757,6 +787,14 @@ fn convert_artboard(
         );
     }
 
+    let mut local_slot_to_id: Vec<(u32, CommandId)> = local_to_cmd
+        .iter()
+        .filter_map(|(&slot, &cmd)| u32::try_from(slot).ok().map(|s| (s, cmd)))
+        .collect();
+    local_slot_to_id.sort_unstable_by_key(|&(slot, _)| slot);
+    layer_mask_parents.sort_unstable();
+    layer_mask_parents.dedup();
+
     Some(ConvertedArtboard {
         name,
         width,
@@ -767,6 +805,8 @@ fn convert_artboard(
         state_machines,
         default_state_machine_index,
         object_count: emitted_components.len() + 2,
+        local_slot_to_id,
+        layer_mask_parents,
         diagnostics,
     })
 }

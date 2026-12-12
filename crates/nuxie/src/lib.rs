@@ -10,6 +10,13 @@
 
 pub use nux_engine as engine;
 pub use nux_riv_convert as riv_convert;
+pub use nuxie_runtime::engine_now_micros;
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(feature = "js-host-seed")
+))]
+pub use nuxie_runtime::set_engine_clock;
 pub use nuxie_runtime::source as runtime;
 #[cfg(feature = "legacy-runtime")]
 pub use nuxie_runtime::{hosted_scene, live_move, page_player, spring_interpolator, video};

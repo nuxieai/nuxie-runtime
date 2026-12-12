@@ -2121,4 +2121,74 @@ mod tests {
         let _ = player.set_node_opacity_override(container, prev);
         assert!((player.scene.transforms.render_opacity(sibling) - 0.5).abs() < 1e-3);
     }
+
+    #[test]
+    fn translucent_box_creates_stacking_context_painting_after_in_flow_siblings() {
+        use crate::scene::PROP_OPACITY;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            // First child: translucent (opacity = 0.8) -> creates a z:0 stacking context.
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .set_number(ObjectRef::Id(3), PROP_OPACITY, 0.8)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(5, TYPE_FILL, Some(ObjectRef::Id(3)), None)
+            .create(6, TYPE_SOLID_COLOR, Some(ObjectRef::Id(5)), None)
+            .set_color(ObjectRef::Id(6), PROP_SOLID_COLOR_VALUE, 0xff00_ccff)
+            // Second child: opaque in-flow sibling (no stacking context).
+            .create(
+                7,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(3)),
+            )
+            .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+            .set_unsigned(ObjectRef::Id(8), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(8), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(9, TYPE_FILL, Some(ObjectRef::Id(7)), None)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xffe0_6020);
+
+        let def = EngineArtboardDef {
+            name: "stack".to_string(),
+            width: 200.0,
+            height: 200.0,
+            init_nxcb: b.finish(),
+            animations: Vec::new(),
+            state_machines: Vec::new(),
+            default_state_machine_index: None,
+        };
+        let file = EngineFile::from_artboards(vec![def]);
+        let mut player = file.instantiate(0).expect("instantiate");
+        player.refresh_layout();
+
+        let translucent = player.scene.resolve_ref(ObjectRef::Id(3)).expect("t");
+        let opaque = player.scene.resolve_ref(ObjectRef::Id(7)).expect("o");
+        let mut factory = RecordingFactory::new();
+        let ops = player.prepare_interleaved_draw_ops(&[opaque], &mut factory);
+        let translucent_pos = ops
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::BoxPaint { node, .. }) if *node == translucent))
+            .expect("translucent paint");
+        let opaque_pos = ops
+            .iter()
+            .position(|op| *op == InterleavedDrawOp::Marker(opaque))
+            .expect("opaque marker");
+        assert!(
+            opaque_pos < translucent_pos,
+            "CSS opacity < 1 stacking context must paint after opaque in-flow sibling"
+        );
+    }
 }

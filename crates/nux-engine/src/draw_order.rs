@@ -673,7 +673,9 @@ impl DrawOrder {
                             ));
                         } else if c.z_index < 0 {
                             neg_ctxs.push((c.z_index, neg_ctxs.len(), child_ctx));
-                        } else if c.z_index > 0 {
+                        } else {
+                            // CSS 2.1 Appendix E: stacking contexts with z-index >= 0
+                            // (including z-index: 0 and opacity < 1) paint after in-flow blocks.
                             pos_ctxs.push((
                                 false,
                                 c.z_index,
@@ -681,14 +683,6 @@ impl DrawOrder {
                                 pos_ctxs.len(),
                                 child_ctx,
                             ));
-                        } else {
-                            self.collect_interleaved_ctx(
-                                child_ctx,
-                                tree,
-                                flights,
-                                marker_nodes,
-                                out,
-                            );
                         }
                     }
                 } else {
@@ -1808,10 +1802,10 @@ fn collect_subtree_ops(
                         pos_ctxs.push((true, c.z_index, c.above_rank, pos_ctxs.len(), child_ctx));
                     } else if c.z_index < 0 {
                         neg_ctxs.push((c.z_index, neg_ctxs.len(), child_ctx));
-                    } else if c.z_index > 0 {
-                        pos_ctxs.push((false, c.z_index, c.above_rank, pos_ctxs.len(), child_ctx));
                     } else {
-                        out.push(DrawOp::ChildCtx(child_ctx));
+                        // CSS 2.1 Appendix E: stacking contexts with z-index >= 0
+                        // (including z-index: 0 and opacity < 1) paint after in-flow blocks.
+                        pos_ctxs.push((false, c.z_index, c.above_rank, pos_ctxs.len(), child_ctx));
                     }
                 }
             } else {

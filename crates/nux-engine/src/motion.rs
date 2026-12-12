@@ -2035,6 +2035,31 @@ impl MotionTable {
         }
     }
 
+    /// Evaluate a `LinearAnimation` definition at an explicit timestamp (`time_sec`),
+    /// emitting all keyed property writes into `out` without modifying active motion state.
+    pub fn apply_linear_animation_at(
+        &mut self,
+        def_id: CommandId,
+        targets: &[Option<NodeIdx>],
+        time_sec: f32,
+        out: &mut Vec<PropertyWrite>,
+    ) -> bool {
+        let Some(&DefHandle::Animation(anim_idx)) = self.def_map.get(&def_id) else {
+            return false;
+        };
+        self.compile_animation(anim_idx);
+        let Some(anim) = self.animations.get(anim_idx) else {
+            return false;
+        };
+        let t = if time_sec.is_finite() {
+            time_sec.max(0.0)
+        } else {
+            0.0
+        };
+        eval_animation_tracks(anim, &self.interpolators, targets, t, out);
+        true
+    }
+
     /// Start playing a `LinearAnimation` or `StateMachine` definition under `motion_id`.
     pub fn play(
         &mut self,

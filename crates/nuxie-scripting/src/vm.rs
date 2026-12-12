@@ -82,7 +82,7 @@ mod non_finite;
 pub use luau_audio_processor_engine::{
     ProcessorFormat as AudioProcessorFormat, ProcessorHandle as AudioProcessorHandle,
 };
-use nuxie_runtime::source::engine_now_micros;
+use nuxie_runtime::engine_now_micros;
 #[cfg(not(target_arch = "wasm32"))]
 mod luau_audio_shared;
 #[cfg(target_arch = "wasm32")]

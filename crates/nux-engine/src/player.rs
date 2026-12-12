@@ -21,6 +21,7 @@ static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
 use nux_kernels::text::text_engine::FontRef;
 use nuxie_render_api::{Factory, RenderImage, Renderer};
 
+use crate::draw_order::{DrawOp, InterleavedDrawOp};
 use crate::id::{NodeIdx, ObjectRef};
 use crate::motion::StateChangeReport;
 use crate::nxcb::BorrowedValue;
@@ -1264,6 +1265,46 @@ impl EnginePlayer {
         })
     }
 
+    /// Evaluate the `anim_index`-th authored `LinearAnimation` at an explicit
+    /// timestamp (`time_sec`) and settle layout and transforms.
+    pub fn apply_linear_animation_at(&mut self, anim_index: usize, time_sec: f32) -> bool {
+        let Some(meta) = self.animations.get(anim_index) else {
+            return false;
+        };
+        let def_id = meta.definition_id;
+        let targets = meta.targets.clone();
+        self.sync_assets();
+        self.scene
+            .apply_linear_animation_at(def_id, &targets, time_sec)
+    }
+
+    /// Sync late assets and collect flattened CSS paint-order ops for interleaved rendering.
+    pub fn prepare_interleaved_draw_ops(
+        &mut self,
+        marker_nodes: &[NodeIdx],
+        factory: &mut dyn Factory,
+    ) -> Vec<InterleavedDrawOp> {
+        self.sync_assets();
+        self.scene
+            .prepare_interleaved_draw_ops(marker_nodes, factory)
+    }
+
+    /// Execute one [`DrawOp`] into `renderer` (used with [`Self::prepare_interleaved_draw_ops`]).
+    pub fn execute_draw_op(
+        &mut self,
+        op: DrawOp,
+        renderer: &mut dyn Renderer,
+        factory: &mut dyn Factory,
+    ) {
+        self.scene.execute_draw_op(op, renderer, factory);
+    }
+
+    /// Temporarily override `node`'s local opacity, updating subtree `render_opacity`,
+    /// and return its previous local opacity.
+    pub fn set_node_opacity_override(&mut self, node: NodeIdx, opacity: f32) -> f32 {
+        self.scene.set_node_opacity_override(node, opacity)
+    }
+
     /// Sync late assets and draw the current frame into `renderer`.
     pub fn draw(
         &mut self,
@@ -1960,5 +2001,124 @@ mod tests {
             .add_empty_artboard("card", 100.0, 80.0)
             .expect("add artboard");
         assert_eq!(file_clone.artboard_index_by_name("card"), Some(idx));
+    }
+
+    #[test]
+    fn interleaved_draw_ops_and_linear_animation_scrub_work_with_opacity_override() {
+        use crate::motion::{
+            PROP_ANIM_DURATION, PROP_ANIM_FPS, PROP_KEYED_OBJECT_ID, PROP_KEYED_PROPERTY_KEY,
+            PROP_KEYFRAME_DOUBLE_VALUE, PROP_KEYFRAME_FRAME, PROP_KEYFRAME_INTERP_TYPE,
+            TYPE_KEYED_OBJECT, TYPE_KEYED_PROPERTY, TYPE_KEYFRAME_DOUBLE, TYPE_LINEAR_ANIMATION,
+        };
+        use crate::scene::PROP_OPACITY;
+        use nux_kernels::css_layout::keys as css_keys;
+
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 200.0)
+            .create(3, TYPE_FILL, Some(ObjectRef::Id(1)), None)
+            .create(4, TYPE_SOLID_COLOR, Some(ObjectRef::Id(3)), None)
+            .set_color(ObjectRef::Id(4), PROP_SOLID_COLOR_VALUE, 0xffff_ffff)
+            // Unpainted marker child (id = 5)
+            .create(5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 80.0)
+            // Trailing painted sibling (id = 7)
+            .create(
+                7,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(5)),
+            )
+            .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+            .set_unsigned(ObjectRef::Id(8), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::WIDTH_KIND + 1, 50.0)
+            .set_unsigned(ObjectRef::Id(8), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::HEIGHT_KIND + 1, 50.0)
+            .create(9, TYPE_FILL, Some(ObjectRef::Id(7)), None)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xff00_ff88)
+            // LinearAnimation (id = 11) scrubbing container 1's opacity from 0.25 -> 0.75 over 1s
+            .create(11, TYPE_LINEAR_ANIMATION, None, None)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_FPS, 60)
+            .set_unsigned(ObjectRef::Id(11), PROP_ANIM_DURATION, 60)
+            .create(12, TYPE_KEYED_OBJECT, None, None)
+            .set_unsigned(ObjectRef::Id(12), PROP_KEYED_OBJECT_ID, 0)
+            .create(13, TYPE_KEYED_PROPERTY, None, None)
+            .set_unsigned(
+                ObjectRef::Id(13),
+                PROP_KEYED_PROPERTY_KEY,
+                PROP_OPACITY as u32,
+            )
+            .create(14, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_FRAME, 0)
+            .set_unsigned(ObjectRef::Id(14), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(14), PROP_KEYFRAME_DOUBLE_VALUE, 0.25)
+            .create(15, TYPE_KEYFRAME_DOUBLE, None, None)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_FRAME, 60)
+            .set_unsigned(ObjectRef::Id(15), PROP_KEYFRAME_INTERP_TYPE, 1)
+            .set_number(ObjectRef::Id(15), PROP_KEYFRAME_DOUBLE_VALUE, 0.75);
+
+        let def = EngineArtboardDef {
+            name: "rec".to_string(),
+            width: 200.0,
+            height: 200.0,
+            init_nxcb: b.finish(),
+            animations: vec![EngineMotionMeta {
+                name: "timeline".to_string(),
+                definition_id: 11,
+                is_state_machine: false,
+                targets: vec![1],
+            }],
+            state_machines: Vec::new(),
+            default_state_machine_index: None,
+        };
+        let file = EngineFile::from_artboards(vec![def]);
+        let mut player = file.instantiate(0).expect("instantiate");
+        assert!(player.apply_linear_animation_at(0, 0.5));
+
+        let container = player.scene.resolve_ref(ObjectRef::Id(1)).expect("c1");
+        let marker = player.scene.resolve_ref(ObjectRef::Id(5)).expect("m5");
+        let sibling = player.scene.resolve_ref(ObjectRef::Id(7)).expect("s7");
+        assert!((player.scene.transforms.render_opacity(container) - 0.5).abs() < 1e-3);
+        assert!((player.scene.transforms.render_opacity(sibling) - 0.5).abs() < 1e-3);
+
+        let mut factory = RecordingFactory::new();
+        let ops = player.prepare_interleaved_draw_ops(&[marker], &mut factory);
+        let enter_pos = ops
+            .iter()
+            .position(|op| *op == InterleavedDrawOp::EnterContainer(container))
+            .expect("enter container");
+        let marker_pos = ops
+            .iter()
+            .position(|op| *op == InterleavedDrawOp::Marker(marker))
+            .expect("marker");
+        let sibling_paint_pos = ops
+            .iter()
+            .position(|op| matches!(op, InterleavedDrawOp::Op(DrawOp::BoxPaint { node, .. }) if *node == sibling))
+            .expect("sibling paint");
+        let leave_pos = ops
+            .iter()
+            .position(|op| *op == InterleavedDrawOp::LeaveContainer(container))
+            .expect("leave container");
+        assert!(
+            enter_pos < marker_pos
+                && marker_pos < sibling_paint_pos
+                && sibling_paint_pos < leave_pos
+        );
+
+        // Temporarily override container opacity to 1.0 and verify sibling render_opacity follows, then restores.
+        let prev = player.set_node_opacity_override(container, 1.0);
+        assert!((prev - 0.5).abs() < 1e-3);
+        assert!((player.scene.transforms.render_opacity(sibling) - 1.0).abs() < 1e-3);
+        let _ = player.set_node_opacity_override(container, prev);
+        assert!((player.scene.transforms.render_opacity(sibling) - 0.5).abs() < 1e-3);
     }
 }

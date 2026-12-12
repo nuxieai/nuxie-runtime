@@ -84,9 +84,7 @@ impl DecodeTask {
             if done {
                 break;
             }
-            if until.is_some_and(|end| {
-                nuxie_runtime::mechanical_port::source::engine_now_micros() >= end
-            }) {
+            if until.is_some_and(|end| nuxie_runtime::engine_now_micros() >= end) {
                 return false;
             }
         }
@@ -672,8 +670,7 @@ pub(super) fn poll(lua: &Lua, limit: usize) -> Result<bool> {
     let Some(registry) = installed(lua) else {
         return Ok(false);
     };
-    let slice_end = nuxie_runtime::mechanical_port::source::engine_now_micros()
-        .saturating_add(COOPERATIVE_SLICE_MICROS);
+    let slice_end = nuxie_runtime::engine_now_micros().saturating_add(COOPERATIVE_SLICE_MICROS);
     advance_decodes(
         &registry,
         super::luau_audio_processor_engine::render_offline(),

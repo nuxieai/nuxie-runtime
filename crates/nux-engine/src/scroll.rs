@@ -1,4 +1,4 @@
-//! Flat DOD pools for scroll containers (`ScrollConstraint`) and drag sources
+//! Flat pools for scroll containers (`ScrollConstraint`) and drag sources
 //! (`DraggableConstraint`), including inertia physics, child scroll-offset
 //! propagation, and direct `AnimationFollow` source sampling.
 

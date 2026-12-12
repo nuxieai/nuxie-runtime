@@ -310,7 +310,7 @@ pub(crate) type NuxPlayerDriverReleaseFn = unsafe extern "C" fn(*mut c_void);
 pub(crate) enum WriterBackend {
     #[cfg(feature = "legacy-runtime")]
     Legacy(*mut SceneWriter<'static>),
-    Dod(*mut nuxie::engine::EngineWriter<'static>),
+    Engine(*mut nuxie::engine::EngineWriter<'static>),
 }
 
 /// Writes into the player's artboard, valid for one `drive` call.
@@ -555,16 +555,16 @@ pub unsafe extern "C" fn nux_player_driver_set(
         let Some(player) = (unsafe { player.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
                 return NuxStatus::ReentrantCall;
             };
-            let dod_driver = super::dod_backend::DodCDriver {
+            let engine_driver = super::engine_backend::EngineCDriver {
                 context: table.context,
                 drive,
                 release: table.release,
             };
-            dod.player.set_driver(Some(Box::new(dod_driver)));
+            engine.player.set_driver(Some(Box::new(engine_driver)));
             return NuxStatus::Ok;
         }
         #[cfg(feature = "legacy-runtime")]
@@ -601,11 +601,11 @@ pub unsafe extern "C" fn nux_player_driver_clear(player: *mut NuxPlayer) -> NuxS
         let Some(player) = (unsafe { player.as_ref() }) else {
             return NuxStatus::NullArgument;
         };
-        if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
                 return NuxStatus::ReentrantCall;
             };
-            dod.player.set_driver(None);
+            engine.player.set_driver(None);
             return NuxStatus::Ok;
         }
         #[cfg(feature = "legacy-runtime")]
@@ -779,7 +779,7 @@ fn with_writer(
     writer: *mut NuxSceneWriter,
     object: *const NuxSceneObject,
     out_changed: *mut bool,
-    dod_body: impl FnOnce(
+    engine_body: impl FnOnce(
         &mut nuxie::engine::EngineWriter<'static>,
         nuxie::engine::ObjectRef,
     ) -> Result<bool, NuxStatus>,
@@ -799,11 +799,12 @@ fn with_writer(
         #[cfg(not(feature = "legacy-runtime"))]
         let _ = legacy_body;
         match unsafe { &(*writer).backend } {
-            WriterBackend::Dod(writer_ptr) => {
+            WriterBackend::Engine(writer_ptr) => {
                 let Some(engine_writer) = (unsafe { writer_ptr.as_mut() }) else {
                     return NuxStatus::RuntimeError;
                 };
-                let Some(target) = crate::dod_backend::scene_object_to_engine_ref(&object) else {
+                let Some(target) = crate::engine_backend::scene_object_to_engine_ref(&object)
+                else {
                     return NuxStatus::NotFound;
                 };
                 if engine_writer
@@ -813,7 +814,7 @@ fn with_writer(
                 {
                     return NuxStatus::NotFound;
                 }
-                match dod_body(engine_writer, target) {
+                match engine_body(engine_writer, target) {
                     Ok(changed) => {
                         if !out_changed.is_null() {
                             unsafe { *out_changed = changed };
@@ -842,7 +843,7 @@ fn with_writer(
     }
 }
 
-fn dod_require_property_kind(
+fn engine_require_property_kind(
     engine: &nuxie::engine::EngineWriter<'_>,
     target: nuxie::engine::ObjectRef,
     property_key: u16,
@@ -883,7 +884,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_number(
                 if !value.is_finite() {
                     return Err(NuxStatus::InvalidArgument);
                 }
-                dod_require_property_kind(
+                engine_require_property_kind(
                     engine,
                     target,
                     property_key,
@@ -912,7 +913,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_unsigned(
             object,
             out_changed,
             |engine, target| {
-                dod_require_property_kind(
+                engine_require_property_kind(
                     engine,
                     target,
                     property_key,
@@ -940,7 +941,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_bool(
             object,
             out_changed,
             |engine, target| {
-                dod_require_property_kind(
+                engine_require_property_kind(
                     engine,
                     target,
                     property_key,
@@ -970,7 +971,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_color(
             object,
             out_changed,
             |engine, target| {
-                dod_require_property_kind(
+                engine_require_property_kind(
                     engine,
                     target,
                     property_key,
@@ -1003,7 +1004,7 @@ pub unsafe extern "C" fn nux_scene_writer_set_text(
             object,
             out_changed,
             |engine, target| {
-                dod_require_property_kind(
+                engine_require_property_kind(
                     engine,
                     target,
                     property_key,
@@ -1316,11 +1317,12 @@ pub unsafe extern "C" fn nux_scene_writer_apply_commands(
         };
         let (status, stored, refusal, problem, command_index, byte_offset, revision, rebuilt) =
             match writer.backend {
-                WriterBackend::Dod(engine_ptr) => {
+                WriterBackend::Engine(engine_ptr) => {
                     let Some(engine_writer) = (unsafe { engine_ptr.as_mut() }) else {
                         return NuxStatus::RuntimeError;
                     };
-                    let out = super::dod_backend::apply_dod_commands(engine_writer, target, bytes);
+                    let out =
+                        super::engine_backend::apply_engine_commands(engine_writer, target, bytes);
                     (
                         out.status,
                         out.stored,

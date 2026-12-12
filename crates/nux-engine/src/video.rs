@@ -1,4 +1,4 @@
-//! Flat DOD video playback & asset pool (`VideoTable`).
+//! Flat video playback & asset pool (`VideoTable`).
 //!
 //! Owns `Video` (60001) and `VideoAsset` (60000) state in contiguous tables:
 //! - Playback clock, play/pause, seek generation, `[loopStart, loopEnd)` range,

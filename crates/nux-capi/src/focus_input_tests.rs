@@ -39,11 +39,11 @@ fn invalid_focus_batch_preserves_the_earlier_bool_input() {
         };
         let read_bool = || {
             let player_ref = &*player;
-            if let Some(dod_cell) = player_ref.artboard.dod.as_ref() {
+            if let Some(engine_cell) = player_ref.artboard.engine.as_ref() {
                 let mid = player_ref
-                    .dod_motion_id
-                    .expect("dod state machine motion id");
-                return dod_cell
+                    .engine_motion_id
+                    .expect("engine state machine motion id");
+                return engine_cell
                     .borrow()
                     .player
                     .scene

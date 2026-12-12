@@ -1,4 +1,4 @@
-//! Flat DOD accessibility/semantics pool (`SemanticsTable`, `SemanticData = 668`)
+//! Flat accessibility/semantics pool (`SemanticsTable`, `SemanticData = 668`)
 //! and single-pass preorder snapshot builder.
 
 use std::collections::HashMap;

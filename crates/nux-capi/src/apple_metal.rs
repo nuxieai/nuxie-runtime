@@ -1940,11 +1940,11 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                     true,
                 ),
             );
-            if let Some(dod_cell) = player.artboard.dod.as_ref() {
-                let mut dod = dod_cell.try_borrow_mut().map_err(|_| {
+            if let Some(engine_cell) = player.artboard.engine.as_ref() {
+                let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
                     ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
                 })?;
-                let (w, h) = dod.player.layout_size();
+                let (w, h) = engine.player.layout_size();
                 let bounds = (0.0, 0.0, w, h);
                 let transform = if operation.fit == NUX_RENDERER_FIT_CONTAIN_CENTER {
                     Some(centered_contain_transform(
@@ -1969,10 +1969,10 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 if let Some(transform) = transform {
                     recording.transform(transform);
                 }
-                dod.draw_with_renderer(recording.as_mut());
+                engine.draw_with_renderer(recording.as_mut());
                 recording.restore();
                 drop(recording);
-                drop(dod);
+                drop(engine);
             } else {
                 #[cfg(feature = "legacy-runtime")]
                 {
@@ -2019,7 +2019,7 @@ pub unsafe extern "C" fn nux_renderer_render_player(
                 {
                     return Err(ApiFailure::new(
                         NuxStatus::RuntimeError,
-                        "player occurrence has no DOD artboard",
+                        "player occurrence has no nux-engine artboard",
                     ));
                 }
             }

@@ -617,11 +617,11 @@ fn with_rendered_player<T>(
     session.record_ore_replay_marker();
     let mut recording = session.make_screen_renderer(0);
     recording.save();
-    if let Some(dod_cell) = player.artboard.dod.as_ref() {
-        let mut dod = dod_cell.try_borrow_mut().map_err(|_| {
+    if let Some(engine_cell) = player.artboard.engine.as_ref() {
+        let mut engine = engine_cell.try_borrow_mut().map_err(|_| {
             ApiFailure::new(NuxStatus::ReentrantCall, "player occurrence is active")
         })?;
-        let (w, h) = dod.player.layout_size();
+        let (w, h) = engine.player.layout_size();
         let bounds = (0.0, 0.0, w, h);
         let transform = if fit == NUX_ANDROID_VULKAN_RENDERER_FIT_CONTAIN_CENTER {
             Some(centered_contain_transform(
@@ -643,7 +643,7 @@ fn with_rendered_player<T>(
         if let Some(transform) = transform {
             recording.transform(transform);
         }
-        dod.draw_with_renderer(recording.as_mut());
+        engine.draw_with_renderer(recording.as_mut());
     } else {
         #[cfg(feature = "legacy-runtime")]
         {
@@ -682,7 +682,7 @@ fn with_rendered_player<T>(
         {
             return Err(ApiFailure::new(
                 NuxStatus::RuntimeError,
-                "player occurrence has no DOD artboard",
+                "player occurrence has no nux-engine artboard",
             ));
         }
     }

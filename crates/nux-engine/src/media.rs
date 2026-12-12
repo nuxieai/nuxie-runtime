@@ -1,4 +1,4 @@
-//! Flat DOD pool for bitmap/GPU images (`MediaTable`).
+//! Flat pool for bitmap/GPU images (`MediaTable`).
 //!
 //! Uses `nux_kernels::css_layout::replaced::resolve_replaced_size` during Taffy
 //! measurement and submits directly via `Renderer::draw_image` with CSS/Rive

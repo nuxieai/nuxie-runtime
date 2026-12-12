@@ -127,7 +127,7 @@ pub struct RigSolveStats {
     pub skins_updated: usize,
 }
 
-/// Sparse flat DOD rig table. Empty (0 allocs, 0 work) on non-rigged screens.
+/// Sparse flat rig table. Empty (0 allocs, 0 work) on non-rigged screens.
 pub struct RigTable {
     bones: Vec<BoneEntry>,
     free_bones: Vec<BoneId>,

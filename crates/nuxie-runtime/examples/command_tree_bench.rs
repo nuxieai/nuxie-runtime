@@ -1,5 +1,5 @@
 //! Real compiled command-tree benchmark comparing `mechanical_port`
-//! (`ArtboardInstance` via `PagePlayer`) vs `nux-engine` (DOD SoA core) on
+//! (`ArtboardInstance` via `PagePlayer`) vs `nux-engine` (nux-engine SoA core) on
 //! identical `NXCB` binary buffers.
 //!
 //! Uses a realistic compiled list structure:
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use nux_engine::nxcb::{BorrowedValue, NxcbBuilder};
 use nux_engine::scene::TYPE_LAYOUT_COMPONENT;
 use nux_engine::shape::{PROP_PATH_HEIGHT, PROP_PATH_WIDTH, PROP_SOLID_COLOR_VALUE};
-use nux_engine::{ObjectRef as DodRef, Scene};
+use nux_engine::{ObjectRef as EngineRef, Scene};
 use nux_kernels::css_layout::keys as css_keys;
 use nuxie_binary::BinaryWriter;
 use nuxie_render_api::{NullFactory, PersistentFactory};
@@ -30,7 +30,7 @@ use nuxie_runtime::page_player::{
 };
 use nuxie_runtime::{ArtboardInstance, File, RuntimeFactoryHandle, RuntimeFileHandle};
 
-const ROOT: DodRef = DodRef::Loaded(0);
+const ROOT: EngineRef = EngineRef::Loaded(0);
 const TYPE_LAYOUT_STYLE: u16 = 420;
 const TYPE_SCROLL_CONSTRAINT: u16 = 521;
 const TYPE_LAYOUT_PARTICIPANT: u16 = 1066;
@@ -161,7 +161,7 @@ fn append_compiled_row(
     b: &mut NxcbBuilder,
     next_id: &mut u64,
     list_id: u64,
-    after: Option<DodRef>,
+    after: Option<EngineRef>,
     _row_index: usize,
 ) -> u64 {
     let mut alloc = || {
@@ -182,38 +182,43 @@ fn append_compiled_row(
     let text_axis = alloc();
     let text_run = alloc();
 
-    let row_ref = DodRef::Id(row);
-    b.create(row, TYPE_LAYOUT_COMPONENT, Some(DodRef::Id(list_id)), after)
-        .create(style, TYPE_LAYOUT_STYLE, Some(row_ref), None)
-        .set_id(row_ref, PROP_LAYOUT_STYLE_ID, DodRef::Id(style))
-        .create(css, css_keys::LAYOUT_CSS_STYLE, Some(row_ref), None)
-        .set_unsigned(DodRef::Id(css), css_keys::DISPLAY, 1) // Flex
-        .set_unsigned(DodRef::Id(css), css_keys::BOX_SIZING, 1) // BorderBox
-        .set_unsigned(DodRef::Id(css), css_keys::HEIGHT_KIND, 1)
-        .set_number(DodRef::Id(css), css_keys::HEIGHT_KIND + 1, 56.0)
-        .create(participant, TYPE_LAYOUT_PARTICIPANT, Some(row_ref), None)
-        .create(shape, TYPE_SHAPE, Some(row_ref), None)
-        .create(rect, TYPE_RECTANGLE, Some(DodRef::Id(shape)), None)
-        .set_number(DodRef::Id(rect), PROP_PATH_WIDTH, 366.0)
-        .set_number(DodRef::Id(rect), PROP_PATH_HEIGHT, 56.0)
-        .create(fill, TYPE_FILL, Some(DodRef::Id(shape)), None)
-        .create(color, TYPE_SOLID_COLOR, Some(DodRef::Id(fill)), None)
-        .set_color(DodRef::Id(color), PROP_SOLID_COLOR_VALUE, 0xFF24_283B)
-        .create(text, TYPE_TEXT, Some(row_ref), None)
-        .create(text_style, TYPE_TEXT_STYLE, Some(DodRef::Id(text)), None)
-        .create(
-            text_axis,
-            TYPE_TEXT_STYLE_AXIS,
-            Some(DodRef::Id(text_style)),
-            None,
-        )
-        .create(text_run, TYPE_TEXT_RUN, Some(DodRef::Id(text)), None)
-        .set_id(
-            DodRef::Id(text_run),
-            PROP_TEXT_RUN_STYLE_ID,
-            DodRef::Id(text_style),
-        )
-        .set_text(DodRef::Id(text_run), PROP_TEXT_RUN_TEXT, "Row item");
+    let row_ref = EngineRef::Id(row);
+    b.create(
+        row,
+        TYPE_LAYOUT_COMPONENT,
+        Some(EngineRef::Id(list_id)),
+        after,
+    )
+    .create(style, TYPE_LAYOUT_STYLE, Some(row_ref), None)
+    .set_id(row_ref, PROP_LAYOUT_STYLE_ID, EngineRef::Id(style))
+    .create(css, css_keys::LAYOUT_CSS_STYLE, Some(row_ref), None)
+    .set_unsigned(EngineRef::Id(css), css_keys::DISPLAY, 1) // Flex
+    .set_unsigned(EngineRef::Id(css), css_keys::BOX_SIZING, 1) // BorderBox
+    .set_unsigned(EngineRef::Id(css), css_keys::HEIGHT_KIND, 1)
+    .set_number(EngineRef::Id(css), css_keys::HEIGHT_KIND + 1, 56.0)
+    .create(participant, TYPE_LAYOUT_PARTICIPANT, Some(row_ref), None)
+    .create(shape, TYPE_SHAPE, Some(row_ref), None)
+    .create(rect, TYPE_RECTANGLE, Some(EngineRef::Id(shape)), None)
+    .set_number(EngineRef::Id(rect), PROP_PATH_WIDTH, 366.0)
+    .set_number(EngineRef::Id(rect), PROP_PATH_HEIGHT, 56.0)
+    .create(fill, TYPE_FILL, Some(EngineRef::Id(shape)), None)
+    .create(color, TYPE_SOLID_COLOR, Some(EngineRef::Id(fill)), None)
+    .set_color(EngineRef::Id(color), PROP_SOLID_COLOR_VALUE, 0xFF24_283B)
+    .create(text, TYPE_TEXT, Some(row_ref), None)
+    .create(text_style, TYPE_TEXT_STYLE, Some(EngineRef::Id(text)), None)
+    .create(
+        text_axis,
+        TYPE_TEXT_STYLE_AXIS,
+        Some(EngineRef::Id(text_style)),
+        None,
+    )
+    .create(text_run, TYPE_TEXT_RUN, Some(EngineRef::Id(text)), None)
+    .set_id(
+        EngineRef::Id(text_run),
+        PROP_TEXT_RUN_STYLE_ID,
+        EngineRef::Id(text_style),
+    )
+    .set_text(EngineRef::Id(text_run), PROP_TEXT_RUN_TEXT, "Row item");
     row
 }
 
@@ -251,43 +256,43 @@ fn main() {
         .create(
             list_style,
             TYPE_LAYOUT_STYLE,
-            Some(DodRef::Id(list_id)),
+            Some(EngineRef::Id(list_id)),
             None,
         )
         .set_id(
-            DodRef::Id(list_id),
+            EngineRef::Id(list_id),
             PROP_LAYOUT_STYLE_ID,
-            DodRef::Id(list_style),
+            EngineRef::Id(list_style),
         )
         .create(
             list_css,
             css_keys::LAYOUT_CSS_STYLE,
-            Some(DodRef::Id(list_id)),
+            Some(EngineRef::Id(list_id)),
             None,
         )
-        .set_unsigned(DodRef::Id(list_css), css_keys::DISPLAY, 1)
-        .set_unsigned(DodRef::Id(list_css), css_keys::BOX_SIZING, 1)
-        .set_unsigned(DodRef::Id(list_css), css_keys::FLEX_DIRECTION, 2)
-        .set_unsigned(DodRef::Id(list_css), css_keys::WIDTH_KIND, 1)
-        .set_number(DodRef::Id(list_css), css_keys::WIDTH_KIND + 2, 100.0)
-        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP, 12.0)
-        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP + 2, 12.0)
-        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP + 4, 12.0)
-        .set_number(DodRef::Id(list_css), css_keys::PADDING_TOP + 6, 12.0)
-        .set_number(DodRef::Id(list_css), css_keys::ROW_GAP, 8.0)
+        .set_unsigned(EngineRef::Id(list_css), css_keys::DISPLAY, 1)
+        .set_unsigned(EngineRef::Id(list_css), css_keys::BOX_SIZING, 1)
+        .set_unsigned(EngineRef::Id(list_css), css_keys::FLEX_DIRECTION, 2)
+        .set_unsigned(EngineRef::Id(list_css), css_keys::WIDTH_KIND, 1)
+        .set_number(EngineRef::Id(list_css), css_keys::WIDTH_KIND + 2, 100.0)
+        .set_number(EngineRef::Id(list_css), css_keys::PADDING_TOP, 12.0)
+        .set_number(EngineRef::Id(list_css), css_keys::PADDING_TOP + 2, 12.0)
+        .set_number(EngineRef::Id(list_css), css_keys::PADDING_TOP + 4, 12.0)
+        .set_number(EngineRef::Id(list_css), css_keys::PADDING_TOP + 6, 12.0)
+        .set_number(EngineRef::Id(list_css), css_keys::ROW_GAP, 8.0)
         .create(
             scroll_id,
             TYPE_SCROLL_CONSTRAINT,
-            Some(DodRef::Id(list_id)),
+            Some(EngineRef::Id(list_id)),
             None,
         );
 
     let mut row_ids = Vec::with_capacity(rows);
-    let mut prev: Option<DodRef> = None;
+    let mut prev: Option<EngineRef> = None;
     for i in 0..rows {
         let rid = append_compiled_row(&mut build, &mut next_id, list_id, prev, i);
         row_ids.push(rid);
-        prev = Some(DodRef::Id(rid));
+        prev = Some(EngineRef::Id(rid));
     }
     let build_buf = build.finish();
     let total_objects = next_id - 1;
@@ -303,22 +308,24 @@ fn main() {
     legacy.apply_advance_and_draw(&build_buf);
     let legacy_build = t0.elapsed();
 
-    let mut dod = Scene::with_size(390.0, 844.0);
-    let mut dod_factory = NullFactory;
-    let mut dod_renderer = dod_factory.make_renderer();
-    dod.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
-    dod.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
+    let mut engine = Scene::with_size(390.0, 844.0);
+    let mut engine_factory = NullFactory;
+    let mut engine_renderer = engine_factory.make_renderer();
+    engine.set_root_css_property(css_keys::DISPLAY, BorrowedValue::Unsigned(1));
+    engine.set_root_css_property(css_keys::FLEX_DIRECTION, BorrowedValue::Unsigned(2));
     let t0 = Instant::now();
-    dod.apply_command_buffer(&build_buf).expect("dod build");
-    dod.advance(1.0 / 60.0);
-    dod.draw(&mut dod_renderer, &mut dod_factory);
-    let dod_build = t0.elapsed();
+    engine
+        .apply_command_buffer(&build_buf)
+        .expect("engine build");
+    engine.advance(1.0 / 60.0);
+    engine.draw(&mut engine_renderer, &mut engine_factory);
+    let engine_build = t0.elapsed();
 
     println!(
         "Cold build:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_build),
-        fmt_us(dod_build),
-        legacy_build.as_secs_f64() / dod_build.as_secs_f64().max(1e-9)
+        fmt_us(engine_build),
+        legacy_build.as_secs_f64() / engine_build.as_secs_f64().max(1e-9)
     );
 
     // 2. Two-row swap + advance + draw (repeated `iters` times)
@@ -328,26 +335,26 @@ fn main() {
 
     let mut swap_a = NxcbBuilder::new();
     swap_a
-        .move_element(DodRef::Id(last), DodRef::Id(list_id), None)
+        .move_element(EngineRef::Id(last), EngineRef::Id(list_id), None)
         .move_element(
-            DodRef::Id(first),
-            DodRef::Id(list_id),
-            Some(DodRef::Id(second_last)),
+            EngineRef::Id(first),
+            EngineRef::Id(list_id),
+            Some(EngineRef::Id(second_last)),
         );
     let swap_a_buf = swap_a.finish();
 
     let mut swap_b = NxcbBuilder::new();
     swap_b
-        .move_element(DodRef::Id(first), DodRef::Id(list_id), None)
+        .move_element(EngineRef::Id(first), EngineRef::Id(list_id), None)
         .move_element(
-            DodRef::Id(last),
-            DodRef::Id(list_id),
-            Some(DodRef::Id(second_last)),
+            EngineRef::Id(last),
+            EngineRef::Id(list_id),
+            Some(EngineRef::Id(second_last)),
         );
     let swap_b_buf = swap_b.finish();
 
     let mut legacy_swap_min = Duration::MAX;
-    let mut dod_swap_min = Duration::MAX;
+    let mut engine_swap_min = Duration::MAX;
     for i in 0..iters {
         let buf = if i % 2 == 0 { &swap_a_buf } else { &swap_b_buf };
         let t0 = Instant::now();
@@ -355,16 +362,16 @@ fn main() {
         legacy_swap_min = legacy_swap_min.min(t0.elapsed());
 
         let t0 = Instant::now();
-        dod.apply_command_buffer(buf).expect("dod swap");
-        dod.advance(1.0 / 60.0);
-        dod.draw(&mut dod_renderer, &mut dod_factory);
-        dod_swap_min = dod_swap_min.min(t0.elapsed());
+        engine.apply_command_buffer(buf).expect("engine swap");
+        engine.advance(1.0 / 60.0);
+        engine.draw(&mut engine_renderer, &mut engine_factory);
+        engine_swap_min = engine_swap_min.min(t0.elapsed());
     }
     println!(
         "2-row swap:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_swap_min),
-        fmt_us(dod_swap_min),
-        legacy_swap_min.as_secs_f64() / dod_swap_min.as_secs_f64().max(1e-9)
+        fmt_us(engine_swap_min),
+        legacy_swap_min.as_secs_f64() / engine_swap_min.as_secs_f64().max(1e-9)
     );
 
     // 3. +1 row append & drop 1 row (full frame including draw)
@@ -373,81 +380,81 @@ fn main() {
         &mut add_b,
         &mut next_id,
         list_id,
-        Some(DodRef::Id(last)),
+        Some(EngineRef::Id(last)),
         rows,
     );
     let add_buf = add_b.finish();
 
     let mut drop_b = NxcbBuilder::new();
-    drop_b.drop_element(DodRef::Id(extra_row));
+    drop_b.drop_element(EngineRef::Id(extra_row));
     let drop_buf = drop_b.finish();
 
     let t0 = Instant::now();
     legacy.apply_advance_and_draw(&add_buf);
     let legacy_add = t0.elapsed();
     let t0 = Instant::now();
-    dod.apply_command_buffer(&add_buf).expect("dod add");
-    dod.advance(1.0 / 60.0);
-    dod.draw(&mut dod_renderer, &mut dod_factory);
-    let dod_add = t0.elapsed();
+    engine.apply_command_buffer(&add_buf).expect("engine add");
+    engine.advance(1.0 / 60.0);
+    engine.draw(&mut engine_renderer, &mut engine_factory);
+    let engine_add = t0.elapsed();
     println!(
         "+1 row:       mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_add),
-        fmt_us(dod_add),
-        legacy_add.as_secs_f64() / dod_add.as_secs_f64().max(1e-9)
+        fmt_us(engine_add),
+        legacy_add.as_secs_f64() / engine_add.as_secs_f64().max(1e-9)
     );
 
     let t0 = Instant::now();
     legacy.apply_advance_and_draw(&drop_buf);
     let legacy_drop = t0.elapsed();
     let t0 = Instant::now();
-    dod.apply_command_buffer(&drop_buf).expect("dod drop");
-    dod.advance(1.0 / 60.0);
-    dod.draw(&mut dod_renderer, &mut dod_factory);
-    let dod_drop = t0.elapsed();
+    engine.apply_command_buffer(&drop_buf).expect("engine drop");
+    engine.advance(1.0 / 60.0);
+    engine.draw(&mut engine_renderer, &mut engine_factory);
+    let engine_drop = t0.elapsed();
     println!(
         "Drop 1 row:   mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_drop),
-        fmt_us(dod_drop),
-        legacy_drop.as_secs_f64() / dod_drop.as_secs_f64().max(1e-9)
+        fmt_us(engine_drop),
+        legacy_drop.as_secs_f64() / engine_drop.as_secs_f64().max(1e-9)
     );
 
     // 4. Steady-state draw-only (1,000 shapes)
     let mut legacy_draw_min = Duration::MAX;
-    let mut dod_draw_min = Duration::MAX;
+    let mut engine_draw_min = Duration::MAX;
     for _ in 0..iters {
         let t0 = Instant::now();
         legacy.draw_only();
         legacy_draw_min = legacy_draw_min.min(t0.elapsed());
 
         let t0 = Instant::now();
-        dod.draw(&mut dod_renderer, &mut dod_factory);
-        dod_draw_min = dod_draw_min.min(t0.elapsed());
+        engine.draw(&mut engine_renderer, &mut engine_factory);
+        engine_draw_min = engine_draw_min.min(t0.elapsed());
     }
     println!(
         "Draw (1k):    mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_draw_min),
-        fmt_us(dod_draw_min),
-        legacy_draw_min.as_secs_f64() / dod_draw_min.as_secs_f64().max(1e-9)
+        fmt_us(engine_draw_min),
+        legacy_draw_min.as_secs_f64() / engine_draw_min.as_secs_f64().max(1e-9)
     );
 
     // 5. Idle frame (advance only, settled tree)
     let mut legacy_idle_min = Duration::MAX;
-    let mut dod_idle_min = Duration::MAX;
+    let mut engine_idle_min = Duration::MAX;
     for _ in 0..iters {
         let t0 = Instant::now();
         legacy.advance_idle();
         legacy_idle_min = legacy_idle_min.min(t0.elapsed());
 
         let t0 = Instant::now();
-        let stats = dod.advance(1.0 / 60.0);
+        let stats = engine.advance(1.0 / 60.0);
         debug_assert_eq!(stats.transforms_updated, 0);
-        dod_idle_min = dod_idle_min.min(t0.elapsed());
+        engine_idle_min = engine_idle_min.min(t0.elapsed());
     }
     println!(
         "Idle advance: mechanical_port = {:>22} | nux-engine = {:>22} | speedup = {:.1}x",
         fmt_us(legacy_idle_min),
-        fmt_us(dod_idle_min),
-        legacy_idle_min.as_secs_f64() / dod_idle_min.as_secs_f64().max(1e-9)
+        fmt_us(engine_idle_min),
+        legacy_idle_min.as_secs_f64() / engine_idle_min.as_secs_f64().max(1e-9)
     );
 }

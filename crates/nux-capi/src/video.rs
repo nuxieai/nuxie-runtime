@@ -511,8 +511,8 @@ fn playback_status(error: PlaybackError) -> NuxStatus {
     }
 }
 pub(crate) enum VideoTarget<'a> {
-    Dod(
-        &'a RefCell<dod_backend::DodOccurrence>,
+    Engine(
+        &'a RefCell<engine_backend::EngineOccurrence>,
         nuxie::engine::VideoId,
     ),
     #[cfg(feature = "legacy-runtime")]
@@ -527,11 +527,11 @@ pub(crate) fn with_video_target<R>(
     let _handle = enter_handle(player, HandleKind::Player)?;
     let player = unsafe { &*player };
     let _occurrence = enter_occurrence(&player.artboard)?;
-    if let Some(dod_cell) = player.artboard.dod.as_ref() {
+    if let Some(engine_cell) = player.artboard.engine.as_ref() {
         let vid = u32::try_from(component_id)
             .map(nuxie::engine::VideoId)
             .map_err(|_| NuxStatus::NotFound)?;
-        let alive = dod_cell
+        let alive = engine_cell
             .try_borrow()
             .map_err(|_| NuxStatus::ReentrantCall)?
             .player
@@ -542,7 +542,7 @@ pub(crate) fn with_video_target<R>(
         if !alive {
             return Err(NuxStatus::NotFound);
         }
-        return body(VideoTarget::Dod(dod_cell, vid), &player.artboard);
+        return body(VideoTarget::Engine(engine_cell, vid), &player.artboard);
     }
     #[cfg(feature = "legacy-runtime")]
     {
@@ -635,12 +635,13 @@ pub unsafe extern "C" fn nux_player_video_is_visible(
                     return Err(NuxStatus::InvalidArgument);
                 }
                 let visible = match target {
-                    VideoTarget::Dod(dod_cell, vid) => {
-                        let dod = dod_cell
+                    VideoTarget::Engine(engine_cell, vid) => {
+                        let engine = engine_cell
                             .try_borrow()
                             .map_err(|_| NuxStatus::ReentrantCall)?;
                         let vp = nuxie::Aabb::new(min_x, min_y, max_x, max_y);
-                        dod.player
+                        engine
+                            .player
                             .scene
                             .video_is_visible_in(vid, vp)
                             .ok_or(NuxStatus::NotFound)?
@@ -707,11 +708,11 @@ pub unsafe extern "C" fn nux_player_visit_videos(
             let _handle = enter_handle(player, HandleKind::Player)?;
             let player = unsafe { &*player };
             let _occurrence = enter_occurrence(&player.artboard)?;
-            if let Some(dod_cell) = player.artboard.dod.as_ref() {
-                let dod = dod_cell
+            if let Some(engine_cell) = player.artboard.engine.as_ref() {
+                let engine = engine_cell
                     .try_borrow()
                     .map_err(|_| NuxStatus::ReentrantCall)?;
-                return dod.visit_videos(Some(callback), user_data);
+                return engine.visit_videos(Some(callback), user_data);
             }
             #[cfg(feature = "legacy-runtime")]
             {
@@ -801,11 +802,11 @@ pub unsafe extern "C" fn nux_player_video_readiness(
                 return Err(NuxStatus::InvalidArgument);
             }
             let result = match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let engine = engine_cell
                         .try_borrow()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    let v = dod
+                    let v = engine
                         .player
                         .scene
                         .videos
@@ -826,7 +827,7 @@ pub unsafe extern "C" fn nux_player_video_readiness(
                             | nuxie::engine::VideoPlaybackState::Disposed
                     );
                     let has_frame = !failed && v.frame_image.is_some();
-                    let has_poster = dod.player.scene.videos.has_poster_image(vid);
+                    let has_poster = engine.player.scene.videos.has_poster_image(vid);
                     match gate.evaluate(generation, elapsed_seconds, has_frame, failed, has_poster)
                     {
                         Readiness::Waiting => 0,
@@ -894,11 +895,12 @@ pub unsafe extern "C" fn nux_player_video_command(
             |target, occurrence| {
                 let _cmd = command(kind, value, reason)?;
                 match target {
-                    VideoTarget::Dod(dod_cell, vid) => {
-                        let mut dod = dod_cell
+                    VideoTarget::Engine(engine_cell, vid) => {
+                        let mut engine = engine_cell
                             .try_borrow_mut()
                             .map_err(|_| NuxStatus::ReentrantCall)?;
-                        dod.player
+                        engine
+                            .player
                             .scene
                             .videos
                             .enqueue_host_command(vid, kind, value, reason)
@@ -950,12 +952,13 @@ pub unsafe extern "C" fn nux_player_video_step(
                 if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
                     return Err(NuxStatus::InvalidArgument);
                 }
-                if let VideoTarget::Dod(dod_cell, vid) = target {
+                if let VideoTarget::Engine(engine_cell, vid) = target {
                     let (actions, cur_gen, changed) = {
-                        let mut dod = dod_cell
+                        let mut engine = engine_cell
                             .try_borrow_mut()
                             .map_err(|_| NuxStatus::ReentrantCall)?;
-                        dod.player
+                        engine
+                            .player
                             .scene
                             .videos
                             .step_host_observation(vid, observation, generation, value)
@@ -1223,16 +1226,16 @@ pub(crate) fn present_image_target(
             presentation_seconds,
             make_image,
         ),
-        VideoTarget::Dod(dod_cell, vid) => {
+        VideoTarget::Engine(engine_cell, vid) => {
             if !presentation_seconds.is_finite() || presentation_seconds < 0.0 {
                 return Err(NuxStatus::InvalidArgument);
             }
             let mut err_status: Option<NuxStatus> = None;
             let changed = {
-                let mut dod = dod_cell
+                let mut engine = engine_cell
                     .try_borrow_mut()
                     .map_err(|_| NuxStatus::ReentrantCall)?;
-                match dod.player.scene.videos.present_host_frame(
+                match engine.player.scene.videos.present_host_frame(
                     vid,
                     generation,
                     presentation_seconds,
@@ -1366,11 +1369,11 @@ pub unsafe extern "C" fn nux_player_video_next_event(
                 return Err(NuxStatus::NullArgument);
             }
             let event = match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let mut dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let mut engine = engine_cell
                         .try_borrow_mut()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    match dod
+                    match engine
                         .player
                         .scene
                         .videos
@@ -1515,11 +1518,11 @@ pub unsafe extern "C" fn nux_player_video_state(
                 return Err(NuxStatus::NullArgument);
             }
             let state = match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let engine = engine_cell
                         .try_borrow()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    let v = dod
+                    let v = engine
                         .player
                         .scene
                         .videos
@@ -1529,7 +1532,9 @@ pub unsafe extern "C" fn nux_player_video_state(
                     NuxVideoState {
                         struct_size: size_of::<NuxVideoState>() as u32,
                         has_explicit_poster: u32::from(v.has_explicit_poster()),
-                        has_poster_image: u32::from(dod.player.scene.videos.has_poster_image(vid)),
+                        has_poster_image: u32::from(
+                            engine.player.scene.videos.has_poster_image(vid),
+                        ),
                         has_video_frame: u32::from(v.frame_image.is_some()),
                         playback_or_seek_started: u32::from(v.playback_or_seek_started),
                         wants_paused_first_frame: u32::from(v.wants_paused_first_frame()),
@@ -1619,11 +1624,12 @@ pub unsafe extern "C" fn nux_player_video_set_event_mask(
             player,
             component_id,
             |target, _| match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let mut dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let mut engine = engine_cell
                         .try_borrow_mut()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    dod.player
+                    engine
+                        .player
                         .scene
                         .videos
                         .set_media_event_mask(vid, mask)
@@ -1660,11 +1666,11 @@ pub unsafe extern "C" fn nux_player_video_next_media_event(
                 return Err(NuxStatus::InvalidStructSize);
             }
             let event = match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let mut dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let mut engine = engine_cell
                         .try_borrow_mut()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    match dod
+                    match engine
                         .player
                         .scene
                         .videos
@@ -1796,7 +1802,7 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
                     });
                 }
                 match target {
-                    VideoTarget::Dod(dod_cell, vid) => {
+                    VideoTarget::Engine(engine_cell, vid) => {
                         // Reuse CaptionTrack validation so start/end/order rules match exactly.
                         if !owned.is_empty() {
                             CaptionTrack::new(language.clone(), owned.clone())
@@ -1815,10 +1821,11 @@ pub unsafe extern "C" fn nux_player_video_set_captions(
                         } else {
                             language
                         };
-                        let mut dod = dod_cell
+                        let mut engine = engine_cell
                             .try_borrow_mut()
                             .map_err(|_| NuxStatus::ReentrantCall)?;
-                        dod.player
+                        engine
+                            .player
                             .scene
                             .videos
                             .set_caption_track(vid, lang, engine_cues)
@@ -1861,11 +1868,11 @@ pub unsafe extern "C" fn nux_player_video_caption(
         status(with_video_target(player, component_id, |target, _| {
             let callback = callback.ok_or(NuxStatus::NullArgument)?;
             let (language, text) = match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let engine = engine_cell
                         .try_borrow()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    let (lang, txt) = dod
+                    let (lang, txt) = engine
                         .player
                         .scene
                         .videos
@@ -1913,11 +1920,12 @@ pub unsafe extern "C" fn nux_player_video_set_loop_range(
             player,
             component_id,
             |target, occurrence| match target {
-                VideoTarget::Dod(dod_cell, vid) => {
-                    let mut dod = dod_cell
+                VideoTarget::Engine(engine_cell, vid) => {
+                    let mut engine = engine_cell
                         .try_borrow_mut()
                         .map_err(|_| NuxStatus::ReentrantCall)?;
-                    dod.player
+                    engine
+                        .player
                         .scene
                         .videos
                         .set_loop_range(vid, start_seconds, end_seconds)

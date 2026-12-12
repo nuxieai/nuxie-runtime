@@ -1,4 +1,4 @@
-//! Top-level DOD [`Scene`] container, atomic `NXCB` batch validation & apply,
+//! Top-level [`Scene`] container, atomic `NXCB` batch validation & apply,
 //! and incremental `advance`.
 //!
 //! Disjoint struct fields replace per-object `RefCell` / `BorrowScope` entirely.
@@ -426,7 +426,7 @@ pub enum EngineTextGeometryError {
     Ambiguous,
 }
 
-/// Top-level DOD command-tree runtime scene.
+/// Top-level command-tree runtime scene.
 pub struct Scene {
     pub tree: TreeTable,
     pub transforms: TransformTable,

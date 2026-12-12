@@ -1,4 +1,4 @@
-//! `nux-engine`: Data-Oriented Design (DOD) command-tree runtime core.
+//! `nux-engine`: Flat-table command-tree runtime core.
 //!
 //! Single-source-of-truth SoA tables with generational 32-bit node handles,
 //! O(1) tree splices, zero-alloc streaming `NXCB` command decoding, and zero

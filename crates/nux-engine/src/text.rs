@@ -1,4 +1,4 @@
-//! Flat DOD pools for rich text shaping, single-shape multi-width-probe Taffy
+//! Flat pools for rich text shaping, single-shape multi-width-probe Taffy
 //! measurement, and O(dirty) glyph outline construction (`TextTable`).
 //!
 //! Key optimization over `mechanical_port`:
@@ -248,7 +248,7 @@ pub struct TextRebuildStats {
     pub texts_rebuilt: usize,
 }
 
-/// Flat DOD pools for all text nodes, styles, runs, axes, features, and font assets.
+/// Flat pools for all text nodes, styles, runs, axes, features, and font assets.
 pub struct TextTable {
     texts: Vec<TextEntry>,
     styles: Vec<TextStyleEntry>,

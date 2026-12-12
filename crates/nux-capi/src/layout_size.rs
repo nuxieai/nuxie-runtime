@@ -51,12 +51,12 @@ pub unsafe extern "C" fn nux_player_layout_size_set(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let changed = if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(mut dod) = dod_cell.try_borrow_mut() else {
+        let changed = if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
                 return NuxStatus::ReentrantCall;
             };
-            let prev = dod.player.layout_size();
-            if dod.player.set_layout_size(width, height).is_err() {
+            let prev = engine.player.layout_size();
+            if engine.player.set_layout_size(width, height).is_err() {
                 return NuxStatus::InvalidArgument;
             }
             prev != (width, height)
@@ -102,11 +102,11 @@ pub unsafe extern "C" fn nux_player_layout_size(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        let (width, height) = if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(dod) = dod_cell.try_borrow() else {
+        let (width, height) = if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(engine) = engine_cell.try_borrow() else {
                 return NuxStatus::ReentrantCall;
             };
-            dod.player.layout_size()
+            engine.player.layout_size()
         } else {
             #[cfg(feature = "legacy-runtime")]
             {
@@ -155,11 +155,11 @@ pub unsafe extern "C" fn nux_player_content_height(
             Ok(guard) => guard,
             Err(status) => return status,
         };
-        if let Some(dod_cell) = player.artboard.dod.as_ref() {
-            let Ok(dod) = dod_cell.try_borrow() else {
+        if let Some(engine_cell) = player.artboard.engine.as_ref() {
+            let Ok(engine) = engine_cell.try_borrow() else {
                 return NuxStatus::ReentrantCall;
             };
-            return match dod.player.scene.awake_content_height() {
+            return match engine.player.scene.awake_content_height() {
                 Some(height) => {
                     unsafe {
                         *out_height = height;

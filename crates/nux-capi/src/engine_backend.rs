@@ -1,4 +1,4 @@
-//! Single-source-of-truth DOD runtime backend for `nux-capi` (`nux_file_new_empty*`).
+//! Single-source-of-truth nux-engine runtime backend for `nux-capi` (`nux_file_new_empty*`).
 //!
 //! Backed directly by `nuxie::engine::{EngineFile, EnginePlayer}` with zero
 //! `mechanical_port` allocations.
@@ -36,7 +36,7 @@ use super::{
     borrowed_byte_slice, register_handle, remove_handle, status_code, with_utf8_view,
 };
 
-/// Convert a C ABI [`SceneObject`] into an [`EngineObjectRef`] on flat command-built DOD surfaces.
+/// Convert a C ABI [`SceneObject`] into an [`EngineObjectRef`] on flat command-built nux-engine surfaces.
 pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObjectRef> {
     if !obj.path.is_empty() || !obj.rows.is_empty() {
         return None;
@@ -49,7 +49,7 @@ pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObje
 
 /// Check whether `.riv` bytes contain only constructs supported by `nux-riv-convert`
 /// and `nux-engine` (no retired ViewModels/DataBind/Listeners/KeyedRowHost/etc.).
-pub(crate) fn can_import_riv_via_dod(bytes: &[u8]) -> bool {
+pub(crate) fn can_import_riv_via_engine(bytes: &[u8]) -> bool {
     let Ok(decoded) = nuxie_binary::read_runtime_file_with_scripting(bytes) else {
         return false;
     };
@@ -100,16 +100,16 @@ pub(crate) fn can_import_riv_via_dod(bytes: &[u8]) -> bool {
     true
 }
 
-/// DOD file state backing `nux_file_new_empty*` and converted `.riv` files with zero
+/// nux-engine file state backing `nux_file_new_empty*` and converted `.riv` files with zero
 /// `mechanical_port` objects.
-pub(crate) struct DodFile {
+pub(crate) struct EngineFileBackend {
     pub(crate) engine: RefCell<EngineFile>,
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
     #[cfg(feature = "scripting")]
     pub(crate) script_host: Rc<RefCell<nuxie::EngineScriptHost>>,
 }
 
-impl DodFile {
+impl EngineFileBackend {
     pub(crate) fn new_empty(
         width: f32,
         height: f32,
@@ -315,7 +315,7 @@ impl DodFile {
     pub(crate) fn commit_artboard_instance(
         &self,
         artboard_index: usize,
-        occ: &DodOccurrence,
+        occ: &EngineOccurrence,
     ) -> bool {
         let batches = occ.player.recorded_batches().to_vec();
         self.engine
@@ -323,7 +323,7 @@ impl DodFile {
             .commit_artboard_batches(artboard_index, batches)
     }
 
-    pub(crate) fn instantiate(&self, artboard_index: usize) -> Result<DodOccurrence, NuxStatus> {
+    pub(crate) fn instantiate(&self, artboard_index: usize) -> Result<EngineOccurrence, NuxStatus> {
         #[cfg(feature = "scripting")]
         let script_backend: Option<Box<dyn nuxie::engine::ExternalScriptBackend>> = Some(Box::new(
             nuxie::EngineScriptBackend::new(Rc::clone(&self.script_host), Rc::clone(&self.factory)),
@@ -335,7 +335,7 @@ impl DodFile {
             .borrow()
             .instantiate_with_script_backend(artboard_index, script_backend)
             .map_err(|_| NuxStatus::InvalidArgument)?;
-        Ok(DodOccurrence {
+        Ok(EngineOccurrence {
             player,
             factory: Rc::clone(&self.factory),
             semantics_enabled: false,
@@ -344,15 +344,15 @@ impl DodFile {
     }
 }
 
-/// Live DOD scene occurrence shared by `NuxArtboardInstance` and `NuxPlayer`.
-pub(crate) struct DodOccurrence {
+/// Live nux-engine scene occurrence shared by `NuxArtboardInstance` and `NuxPlayer`.
+pub(crate) struct EngineOccurrence {
     pub(crate) player: EnginePlayer,
     pub(crate) factory: Rc<RefCell<Box<dyn Factory>>>,
     pub(crate) semantics_enabled: bool,
     pub(crate) semantic_version: u64,
 }
 
-impl DodOccurrence {
+impl EngineOccurrence {
     pub(crate) fn draw_with_renderer(&mut self, renderer: &mut dyn nuxie::Renderer) {
         let mut factory = self.factory.borrow_mut();
         let _ = self.player.draw(renderer, factory.as_mut());
@@ -419,14 +419,14 @@ impl DodOccurrence {
     }
 }
 
-/// C-ABI host driver adapter implementing [`EngineDriver`] for DOD players.
-pub(crate) struct DodCDriver {
+/// C-ABI host driver adapter implementing [`EngineDriver`] for nux-engine players.
+pub(crate) struct EngineCDriver {
     pub(crate) context: *mut c_void,
     pub(crate) drive: NuxPlayerDriverDriveFn,
     pub(crate) release: Option<NuxPlayerDriverReleaseFn>,
 }
 
-impl Drop for DodCDriver {
+impl Drop for EngineCDriver {
     fn drop(&mut self) {
         if let Some(release) = self.release {
             unsafe { release(self.context) };
@@ -434,7 +434,7 @@ impl Drop for DodCDriver {
     }
 }
 
-impl EngineDriver for DodCDriver {
+impl EngineDriver for EngineCDriver {
     fn drive(
         &mut self,
         round: EngineDriverRound<'_>,
@@ -449,7 +449,7 @@ impl EngineDriver for DodCDriver {
             report_stride: std::mem::size_of::<super::player_driver::NuxPlayerDriverReport>(),
         };
         let writer_ptr = Box::into_raw(Box::new(NuxSceneWriter {
-            backend: WriterBackend::Dod(
+            backend: WriterBackend::Engine(
                 (writer as *mut EngineWriter<'_>).cast::<EngineWriter<'static>>(),
             ),
             outcomes: Vec::new(),
@@ -487,7 +487,7 @@ fn engine_ref_to_c_object(r: EngineObjectRef) -> NuxSceneCommandObject {
     }
 }
 
-pub(crate) struct DodCommandApplyOutcome {
+pub(crate) struct EngineCommandApplyOutcome {
     pub(crate) status: NuxStatus,
     pub(crate) stored: CommandOutcome,
     pub(crate) refusal: u32,
@@ -498,11 +498,11 @@ pub(crate) struct DodCommandApplyOutcome {
     pub(crate) rebuilt: bool,
 }
 
-pub(crate) fn apply_dod_commands(
+pub(crate) fn apply_engine_commands(
     writer: &mut EngineWriter<'_>,
     target: Result<SceneObject, CommandRefusal>,
     bytes: &[u8],
-) -> DodCommandApplyOutcome {
+) -> EngineCommandApplyOutcome {
     let target = match target {
         Ok(t) => t,
         Err(refusal) => {
@@ -510,7 +510,7 @@ pub(crate) fn apply_dod_commands(
                 CommandRefusal::Target(err) => super::player_driver::write_status_pub(err),
                 CommandRefusal::Batch(_) | CommandRefusal::Buffer(_) => NuxStatus::InvalidArgument,
             };
-            return DodCommandApplyOutcome {
+            return EngineCommandApplyOutcome {
                 status,
                 stored: CommandOutcome {
                     reason: refusal.to_string(),
@@ -530,10 +530,10 @@ pub(crate) fn apply_dod_commands(
         }
     };
     if !target.path.is_empty() || !target.rows.is_empty() {
-        return DodCommandApplyOutcome {
+        return EngineCommandApplyOutcome {
             status: NuxStatus::NotFound,
             stored: CommandOutcome {
-                reason: "nested artboard paths are not supported on DOD surfaces".to_owned(),
+                reason: "nested artboard paths are not supported on nux-engine surfaces".to_owned(),
                 created: Vec::new(),
                 dropped: Vec::new(),
                 moved: Vec::new(),
@@ -559,7 +559,7 @@ pub(crate) fn apply_dod_commands(
             played,
             ended,
             ..
-        }) => DodCommandApplyOutcome {
+        }) => EngineCommandApplyOutcome {
             status: NuxStatus::Ok,
             stored: CommandOutcome {
                 reason: String::new(),
@@ -582,7 +582,7 @@ pub(crate) fn apply_dod_commands(
             } else {
                 NUX_SCENE_COMMAND_REFUSAL_BUFFER
             };
-            DodCommandApplyOutcome {
+            EngineCommandApplyOutcome {
                 status: NuxStatus::InvalidArgument,
                 stored: CommandOutcome {
                     reason: format!("{err:?}"),
@@ -600,7 +600,7 @@ pub(crate) fn apply_dod_commands(
                 rebuilt: false,
             }
         }
-        Err(ApplyError::Batch(err)) => DodCommandApplyOutcome {
+        Err(ApplyError::Batch(err)) => EngineCommandApplyOutcome {
             status: NuxStatus::InvalidArgument,
             stored: CommandOutcome {
                 reason: format!("{err:?}"),
@@ -620,7 +620,7 @@ pub(crate) fn apply_dod_commands(
     }
 }
 
-pub(crate) struct DodStepConverted {
+pub(crate) struct EngineStepConverted {
     pub(crate) out: EngineStepOutput,
     pub(crate) pointer_results: Vec<NuxPlayerPointerHit>,
     pub(crate) taken_pointers: Vec<i32>,
@@ -630,10 +630,10 @@ pub(crate) struct DodStepConverted {
     pub(crate) runtime_dirty: bool,
 }
 
-pub(crate) fn run_dod_step(
-    occ: &mut DodOccurrence,
+pub(crate) fn run_engine_step(
+    occ: &mut EngineOccurrence,
     step: &NuxPlayerStep,
-) -> Result<DodStepConverted, NuxStatus> {
+) -> Result<EngineStepConverted, NuxStatus> {
     if !step.elapsed_seconds.is_finite() || step.elapsed_seconds < 0.0 {
         return Err(NuxStatus::InvalidArgument);
     }
@@ -851,7 +851,7 @@ pub(crate) fn run_dod_step(
         occ.semantic_version = occ.semantic_version.saturating_add(1);
     }
 
-    Ok(DodStepConverted {
+    Ok(EngineStepConverted {
         out,
         pointer_results,
         taken_pointers,

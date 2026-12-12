@@ -1,4 +1,4 @@
-//! Flat DOD Luau scripting table (`ScriptTable`) backed by `nuxie-luau-vm`.
+//! Flat Luau scripting table (`ScriptTable`) backed by `nuxie-luau-vm`.
 //!
 //! Supports `ScriptedDrawable` (603), `ScriptedLayout` (637), `ScriptedPathEffect` (640),
 //! `ScriptedTransitionCondition` (647), `ScriptedInterpolator` (972), and `ScriptInput*`
@@ -243,7 +243,7 @@ pub struct ScriptAdvanceStats {
     pub owes_time: bool,
 }
 
-/// Flat DOD script runtime backed by a lazily created safe `nuxie_luau_vm::Vm`
+/// Flat script runtime backed by a lazily created safe `nuxie_luau_vm::Vm`
 /// or an optional host-supplied [`ExternalScriptBackend`].
 pub struct ScriptTable {
     vm: Option<Vm>,

@@ -1,4 +1,7 @@
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "legacy-runtime")]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
+#[cfg(feature = "legacy-runtime")]
 use std::cell::{Cell, RefCell};
 
 /// Optional host admission limits around the native source importer.

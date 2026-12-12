@@ -8,6 +8,7 @@
 //! edit an instance's tree through the `NuxSceneWriter` it receives;
 //! the writer is valid only until `drive` returns.
 use std::ffi::c_void;
+#[cfg(feature = "legacy-runtime")]
 use std::thread;
 
 #[cfg(feature = "legacy-runtime")]
@@ -84,13 +85,13 @@ impl<'a> SceneWriter<'a> {
     }
 }
 
-#[cfg(feature = "legacy-runtime")]
-use super::page_status;
 use super::{
     HandleKind, NuxByteView, NuxPlayer, NuxPlayerEventPropertyView, NuxStatus, NuxStringView,
-    enter_handle, event_property_view, ffi_guard, optional_byte_view, register_handle,
-    remove_handle, status_code, struct_size_supports, with_utf8_view, write_caller_struct,
+    enter_handle, ffi_guard, optional_byte_view, struct_size_supports, with_utf8_view,
+    write_caller_struct,
 };
+#[cfg(feature = "legacy-runtime")]
+use super::{event_property_view, page_status, register_handle, remove_handle, status_code};
 
 /// The most rounds a driver is asked in one step. A driver still writing in
 /// the last round is cut off; the step returns unsettled and the next step
@@ -155,6 +156,7 @@ pub const NUX_SCENE_OBJECT_ID_SIZE: usize = std::mem::size_of::<NuxSceneObject>(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SceneObjectFieldPlace {
     pub(crate) offset: usize,
+    #[allow(dead_code)]
     pub(crate) size: usize,
     pub(crate) align: usize,
 }

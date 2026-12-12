@@ -47,6 +47,21 @@ pub struct PointerOutcome {
     pub swipe: Option<SwipeReport>,
 }
 
+impl PointerOutcome {
+    /// Returns `true` when the pointer event landed on or engaged an interactive
+    /// target (pressable, text input, scroll container, drag source, or swipe)
+    /// rather than an inert background node.
+    #[inline]
+    pub fn is_interactive_hit(&self) -> bool {
+        self.pressed_node.is_some()
+            || self.clicked_node.is_some()
+            || self.tapped_text_input.is_some()
+            || self.scroll_active.is_some()
+            || self.drag_active.is_some()
+            || self.swipe.is_some()
+    }
+}
+
 pub struct TextInputEntry {
     pub alive: bool,
     pub node: NodeIdx,

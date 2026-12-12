@@ -6,6 +6,7 @@ pub const NUX_FILE_ASSET_PROVIDER_EXTERNAL_BYTES: u32 = 1 << 0;
 pub const NUX_FILE_ASSET_PROVIDER_VIDEO_PLAYBACK: u32 = 1 << 2;
 pub const NUX_FILE_ASSET_PROVIDER_IMAGE_DECODE: u32 = 1 << 1;
 pub const NUX_FILE_ASSET_CATALOG_HARD_MAX: usize = 4_096;
+#[allow(dead_code)]
 const EXPECTED_ASSET_TEXT_BYTES_HARD_MAX: usize = 4 * 1024 * 1024;
 
 #[repr(u32)]
@@ -102,6 +103,7 @@ pub const NUX_EXPECTED_FILE_ASSET_DESCRIPTOR_V3_SIZE: usize =
     std::mem::size_of::<NuxExpectedFileAssetDescriptor>();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) struct ExpectedFileAssetDescriptor {
     ordinal: usize,
     kind: u32,
@@ -135,6 +137,7 @@ fn descriptor_view(asset: &FileAssetMetadata) -> NuxFileAssetDescriptorView {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) unsafe fn copy_expected_descriptors(
     descriptors: *const NuxExpectedFileAssetDescriptor,
     count: usize,
@@ -285,6 +288,7 @@ mod tests {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_expected_descriptors(
     file: &FileMetadataCatalog,
     expected: &[ExpectedFileAssetDescriptor],

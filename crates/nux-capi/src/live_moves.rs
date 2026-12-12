@@ -2,6 +2,7 @@
 use crate::*;
 // This module decodes and applies requests only. The existing player step
 // boundary owns guards, transactions, effects, publication and failure policy.
+#[cfg_attr(not(feature = "legacy-runtime"), allow(dead_code))]
 pub(super) enum Request {
     Begin(NuxStringView, *const NuxStringView),
     End(NuxStringView, *const NuxStringView),

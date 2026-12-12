@@ -116,7 +116,7 @@ fn field_string_property(
     node: &SemanticNodeRef,
     name: &str,
 ) -> Result<nuxie::runtime::core::CoreHandle, NuxStatus> {
-    use nuxie::runtime::{artboard::Artboard, core::CoreType, text::text_input::TextInput};
+    use nuxie::runtime::{artboard::Artboard, text::text_input::TextInput};
     if name.is_empty() {
         return Err(NuxStatus::InvalidArgument);
     }

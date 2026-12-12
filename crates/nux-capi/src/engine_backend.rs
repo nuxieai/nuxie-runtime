@@ -49,6 +49,7 @@ pub(crate) fn scene_object_to_engine_ref(obj: &SceneObject) -> Option<EngineObje
 
 /// Check whether `.riv` bytes contain only constructs supported by `nux-riv-convert`
 /// and `nux-engine` (no retired ViewModels/DataBind/Listeners/KeyedRowHost/etc.).
+#[allow(dead_code)]
 pub(crate) fn can_import_riv_via_engine(bytes: &[u8]) -> bool {
     let Ok(decoded) = nuxie_binary::read_runtime_file_with_scripting(bytes) else {
         return false;
@@ -221,6 +222,7 @@ impl EngineFileBackend {
         Ok(self.engine.borrow_mut().register_video(name, entry))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn register_script(
         &self,
         name: &str,
@@ -632,6 +634,8 @@ pub(crate) struct EngineStepConverted {
 
 pub(crate) fn run_engine_step(
     occ: &mut EngineOccurrence,
+    player_kind: super::NuxPlayerKind,
+    motion_id: Option<u64>,
     step: &NuxPlayerStep,
 ) -> Result<EngineStepConverted, NuxStatus> {
     if !step.elapsed_seconds.is_finite() || step.elapsed_seconds < 0.0 {
@@ -640,14 +644,31 @@ pub(crate) fn run_engine_step(
 
     let mut input_changes = Vec::new();
     if step.input_count > 0 {
+        if step.input_count > super::NUX_PLAYER_STEP_MAX_INPUTS {
+            return Err(NuxStatus::LimitExceeded);
+        }
         if step.inputs.is_null() {
             return Err(NuxStatus::NullArgument);
         }
         let slice = unsafe { std::slice::from_raw_parts(step.inputs, step.input_count) };
+        let mut total_name_bytes = 0usize;
         for item in slice {
+            if item.name.len > super::NUX_PLAYER_STEP_MAX_INPUT_NAME_BYTES {
+                return Err(NuxStatus::LimitExceeded);
+            }
+            total_name_bytes = total_name_bytes
+                .checked_add(item.name.len)
+                .filter(|total| *total <= super::MAX_PLAYER_STEP_INPUT_NAME_BYTES_TOTAL)
+                .ok_or(NuxStatus::LimitExceeded)?;
             let name = with_utf8_view(item.name, str::to_owned)?;
+            if name.is_empty() {
+                return Err(NuxStatus::InvalidArgument);
+            }
             match item.kind {
                 super::NUX_PLAYER_INPUT_KIND_BOOL => {
+                    if item.bool_value > 1 {
+                        return Err(NuxStatus::InvalidArgument);
+                    }
                     input_changes.push(EngineInputChange::Bool {
                         name,
                         value: item.bool_value != 0,
@@ -673,6 +694,9 @@ pub(crate) fn run_engine_step(
     let mut pointer_events = Vec::new();
     let mut pointer_ids = Vec::new();
     if step.pointer_count > 0 {
+        if step.pointer_count > super::NUX_PLAYER_STEP_MAX_POINTERS {
+            return Err(NuxStatus::LimitExceeded);
+        }
         if step.pointers.is_null() {
             return Err(NuxStatus::NullArgument);
         }
@@ -761,6 +785,37 @@ pub(crate) fn run_engine_step(
                 _ => return Err(NuxStatus::InvalidArgument),
             }
         }
+    }
+
+    if !input_changes.is_empty() {
+        if player_kind != super::NuxPlayerKind::StateMachine {
+            return Err(NuxStatus::NotFound);
+        }
+        let Some(mid) = motion_id else {
+            return Err(NuxStatus::NotFound);
+        };
+        let input_count = occ.player.scene.motions.motion_input_count(mid);
+        for change in &input_changes {
+            let (name, expected_kind) = match change {
+                EngineInputChange::Bool { name, .. } => (name.as_str(), 0u8),
+                EngineInputChange::Number { name, .. } => (name.as_str(), 1u8),
+                EngineInputChange::Trigger { name } => (name.as_str(), 2u8),
+            };
+            let found = (0..input_count).any(|idx| {
+                occ.player
+                    .scene
+                    .motions
+                    .motion_input_at(mid, idx)
+                    .is_some_and(|(n, k)| n == name && k == expected_kind)
+            });
+            if !found {
+                return Err(NuxStatus::NotFound);
+            }
+        }
+    }
+
+    if step.focus_input_count > 0 && player_kind != super::NuxPlayerKind::StateMachine {
+        return Err(NuxStatus::NotFound);
     }
 
     let rev_before = occ.player.scene.revision();

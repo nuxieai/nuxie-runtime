@@ -4996,13 +4996,20 @@ impl Scene {
         self.draw_order.mark_dirty(ctx);
     }
 
-    /// Ensure `owner_node` owns a dedicated `StackingCtxId` when CSS `z-index` or
-    /// `fadeOutside` requires out-of-flow stacking order, and update its sort key.
+    /// Ensure `owner_node` owns a dedicated `StackingCtxId` when CSS `z-index`,
+    /// `fadeOutside`, or `opacity < 1` requires a stacking context, and update its sort key.
     fn sync_box_stacking_ctx(&mut self, owner_node: NodeIdx, owner_box: BoxId) {
         let z_opt = self.layout.z_index(owner_box);
         let fade_outside = self.layout.fade_outside(owner_box);
         let above_rank = self.layout.above_rank(owner_box);
-        let needs_ctx = z_opt.is_some() || fade_outside > 0;
+        let is_translucent = self
+            .transforms
+            .opacity
+            .get(owner_node.as_usize())
+            .copied()
+            .unwrap_or(1.0)
+            < 1.0;
+        let needs_ctx = z_opt.is_some() || fade_outside > 0 || is_translucent;
         let z_index = z_opt.unwrap_or(0);
 
         let parent = self.tree.parent(owner_node);
@@ -5721,8 +5728,15 @@ impl Scene {
                 if let Some(slot) = self.transforms.opacity.get_mut(i)
                     && slot.to_bits() != v.to_bits()
                 {
+                    let was_translucent = *slot < 1.0;
                     *slot = v;
                     self.tree.mark_dirty(idx, DirtyBits::OPACITY);
+                    if was_translucent != (v < 1.0)
+                        && idx != NodeIdx::ROOT
+                        && self.tree.kind(idx) == NodeKind::Box
+                    {
+                        self.sync_box_stacking_ctx(idx, BoxId(self.tree.payload(idx)));
+                    }
                     true
                 } else {
                     false

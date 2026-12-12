@@ -103,15 +103,71 @@ pub enum EnginePressKind {
     Tap,
     Change,
     Submit,
+    Slide,
 }
 
-/// Press or text-field change/submit event emitted during a player step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Press, slider, or text-field change/submit event emitted during a player step.
+#[derive(Clone, Debug, PartialEq)]
 pub struct PressReport {
     pub node: NodeIdx,
     pub object: Option<ObjectRef>,
     pub kind: EnginePressKind,
     pub text: Option<String>,
+    /// Normalized slider position in `[0.0, 1.0]` for [`EnginePressKind::Slide`], else `0.0`.
+    pub value: f32,
+}
+
+/// UTF-16 addressed text-input edit operation applied during a player step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineTextEditKind {
+    Focus,
+    Blur,
+    Select {
+        start: usize,
+        end: usize,
+    },
+    Replace {
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    Mark {
+        text: String,
+        sel_start: usize,
+        sel_end: usize,
+    },
+    Commit,
+    Cancel,
+}
+
+/// One targeted text-input edit submitted in a player step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineTextEdit {
+    pub target: ObjectRef,
+    pub kind: EngineTextEditKind,
+}
+
+/// Read-only state snapshot of a `TextInput` node (UTF-16 offsets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineTextInputState {
+    pub focused: bool,
+    pub obscured: bool,
+    pub utf16_length: usize,
+    pub selection_start: usize,
+    pub selection_end: usize,
+    pub marked: Option<(usize, usize)>,
+}
+
+/// World-space rectangle for a `TextInput` caret or selection run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngineTextInputRect {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub writing_direction: u32,
+    pub contains_start: bool,
+    pub contains_end: bool,
 }
 
 /// Live drawn `TextInput` node snapshot returned by [`Scene::live_text_inputs`].
@@ -1942,10 +1998,15 @@ impl Scene {
         }
     }
 
-    /// Dispatch pointer down at `(x, y)`.
+    /// Dispatch pointer down at `(x, y)` (default pointer ID `0`).
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PointerOutcome {
+        self.pointer_down_with_id(x, y, 0)
+    }
+
+    /// Dispatch pointer down at `(x, y)` for `pointer_id`.
+    pub fn pointer_down_with_id(&mut self, x: f32, y: f32, pointer_id: i32) -> PointerOutcome {
         let prev_focus = self.input.focused_node();
-        let outcome = self.input.pointer_down(
+        let outcome = self.input.pointer_down_with_id(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -1954,19 +2015,43 @@ impl Scene {
             &mut self.scrolls,
             x,
             y,
+            pointer_id,
         );
         if outcome.focused_node != prev_focus {
             self.pending_focus_changed = true;
+            self.revision = self.revision.saturating_add(1);
         }
+        self.flush_blur_committed_text_inputs();
         if let Some((ti_node, world_pos)) = outcome.tapped_text_input {
             self.place_text_input_caret_at_world_pos(ti_node, world_pos);
+            self.revision = self.revision.saturating_add(1);
+        }
+        if let Some((node, value)) = outcome.slide {
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Slide,
+                text: None,
+                value,
+            });
         }
         outcome
     }
 
-    /// Dispatch pointer move at `(x, y)` with frame step `dt`.
+    /// Dispatch pointer move at `(x, y)` with frame step `dt` (default pointer ID `0`).
     pub fn pointer_move(&mut self, x: f32, y: f32, dt: f32) -> PointerOutcome {
-        self.input.pointer_move(
+        self.pointer_move_with_id(x, y, dt, 0)
+    }
+
+    /// Dispatch pointer move at `(x, y)` with frame step `dt` for `pointer_id`.
+    pub fn pointer_move_with_id(
+        &mut self,
+        x: f32,
+        y: f32,
+        dt: f32,
+        pointer_id: i32,
+    ) -> PointerOutcome {
+        let outcome = self.input.pointer_move_with_id(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -1975,12 +2060,28 @@ impl Scene {
             x,
             y,
             dt,
-        )
+            pointer_id,
+        );
+        if let Some((node, value)) = outcome.slide {
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Slide,
+                text: None,
+                value,
+            });
+        }
+        outcome
     }
 
-    /// Dispatch pointer up at `(x, y)`.
+    /// Dispatch pointer up at `(x, y)` (default pointer ID `0`).
     pub fn pointer_up(&mut self, x: f32, y: f32) -> PointerOutcome {
-        let outcome = self.input.pointer_up(
+        self.pointer_up_with_id(x, y, 0)
+    }
+
+    /// Dispatch pointer up at `(x, y)` for `pointer_id`.
+    pub fn pointer_up_with_id(&mut self, x: f32, y: f32, pointer_id: i32) -> PointerOutcome {
+        let outcome = self.input.pointer_up_with_id(
             &self.tree,
             &self.transforms,
             &self.layout,
@@ -1988,7 +2089,17 @@ impl Scene {
             &mut self.scrolls,
             x,
             y,
+            pointer_id,
         );
+        if let Some((node, value)) = outcome.slide {
+            self.pending_presses.push(PressReport {
+                node,
+                object: self.object_ref_for_node(node),
+                kind: EnginePressKind::Slide,
+                text: None,
+                value,
+            });
+        }
         if let Some(node) = outcome.clicked_node
             && !self.semantics.nearest_disabled(&self.tree, node)
         {
@@ -1997,6 +2108,7 @@ impl Scene {
                 object: self.object_ref_for_node(node),
                 kind: EnginePressKind::Tap,
                 text: None,
+                value: 0.0,
             });
             // CSS_LAYOUT §4.8 bubbling: a pressed TextValueRun reports itself
             // first, then bubbles up to enclosing pressable ancestors.
@@ -2011,6 +2123,7 @@ impl Scene {
                             object: self.object_ref_for_node(cursor),
                             kind: EnginePressKind::Tap,
                             text: None,
+                            value: 0.0,
                         });
                     }
                     cursor = self.tree.parent(cursor);
@@ -2026,6 +2139,12 @@ impl Scene {
     /// Cancel any active pointer gesture.
     pub fn pointer_cancel(&mut self) -> PointerOutcome {
         self.input.pointer_cancel(&mut self.scrolls)
+    }
+
+    /// Cancel an active pointer gesture for `pointer_id`.
+    pub fn pointer_cancel_with_id(&mut self, pointer_id: i32) -> PointerOutcome {
+        self.input
+            .pointer_cancel_with_id(&mut self.scrolls, Some(pointer_id))
     }
 
     /// Dispatch a wheel scroll delta `(dx, dy)` at `(x, y)` with nested scroll arbitration:
@@ -2056,6 +2175,16 @@ impl Scene {
         any_changed
     }
 
+    /// Emit `Change` and mark layout dirty for any composing `TextInput` whose
+    /// composition was committed when focus moved away.
+    fn flush_blur_committed_text_inputs(&mut self) {
+        let committed: Vec<(NodeIdx, TextInputId)> =
+            self.input.drain_blur_committed_text_inputs().collect();
+        for (node, id) in committed {
+            self.emit_text_input_change(node, id);
+        }
+    }
+
     /// Focus a target node (or clear focus with `None`).
     pub fn set_focus(&mut self, target: Option<ObjectRef>) -> Option<NodeIdx> {
         let prev = self.input.focused_node();
@@ -2063,7 +2192,9 @@ impl Scene {
         let next = self.input.set_focus(&self.tree, idx);
         if next != prev {
             self.pending_focus_changed = true;
+            self.revision = self.revision.saturating_add(1);
         }
+        self.flush_blur_committed_text_inputs();
         next
     }
 
@@ -2075,7 +2206,9 @@ impl Scene {
             .advance_focus(&self.tree, &self.semantics, reverse);
         if next != prev {
             self.pending_focus_changed = true;
+            self.revision = self.revision.saturating_add(1);
         }
+        self.flush_blur_committed_text_inputs();
         next
     }
 
@@ -2126,12 +2259,20 @@ impl Scene {
         let style_id = self.tree.children(ti_node).find_map(|c| {
             (self.tree.kind(c) == NodeKind::TextStyle).then(|| TextStyleId(self.tree.payload(c)))
         });
-        let display_text = match self.input.text_input(ti_id) {
-            Some(ti) if ti.obscured => "•".repeat(ti.text.chars().count()),
-            Some(ti) => ti.text.clone(),
+        let (display_text, align_value) = match self.input.text_input(ti_id) {
+            Some(ti) if ti.obscured => ("•".repeat(ti.text.chars().count()), ti.align_value),
+            Some(ti) => (ti.text.clone(), ti.align_value),
             None => return,
         };
-        let shaped = self.texts.shape_text_input(style_id, &display_text);
+        let box_width = crate::draw_order::text_input_layout_width(
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+            ti_node,
+        );
+        let shaped =
+            self.texts
+                .shape_text_input_aligned(style_id, &display_text, align_value, box_width);
         let char_idx = shaped.char_for_x(local.x);
         if let Some(ti) = self.input.text_input_mut(ti_id) {
             ti.set_caret_char_index(char_idx);
@@ -2149,21 +2290,34 @@ impl Scene {
             return;
         }
         let ti_id = TextInputId(self.tree.payload(ti_node));
-        let Some((display_text, cursor_char)) = self.input.text_input(ti_id).map(|ti| {
-            let text = if ti.obscured {
-                "•".repeat(ti.text.chars().count())
-            } else {
-                ti.text.clone()
-            };
-            let cursor_char = ti.text[..ti.cursor_byte.min(ti.text.len())].chars().count();
-            (text, cursor_char)
-        }) else {
+        let Some((display_text, cursor_char, align_value)) =
+            self.input.text_input(ti_id).map(|ti| {
+                let text = if ti.obscured {
+                    "•".repeat(ti.text.chars().count())
+                } else {
+                    ti.text.clone()
+                };
+                let cursor_char = ti.text
+                    [..crate::input::clamp_char_boundary(&ti.text, ti.cursor_byte)]
+                    .chars()
+                    .count();
+                (text, cursor_char, ti.align_value)
+            })
+        else {
             return;
         };
         let style_id = self.tree.children(ti_node).find_map(|c| {
             (self.tree.kind(c) == NodeKind::TextStyle).then(|| TextStyleId(self.tree.payload(c)))
         });
-        let shaped = self.texts.shape_text_input(style_id, &display_text);
+        let box_width = crate::draw_order::text_input_layout_width(
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+            ti_node,
+        );
+        let shaped =
+            self.texts
+                .shape_text_input_aligned(style_id, &display_text, align_value, box_width);
         let caret_x = shaped.x_for_char(cursor_char);
         let mut cursor = self.tree.parent(ti_node);
         let mut scroll_id = None;
@@ -2213,6 +2367,7 @@ impl Scene {
 
     fn emit_text_input_change(&mut self, node: NodeIdx, id: TextInputId) {
         self.layout.mark_leaf_dirty(node);
+        self.revision = self.revision.saturating_add(1);
         let value = self.input.text_input(id).map(|ti| ti.text.clone());
         if let Some(existing) = self
             .pending_presses
@@ -2228,6 +2383,7 @@ impl Scene {
             object: self.object_ref_for_node(node),
             kind: EnginePressKind::Change,
             text: value,
+            value: 0.0,
         });
     }
 
@@ -2302,6 +2458,7 @@ impl Scene {
         let id = TextInputId(self.tree.payload(node));
         if let Some(ti) = self.input.text_input_mut(id) {
             ti.select_all();
+            self.revision = self.revision.saturating_add(1);
             return true;
         }
         false
@@ -2323,6 +2480,7 @@ impl Scene {
         let id = TextInputId(self.tree.payload(node));
         if let Some(ti) = self.input.text_input_mut(id) {
             ti.move_caret(direction, to_boundary, extend_selection);
+            self.revision = self.revision.saturating_add(1);
             return true;
         }
         false
@@ -2378,8 +2536,277 @@ impl Scene {
             object: self.object_ref_for_node(node),
             kind: EnginePressKind::Submit,
             text: Some(value),
+            value: 0.0,
         });
         true
+    }
+
+    /// Apply a UTF-16 addressed [`EngineTextEdit`] to a targeted `TextInput` node.
+    pub fn apply_text_edit(&mut self, edit: &EngineTextEdit) -> bool {
+        let Some(idx) = self.resolve_ref(edit.target) else {
+            return false;
+        };
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(idx));
+        if self.input.text_input(id).is_none() {
+            return false;
+        }
+        match &edit.kind {
+            EngineTextEditKind::Focus => {
+                if self.semantics.nearest_disabled(&self.tree, idx) {
+                    return false;
+                }
+                let focused = self.set_focus(Some(edit.target));
+                focused == Some(idx)
+            }
+            EngineTextEditKind::Blur => {
+                if self.input.focused_node() == Some(idx) {
+                    self.set_focus(None);
+                    true
+                } else {
+                    false
+                }
+            }
+            EngineTextEditKind::Select { start, end } => {
+                if let Some(ti) = self.input.text_input_mut(id) {
+                    ti.select_utf16(*start, *end);
+                    self.revision = self.revision.saturating_add(1);
+                    if self.input.focused_node() == Some(idx) {
+                        self.keep_focused_text_input_caret_in_view();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            EngineTextEditKind::Replace { start, end, text } => {
+                let changed = self
+                    .input
+                    .text_input_mut(id)
+                    .is_some_and(|ti| ti.replace_utf16(*start, *end, text));
+                if changed {
+                    self.emit_text_input_change(idx, id);
+                } else {
+                    self.revision = self.revision.saturating_add(1);
+                }
+                if self.input.focused_node() == Some(idx) {
+                    self.keep_focused_text_input_caret_in_view();
+                }
+                true
+            }
+            EngineTextEditKind::Mark {
+                text,
+                sel_start,
+                sel_end,
+            } => {
+                let (dirty, ended_with_change) =
+                    self.input.text_input_mut(id).map_or((false, false), |ti| {
+                        ti.set_marked_text(text, *sel_start, *sel_end)
+                    });
+                if ended_with_change {
+                    self.emit_text_input_change(idx, id);
+                } else {
+                    if dirty {
+                        self.layout.mark_leaf_dirty(idx);
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                }
+                if self.input.focused_node() == Some(idx) {
+                    self.keep_focused_text_input_caret_in_view();
+                }
+                true
+            }
+            EngineTextEditKind::Commit => {
+                let committed = self
+                    .input
+                    .text_input_mut(id)
+                    .is_some_and(|ti| ti.commit_marked_text());
+                if committed {
+                    self.emit_text_input_change(idx, id);
+                } else {
+                    self.revision = self.revision.saturating_add(1);
+                }
+                if self.input.focused_node() == Some(idx) {
+                    self.keep_focused_text_input_caret_in_view();
+                }
+                committed
+            }
+            EngineTextEditKind::Cancel => {
+                let canceled = self
+                    .input
+                    .text_input_mut(id)
+                    .is_some_and(|ti| ti.cancel_marked_text());
+                if canceled {
+                    self.layout.mark_leaf_dirty(idx);
+                    self.revision = self.revision.saturating_add(1);
+                    if self.input.focused_node() == Some(idx) {
+                        self.keep_focused_text_input_caret_in_view();
+                    }
+                }
+                canceled
+            }
+        }
+    }
+
+    /// Read UTF-16 editing/composition state for a `TextInput` node.
+    pub fn text_input_state(
+        &self,
+        target: ObjectRef,
+    ) -> Result<EngineTextInputState, EngineTextFieldError> {
+        let idx = self
+            .resolve_ref(target)
+            .ok_or(EngineTextFieldError::NotFound)?;
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return Err(EngineTextFieldError::NotATextInput);
+        }
+        let id = TextInputId(self.tree.payload(idx));
+        let ti = self
+            .input
+            .text_input(id)
+            .ok_or(EngineTextFieldError::NotATextInput)?;
+        let (selection_start, selection_end) = ti.selection_utf16_range();
+        Ok(EngineTextInputState {
+            focused: self.input.focused_node() == Some(idx),
+            obscured: ti.obscured,
+            utf16_length: ti.utf16_len(),
+            selection_start,
+            selection_end,
+            marked: ti.marked_utf16_range(),
+        })
+    }
+
+    fn shape_text_input_node_readonly(
+        &self,
+        idx: NodeIdx,
+        ti: &crate::input::TextInputEntry,
+    ) -> crate::text::TextInputShaped {
+        let style_id = self.tree.children(idx).find_map(|c| {
+            (self.tree.kind(c) == NodeKind::TextStyle).then(|| TextStyleId(self.tree.payload(c)))
+        });
+        let display_text = if ti.obscured {
+            "•".repeat(ti.text.chars().count())
+        } else {
+            ti.text.clone()
+        };
+        let box_width = crate::draw_order::text_input_layout_width(
+            &self.tree,
+            &self.layout,
+            &self.transforms,
+            idx,
+        );
+        self.texts
+            .shape_text_input_readonly(style_id, &display_text, ti.align_value, box_width)
+    }
+
+    /// World-space caret rectangle at `utf16_offset` inside a `TextInput`.
+    pub fn text_input_caret_rect(
+        &self,
+        target: ObjectRef,
+        utf16_offset: usize,
+    ) -> Result<EngineTextInputRect, EngineTextFieldError> {
+        let idx = self
+            .resolve_ref(target)
+            .ok_or(EngineTextFieldError::NotFound)?;
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return Err(EngineTextFieldError::NotATextInput);
+        }
+        let id = TextInputId(self.tree.payload(idx));
+        let ti = self
+            .input
+            .text_input(id)
+            .ok_or(EngineTextFieldError::NotATextInput)?;
+        let shaped = self.shape_text_input_node_readonly(idx, ti);
+        let byte = crate::input::utf16_to_byte_floor(&ti.text, utf16_offset);
+        let char_idx = ti.text[..byte].chars().count();
+        let cx = shaped.x_for_char(char_idx);
+        let world = self.transforms.world(idx);
+        let rect = world_rect_from_local(world, cx, 0.0, cx + 1.0, shaped.height);
+        Ok(EngineTextInputRect {
+            min_x: rect.min_x,
+            min_y: rect.min_y,
+            max_x: rect.max_x,
+            max_y: rect.max_y,
+            writing_direction: 0,
+            contains_start: true,
+            contains_end: true,
+        })
+    }
+
+    /// World-space selection rectangles for UTF-16 range `(start_utf16, end_utf16)`.
+    pub fn text_input_selection_rects(
+        &self,
+        target: ObjectRef,
+        start_utf16: usize,
+        end_utf16: usize,
+    ) -> Result<Vec<EngineTextInputRect>, EngineTextFieldError> {
+        let idx = self
+            .resolve_ref(target)
+            .ok_or(EngineTextFieldError::NotFound)?;
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return Err(EngineTextFieldError::NotATextInput);
+        }
+        let id = TextInputId(self.tree.payload(idx));
+        let ti = self
+            .input
+            .text_input(id)
+            .ok_or(EngineTextFieldError::NotATextInput)?;
+        let (lo_u16, hi_u16) = (start_utf16.min(end_utf16), start_utf16.max(end_utf16));
+        let lo_byte = crate::input::utf16_to_byte_floor(&ti.text, lo_u16);
+        let hi_byte = if lo_u16 == hi_u16 {
+            lo_byte
+        } else {
+            crate::input::utf16_to_byte_ceil(&ti.text, hi_u16)
+        };
+        if lo_byte >= hi_byte {
+            return Ok(Vec::new());
+        }
+        let shaped = self.shape_text_input_node_readonly(idx, ti);
+        let lo_char = ti.text[..lo_byte].chars().count();
+        let hi_char = ti.text[..hi_byte].chars().count();
+        let x0 = shaped.x_for_char(lo_char);
+        let x1 = shaped.x_for_char(hi_char);
+        let world = self.transforms.world(idx);
+        let rect = world_rect_from_local(world, x0.min(x1), 0.0, x0.max(x1), shaped.height);
+        Ok(vec![EngineTextInputRect {
+            min_x: rect.min_x,
+            min_y: rect.min_y,
+            max_x: rect.max_x,
+            max_y: rect.max_y,
+            writing_direction: 0,
+            contains_start: true,
+            contains_end: true,
+        }])
+    }
+
+    /// Closest UTF-16 code-unit offset for world-space point `(x, y)` in a `TextInput`.
+    pub fn text_input_offset_at(
+        &self,
+        target: ObjectRef,
+        x: f32,
+        y: f32,
+    ) -> Result<usize, EngineTextFieldError> {
+        let idx = self
+            .resolve_ref(target)
+            .ok_or(EngineTextFieldError::NotFound)?;
+        if self.tree.kind(idx) != NodeKind::TextInput {
+            return Err(EngineTextFieldError::NotATextInput);
+        }
+        let id = TextInputId(self.tree.payload(idx));
+        let ti = self
+            .input
+            .text_input(id)
+            .ok_or(EngineTextFieldError::NotATextInput)?;
+        let mut inv = Mat2D::default();
+        if !self.transforms.world(idx).invert(&mut inv) {
+            return Ok(0);
+        }
+        let local = inv * Vec2D::new(x, y);
+        let shaped = self.shape_text_input_node_readonly(idx, ti);
+        let char_idx = shaped.char_for_x(local.x);
+        let utf16_offset: usize = ti.text.chars().take(char_idx).map(char::len_utf16).sum();
+        Ok(utf16_offset)
     }
 
     /// Read the current text value of a `TextInput` node.
@@ -2661,6 +3088,7 @@ impl Scene {
             object,
             kind: EnginePressKind::Tap,
             text: None,
+            value: 0.0,
         });
         Some(true)
     }
@@ -2863,6 +3291,27 @@ impl Scene {
         moved
     }
 
+    /// Set or clear a host-reported intrinsic natural `(width, height)` for a
+    /// `LayoutBox` island. Returns `Ok(true)` when the stored natural size changed.
+    pub fn set_island_natural_size(
+        &mut self,
+        object_ref: ObjectRef,
+        size: Option<(f32, f32)>,
+    ) -> Result<bool, EngineIslandError> {
+        let idx = self
+            .resolve_ref(object_ref)
+            .ok_or(EngineIslandError::NotFound)?;
+        if !self.tree.kind(idx).is_layout_box() {
+            return Err(EngineIslandError::NotABox);
+        }
+        let box_id = BoxId(self.tree.payload(idx));
+        let changed = self.layout.set_box_natural_size(box_id, size);
+        if changed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        Ok(changed)
+    }
+
     /// Read platform-view island placement geometry for a `LayoutBox` node.
     pub fn island_frame(
         &self,
@@ -2887,13 +3336,37 @@ impl Scene {
         let world = self.transforms.world(idx);
         let opacity = self.transforms.render_opacity(idx);
 
-        let mut ancestors = Vec::new();
-        let mut cursor = self.tree.parent(idx);
-        while cursor.is_some() {
-            ancestors.push(cursor);
-            cursor = self.tree.parent(cursor);
+        // Detect when `idx` or any ancestor is the element of an active surface flight.
+        // Lifted subtrees draw at the root level (matching `draw_order.rs`), escaping all
+        // ancestor clips and `ASLEEP | COLLAPSED | HIDDEN_IN_PLACE` flags above the lifted root.
+        // An active surface flight that is NOT currently lifted (unsolvable lift) hides the box.
+        let mut lifted_root: Option<NodeIdx> = None;
+        let mut unsolvable_flight = false;
+        let mut flight_cursor = idx;
+        while flight_cursor.is_some() {
+            if let Some(is_lifted) = self.flights.surface_flight_state(flight_cursor) {
+                if is_lifted {
+                    lifted_root = Some(flight_cursor);
+                } else {
+                    unsolvable_flight = true;
+                }
+                break;
+            }
+            flight_cursor = self.tree.parent(flight_cursor);
         }
-        ancestors.reverse();
+
+        let mut ancestors = Vec::new();
+        if lifted_root != Some(idx) {
+            let mut cursor = self.tree.parent(idx);
+            while cursor.is_some() {
+                ancestors.push(cursor);
+                if lifted_root == Some(cursor) {
+                    break;
+                }
+                cursor = self.tree.parent(cursor);
+            }
+            ancestors.reverse();
+        }
 
         let (surf_w, surf_h) = self.viewport_size();
         let mut clips = Vec::new();
@@ -2971,12 +3444,28 @@ impl Scene {
             }
         }
 
-        let hidden_flag = self.tree.any_in_ancestry_has_flag(
-            idx,
-            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0),
-        );
+        let hide_mask =
+            NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::HIDDEN_IN_PLACE.0);
+        let hidden_flag = if let Some(stop_at) = lifted_root {
+            let mut hidden = false;
+            let mut cursor = idx;
+            while cursor.is_some() {
+                if self.tree.flags(cursor).intersects(hide_mask) {
+                    hidden = true;
+                    break;
+                }
+                if cursor == stop_at {
+                    break;
+                }
+                cursor = self.tree.parent(cursor);
+            }
+            hidden
+        } else {
+            self.tree.any_in_ancestry_has_flag(idx, hide_mask)
+        };
         let css_hidden = self.layout.is_css_hidden(box_id);
-        let visible = !hidden_flag
+        let visible = !unsolvable_flight
+            && !hidden_flag
             && !css_hidden
             && !clipped_away
             && rect.width > 0.0
@@ -3292,6 +3781,7 @@ impl Scene {
             if !valid {
                 self.input.set_focus(&self.tree, None);
                 self.pending_focus_changed = true;
+                self.flush_blur_committed_text_inputs();
             }
         }
         let mut layout = self.layout.solve(
@@ -3479,6 +3969,10 @@ impl Scene {
         let press_owes_time =
             self.layout
                 .advance_press_looks(dt, &self.tree, &self.input, &self.semantics);
+        let (caret_owes_time, caret_toggled) = self.input.advance_caret_blink(&self.tree, dt);
+        if caret_toggled {
+            self.revision = self.revision.saturating_add(1);
+        }
         self.presentation_tick = self.presentation_tick.saturating_add(1);
         AdvanceStats {
             motion,
@@ -3493,6 +3987,7 @@ impl Scene {
                 || video.owes_time
                 || script.owes_time
                 || press_owes_time
+                || caret_owes_time
                 || self.flights.owes_time(),
         }
     }
@@ -5470,6 +5965,7 @@ impl Scene {
                             if blur {
                                 self.input.set_focus(&self.tree, None);
                                 self.pending_focus_changed = true;
+                                self.flush_blur_committed_text_inputs();
                             }
                         }
                     }
@@ -5493,6 +5989,7 @@ impl Scene {
                             {
                                 self.input.set_focus(&self.tree, None);
                                 self.pending_focus_changed = true;
+                                self.flush_blur_committed_text_inputs();
                             }
                             if self
                                 .input
@@ -5800,6 +6297,19 @@ fn propagate_stacking_ctx(tree: &mut TreeTable, root: NodeIdx, ctx: StackingCtxI
             c = tree.next_sibling(c);
         }
     }
+}
+
+fn world_rect_from_local(world: Mat2D, x0: f32, y0: f32, x1: f32, y1: f32) -> Aabb {
+    let c0 = world * Vec2D::new(x0, y0);
+    let c1 = world * Vec2D::new(x1, y0);
+    let c2 = world * Vec2D::new(x0, y1);
+    let c3 = world * Vec2D::new(x1, y1);
+    Aabb::new(
+        c0.x.min(c1.x).min(c2.x).min(c3.x),
+        c0.y.min(c1.y).min(c2.y).min(c3.y),
+        c0.x.max(c1.x).max(c2.x).max(c3.x),
+        c0.y.max(c1.y).max(c2.y).max(c3.y),
+    )
 }
 
 #[cfg(test)]
@@ -7031,9 +7541,9 @@ mod tests {
         // Tab -> TextInput focused with select_all_on_focus; typing replaces & respects max_chars.
         assert_eq!(scene.advance_focus(false), Some(ti));
         assert!(scene.insert_text("Hello\nWorld"));
-        assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("HelloWor"));
+        assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("Hello Wo"));
         assert!(scene.backspace());
-        assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("HelloWo"));
+        assert_eq!(scene.text_input_value(ObjectRef::Id(5)), Some("Hello W"));
     }
 
     #[test]
@@ -8512,5 +9022,891 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn univ_7223_island_frame_lifted_flight_escapes_clips_and_hidden_ancestors() {
+        use crate::flight::{
+            PROP_LIVE_FLIGHT_FADE, PROP_LIVE_FLIGHT_KEY, PROP_LIVE_FLIGHT_PATH_X,
+            PROP_LIVE_FLIGHT_PROGRESS, PROP_LIVE_FLIGHT_SIZE_MODE, TYPE_LIVE_FLIGHT,
+        };
+        use crate::nxcb::SurfaceFlightRef;
+
+        let mut scene = Scene::with_size(400.0, 300.0);
+        let inset_top_kind = css_keys::INSET_TOP_KIND;
+        let inset_left_kind = css_keys::INSET_TOP_KIND + 9;
+        let mut b = NxcbBuilder::new();
+        // Clipped & hidden ancestor box (1) -> lifted flight root (3) -> inner clipped wrapper (5) -> island box (7).
+        // Destination target box (20) at (200, 120, 100x50).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(2), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_left_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(2), inset_top_kind + 1, 0.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 80.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 2) // hidden clip
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_Y, 2) // hidden clip
+            .set_unsigned(ObjectRef::Id(2), css_keys::VISIBILITY, 1) // hidden in place!
+            // Lifted flight root (3)
+            .create(3, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(4, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_unsigned(ObjectRef::Id(4), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(4), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(4), css_keys::HEIGHT_KIND + 1, 50.0)
+            // Inner wrapper (5) inside lifted subtree with overflow: hidden
+            .create(5, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(3)), None)
+            .create(6, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(5)), None)
+            .set_unsigned(ObjectRef::Id(6), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::WIDTH_KIND + 1, 90.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(6), css_keys::HEIGHT_KIND + 1, 45.0)
+            .set_unsigned(ObjectRef::Id(6), css_keys::OVERFLOW_X, 2)
+            .set_unsigned(ObjectRef::Id(6), css_keys::OVERFLOW_Y, 2)
+            // Island child (7)
+            .create(7, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(5)), None)
+            .create(8, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(7)), None)
+            .set_unsigned(ObjectRef::Id(8), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::WIDTH_KIND + 1, 60.0)
+            .set_unsigned(ObjectRef::Id(8), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(8), css_keys::HEIGHT_KIND + 1, 30.0)
+            // Destination endpoint box (20) at (200, 120)
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::POSITION, 2)
+            .set_unsigned(ObjectRef::Id(21), inset_left_kind, 1)
+            .set_number(ObjectRef::Id(21), inset_left_kind + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(21), inset_top_kind, 1)
+            .set_number(ObjectRef::Id(21), inset_top_kind + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 100.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 50.0)
+            // LiveFlight record (progress=0.5, pathX=10, fade=0.6)
+            .create(30, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(30), PROP_LIVE_FLIGHT_KEY, 1)
+            .set_unsigned(ObjectRef::Id(30), PROP_LIVE_FLIGHT_SIZE_MODE, 0)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_PATH_X, 10.0)
+            .set_number(ObjectRef::Id(30), PROP_LIVE_FLIGHT_FADE, 0.6);
+
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        // Before flight: hidden ancestor hides island and emits ancestor clip (1) + inner clip (5).
+        let before = scene.island_frame(ObjectRef::Id(7)).expect("before");
+        assert!(!before.visible);
+        assert_eq!(before.clips.len(), 2);
+
+        // Begin active surface flight lifting box 3 from (0,0) to (200,120).
+        let mut fb = NxcbBuilder::new();
+        fb.begin_flights(&[SurfaceFlightRef {
+            record: ObjectRef::Id(30),
+            element: ObjectRef::Id(3),
+            from: ObjectRef::Id(3),
+            to: ObjectRef::Id(20),
+            anchor: ObjectRef::Loaded(0),
+            from_row_root: None,
+            to_row_root: None,
+        }]);
+        scene.apply_command_buffer(&fb.finish()).expect("begin");
+        scene.advance(0.0);
+
+        // While lifted: visible=true, lifted pose (tx = 0->200 at 0.5 + 10 = 110, ty = 60),
+        // lifted opacity (0.6), and ONLY the inner clip (5), NOT the ancestor clip (1)!
+        let lifted = scene.island_frame(ObjectRef::Id(7)).expect("lifted");
+        assert!(
+            lifted.visible,
+            "island inside lifted flight must be visible"
+        );
+        assert!(
+            (lifted.world[4] - 110.0).abs() < 0.5 && (lifted.world[5] - 60.0).abs() < 0.5,
+            "expected lifted pose (110, 60), got ({}, {})",
+            lifted.world[4],
+            lifted.world[5]
+        );
+        assert!((lifted.opacity - 0.6).abs() < 1e-3);
+        assert_eq!(
+            lifted.clips.len(),
+            1,
+            "must keep only inner clip inside lifted subtree, dropping ancestor clip"
+        );
+        assert!((lifted.clips[0].max_x - 90.0).abs() < 1e-3);
+
+        // Unsolvable lift: Layout-mode flight to a newly created asleep 0x0 target (31)
+        // cannot capture `to`, so `currently_lifted == false` -> visible = false!
+        let mut ub = NxcbBuilder::new();
+        ub.end_flights()
+            .create(
+                31,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(20)),
+            )
+            .sleep(true, &[ObjectRef::Id(31)])
+            .create(32, TYPE_LIVE_FLIGHT, Some(ObjectRef::Loaded(0)), None)
+            .set_unsigned(ObjectRef::Id(32), PROP_LIVE_FLIGHT_KEY, 2)
+            .set_unsigned(ObjectRef::Id(32), PROP_LIVE_FLIGHT_SIZE_MODE, 1)
+            .set_number(ObjectRef::Id(32), PROP_LIVE_FLIGHT_PROGRESS, 0.5)
+            .begin_flights(&[SurfaceFlightRef {
+                record: ObjectRef::Id(32),
+                element: ObjectRef::Id(3),
+                from: ObjectRef::Id(3),
+                to: ObjectRef::Id(31),
+                anchor: ObjectRef::Loaded(0),
+                from_row_root: None,
+                to_row_root: None,
+            }]);
+        scene
+            .apply_command_buffer(&ub.finish())
+            .expect("unsolvable");
+        scene.advance(0.0);
+
+        let unsolvable = scene.island_frame(ObjectRef::Id(7)).expect("unsolvable");
+        assert!(
+            !unsolvable.visible,
+            "unsolvable active surface flight must report visible=false"
+        );
+    }
+
+    #[test]
+    fn univ_7520_island_natural_size_composes_with_css_layout() {
+        let mut scene = Scene::with_size(400.0, 300.0);
+        let pad_top = css_keys::PADDING_TOP;
+        let pad_right = css_keys::PADDING_TOP + 2;
+        let pad_bottom = css_keys::PADDING_TOP + 4;
+        let pad_left = css_keys::PADDING_TOP + 6;
+        let mut b = NxcbBuilder::new();
+        // Column flex container (1) with align-items: flex-start so auto-sized children hug content.
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::DISPLAY, 1)
+            .set_unsigned(ObjectRef::Id(2), css_keys::FLEX_DIRECTION, 2)
+            .set_unsigned(ObjectRef::Id(2), css_keys::ALIGN_ITEMS, 4)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 400.0)
+            // Box A (10): width: auto; height: auto + padding 10px left/right, 5px top/bottom
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_number(ObjectRef::Id(11), pad_left, 10.0)
+            .set_number(ObjectRef::Id(11), pad_right, 10.0)
+            .set_number(ObjectRef::Id(11), pad_top, 5.0)
+            .set_number(ObjectRef::Id(11), pad_bottom, 5.0)
+            // Box B (20): explicit width=150, height: auto, min-height=60, max-width=120
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Id(1)),
+                Some(ObjectRef::Id(10)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 150.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::MAX_WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::MAX_WIDTH_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::MIN_HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::MIN_HEIGHT_KIND + 1, 60.0);
+
+        scene.apply_command_buffer(&b.finish()).expect("apply");
+        scene.advance(0.0);
+
+        // Before setting natural size, Box A content is 0x0 (border-box 20x10 from padding).
+        let a_before = scene.island_frame(ObjectRef::Id(10)).expect("a_before");
+        assert!((a_before.frame.max_x - 20.0).abs() < 1e-3);
+        assert!((a_before.frame.max_y - 10.0).abs() < 1e-3);
+
+        // Set natural size (120, 44) on Box A -> content = 120x44, border-box = 140x54.
+        assert_eq!(
+            scene.set_island_natural_size(ObjectRef::Id(10), Some((120.0, 44.0))),
+            Ok(true)
+        );
+        // Setting identical natural size is a no-op returning Ok(false).
+        assert_eq!(
+            scene.set_island_natural_size(ObjectRef::Id(10), Some((120.0, 44.0))),
+            Ok(false)
+        );
+        // Set natural size (200, 30) on Box B -> width clamped by max-width=120, height floored by min-height=60.
+        assert_eq!(
+            scene.set_island_natural_size(ObjectRef::Id(20), Some((200.0, 30.0))),
+            Ok(true)
+        );
+        scene.advance(0.0);
+
+        let a_after = scene.island_frame(ObjectRef::Id(10)).expect("a_after");
+        assert!((a_after.frame.max_x - 140.0).abs() < 1e-3);
+        assert!((a_after.frame.max_y - 54.0).abs() < 1e-3);
+        assert!((a_after.content.width() - 120.0).abs() < 1e-3);
+        assert!((a_after.content.height() - 44.0).abs() < 1e-3);
+
+        let b_after = scene.island_frame(ObjectRef::Id(20)).expect("b_after");
+        assert!((b_after.frame.max_x - 120.0).abs() < 1e-3);
+        assert!((b_after.frame.max_y - 60.0).abs() < 1e-3);
+
+        // Clear natural size on Box A -> reverts back to 20x10 padding-only size.
+        assert_eq!(
+            scene.set_island_natural_size(ObjectRef::Id(10), None),
+            Ok(true)
+        );
+        scene.advance(0.0);
+        let a_cleared = scene.island_frame(ObjectRef::Id(10)).expect("a_cleared");
+        assert!((a_cleared.frame.max_x - 20.0).abs() < 1e-3);
+        assert!((a_cleared.frame.max_y - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn univ_7142_slider_pointer_capture_clamping_and_scroll_exclusion() {
+        use crate::scroll::{PROP_DRAG_DIRECTION, PROP_SCROLL_INTERACTIVE, TYPE_SCROLL_CONSTRAINT};
+
+        let mut scene = Scene::with_size(300.0, 120.0);
+        let pad_right = css_keys::PADDING_TOP + 2;
+        let pad_left = css_keys::PADDING_TOP + 6;
+        let mut b = NxcbBuilder::new();
+        // Horizontal interactive scroll container (1) holding wide content (3) and slider box (5).
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 300.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 120.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::OVERFLOW_X, 3)
+            .create(3, TYPE_SCROLL_CONSTRAINT, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(3), PROP_DRAG_DIRECTION, 0) // horizontal
+            .set_bool(ObjectRef::Id(3), PROP_SCROLL_INTERACTIVE, true)
+            // Slider box (10): width 220 with 10px left/right padding -> content width 200.
+            .create(10, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Id(1)), None)
+            .create(
+                11,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(10)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(11), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(11), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::WIDTH_KIND + 1, 220.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(11), css_keys::HEIGHT_KIND + 1, 40.0)
+            .set_number(ObjectRef::Id(11), pad_left, 10.0)
+            .set_number(ObjectRef::Id(11), pad_right, 10.0)
+            .set_unsigned(ObjectRef::Id(11), css_keys::PRESSABLE, 2) // slider track!
+            // Zero-width slider box (20) to verify safe 0.0 value.
+            .create(
+                20,
+                TYPE_LAYOUT_COMPONENT,
+                Some(ObjectRef::Loaded(0)),
+                Some(ObjectRef::Id(1)),
+            )
+            .create(
+                21,
+                css_keys::LAYOUT_CSS_STYLE,
+                Some(ObjectRef::Id(20)),
+                None,
+            )
+            .set_unsigned(ObjectRef::Id(21), css_keys::BOX_SIZING, 1)
+            .set_unsigned(ObjectRef::Id(21), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::WIDTH_KIND + 1, 20.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(21), css_keys::HEIGHT_KIND + 1, 20.0)
+            .set_number(ObjectRef::Id(21), pad_left, 10.0)
+            .set_number(ObjectRef::Id(21), pad_right, 10.0)
+            .set_unsigned(ObjectRef::Id(21), css_keys::PRESSABLE, 2);
+
+        scene.apply_command_buffer(&b.finish()).expect("slider");
+        let _ = scene.step(0.0);
+
+        // Tap at x=60 (local 60 -> (60-10)/200 = 0.25), drag to x=210 (1.0), drag beyond x=260 (clamped 1.0),
+        // foreign pointer 99 ignored, release at x=110 (0.5).
+        let down = scene.pointer_down_with_id(60.0, 20.0, 7);
+        assert!(down.slide.is_some());
+        let mv1 = scene.pointer_move_with_id(210.0, 80.0, 0.016, 7);
+        assert!(mv1.slide.is_some());
+        let mv_foreign = scene.pointer_move_with_id(10.0, 20.0, 0.016, 99);
+        assert!(mv_foreign.slide.is_none());
+        let mv2 = scene.pointer_move_with_id(260.0, 20.0, 0.016, 7);
+        assert!(mv2.slide.is_some());
+        let up = scene.pointer_up_with_id(110.0, 20.0, 7);
+        assert!(up.slide.is_some());
+        assert!(up.clicked_node.is_none());
+
+        let rep = scene.step(0.016);
+        assert_eq!(rep.presses.len(), 4);
+        assert!(rep.presses.iter().all(|p| p.kind == EnginePressKind::Slide));
+        assert!((rep.presses[0].value - 0.25).abs() < 1e-3);
+        assert!((rep.presses[1].value - 1.0).abs() < 1e-3);
+        assert!((rep.presses[2].value - 1.0).abs() < 1e-3);
+        assert!((rep.presses[3].value - 0.5).abs() < 1e-3);
+
+        // Parent horizontal scroll container must not have scrolled during slider drag.
+        let scroll_node = scene.resolve_ref(ObjectRef::Id(1)).unwrap();
+        let sid = scene.scrolls.scroll_for_node(scroll_node).unwrap();
+        assert_eq!(scene.scrolls.scroll(sid).unwrap().offset_x, 0.0);
+
+        // Zero content width slider reports 0.0 safely.
+        let z_idx = scene.resolve_ref(ObjectRef::Id(20)).unwrap();
+        let z_world = scene.transforms.world(z_idx);
+        let z_down = scene.pointer_down_with_id(z_world[4] + 10.0, z_world[5] + 10.0, 8);
+        assert_eq!(z_down.slide, Some((z_idx, 0.0)));
+        scene.pointer_up_with_id(z_world[4] + 10.0, z_world[5] + 10.0, 8);
+    }
+
+    #[test]
+    fn univ_7170_text_input_marked_text_held_writes_blink_align_and_utf16() {
+        use crate::input::{
+            PROP_TEXT_INPUT_ALIGN, PROP_TEXT_INPUT_MAX_CHARS, PROP_TEXT_INPUT_MULTILINE,
+            PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
+        use nuxie_render_api::RecordingFactory;
+
+        const TYPE_TEXT_INPUT_CURSOR: u16 = 571;
+        const TYPE_TEXT_INPUT_TEXT: u16 = 572;
+
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto");
+
+        let mut scene = Scene::with_size(300.0, 100.0);
+        scene.set_default_font(font);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(3, TYPE_TEXT_INPUT, Some(ObjectRef::Id(1)), None)
+            .set_text(ObjectRef::Id(3), PROP_TEXT_INPUT_TEXT, "ab")
+            .set_bool(ObjectRef::Id(3), PROP_TEXT_INPUT_MULTILINE, false)
+            .set_unsigned(ObjectRef::Id(3), PROP_TEXT_INPUT_MAX_CHARS, 5)
+            .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+            .create(5, TYPE_TEXT_INPUT_TEXT, Some(ObjectRef::Id(3)), None)
+            .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+            .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xff112233)
+            .create(8, TYPE_TEXT_INPUT_CURSOR, Some(ObjectRef::Id(3)), None)
+            .create(9, TYPE_FILL, Some(ObjectRef::Id(8)), None)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xffff0000);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        let ti_ref = ObjectRef::Id(3);
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Focus,
+        }));
+        // Place caret between 'a' and 'b'.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Select { start: 1, end: 1 },
+        }));
+
+        // 1. Mark text exceeding max_characters=5 while composing: NO cut while composing!
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Mark {
+                text: "123456".to_owned(),
+                sel_start: 2,
+                sel_end: 4,
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti_ref), Some("a123456b"));
+        let st_marked = scene.text_input_state(ti_ref).expect("state");
+        assert_eq!(st_marked.marked, Some((1, 7)));
+        assert_eq!((st_marked.selection_start, st_marked.selection_end), (3, 5));
+
+        // Drawing while composing emits text glyphs + composition underline in text paint color.
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        scene.draw(&mut renderer, &mut factory);
+        let stream = factory.canonical_recording().stream().to_owned();
+        assert!(
+            stream.matches("color=0xff112233").count() >= 2,
+            "expected text glyphs AND composition underline draw in text paint color:\n{stream}"
+        );
+
+        // 2. Cancel composition restores pre_mark_text ("ab").
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Cancel,
+        }));
+        assert_eq!(scene.text_input_value(ti_ref), Some("ab"));
+        assert_eq!(scene.text_input_state(ti_ref).unwrap().marked, None);
+
+        // 3. Re-mark "123456" at offset 1 ("ab" has 2 chars, max=5 -> room=3 for committed run).
+        // Commit trims ONLY the committed run to "123", leaving suffix 'b' intact -> "a123b".
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Mark {
+                text: "123456".to_owned(),
+                sel_start: 6,
+                sel_end: 6,
+            },
+        }));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Commit,
+        }));
+        assert_eq!(scene.text_input_value(ti_ref), Some("a123b"));
+
+        // 4. Held outside write while composing: stashed until Commit flushes it.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Mark {
+                text: "zz".to_owned(),
+                sel_start: 2,
+                sel_end: 2,
+            },
+        }));
+        let mut ext = NxcbBuilder::new();
+        ext.set_text(ti_ref, PROP_TEXT_INPUT_TEXT, "ext");
+        scene.apply_command_buffer(&ext.finish()).expect("ext");
+        // Still composing -> external write did NOT clobber active composition!
+        assert_eq!(scene.text_input_value(ti_ref), Some("a123zzb"));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Commit,
+        }));
+        // Flushed after commit!
+        assert_eq!(scene.text_input_value(ti_ref), Some("ext"));
+
+        // 5. One-line normalization (\r\n, \n, \r -> single space ' ') + emoji UTF-16 round-trip.
+        let mut uncapped = NxcbBuilder::new();
+        uncapped.set_unsigned(ti_ref, PROP_TEXT_INPUT_MAX_CHARS, 0);
+        scene
+            .apply_command_buffer(&uncapped.finish())
+            .expect("uncap");
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Replace {
+                start: 0,
+                end: 100,
+                text: "a\r\n😀\nb\rc".to_owned(),
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti_ref), Some("a 😀 b c"));
+        // UTF-16 offsets: 'a'(0..1), ' '(1..2), '😀'(2..4), ' '(4..5), 'b'(5..6), ' '(6..7), 'c'(7..8)
+        let st_emoji = scene.text_input_state(ti_ref).unwrap();
+        assert_eq!(st_emoji.utf16_length, 8);
+        for offset in [0usize, 1, 2, 4, 5, 6, 7, 8] {
+            let rect = scene.text_input_caret_rect(ti_ref, offset).unwrap();
+            let hit = scene
+                .text_input_offset_at(ti_ref, rect.min_x, (rect.min_y + rect.max_y) * 0.5)
+                .unwrap();
+            assert_eq!(hit, offset, "round-trip failed for utf16 offset {offset}");
+        }
+        // Mid-surrogate offset (3) snaps safely without panicking.
+        let mid_rect = scene.text_input_caret_rect(ti_ref, 3).unwrap();
+        let emoji_start_rect = scene.text_input_caret_rect(ti_ref, 2).unwrap();
+        assert!((mid_rect.min_x - emoji_start_rect.min_x).abs() < 1e-3);
+
+        // 6. Alignment shifts caret X cleanly (Right > Center > Left inside 200px field).
+        let left_x = scene.text_input_caret_rect(ti_ref, 0).unwrap().min_x;
+        let mut align_b = NxcbBuilder::new();
+        align_b.set_unsigned(ti_ref, PROP_TEXT_INPUT_ALIGN, 2); // Center
+        scene.apply_command_buffer(&align_b.finish()).unwrap();
+        let center_x = scene.text_input_caret_rect(ti_ref, 0).unwrap().min_x;
+        let mut align_r = NxcbBuilder::new();
+        align_r.set_unsigned(ti_ref, PROP_TEXT_INPUT_ALIGN, 1); // Right
+        scene.apply_command_buffer(&align_r.finish()).unwrap();
+        let right_x = scene.text_input_caret_rect(ti_ref, 0).unwrap().min_x;
+        assert!(
+            left_x < center_x && center_x < right_x,
+            "expected left ({left_x}) < center ({center_x}) < right ({right_x})"
+        );
+
+        // 7. Caret blink: 0.5s on / 0.5s off, reset on selection change.
+        let mut f_on = RecordingFactory::new();
+        let mut r_on = f_on.make_renderer();
+        scene.draw(&mut r_on, &mut f_on);
+        assert!(
+            f_on.canonical_recording()
+                .stream()
+                .contains("color=0xffff0000")
+        );
+
+        scene.advance(0.6); // enters hidden phase [0.5, 1.0)
+        let mut f_off = RecordingFactory::new();
+        let mut r_off = f_off.make_renderer();
+        scene.draw(&mut r_off, &mut f_off);
+        assert!(
+            !f_off
+                .canonical_recording()
+                .stream()
+                .contains("color=0xffff0000")
+        );
+
+        // Selection change resets blink to visible immediately!
+        scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Select { start: 0, end: 0 },
+        });
+        let mut f_reset = RecordingFactory::new();
+        let mut r_reset = f_reset.make_renderer();
+        scene.draw(&mut r_reset, &mut f_reset);
+        assert!(
+            f_reset
+                .canonical_recording()
+                .stream()
+                .contains("color=0xffff0000")
+        );
+    }
+
+    #[test]
+    fn univ_7170_multiline_flip_to_single_line_while_composing_emoji_draws_safely() {
+        use crate::input::{PROP_TEXT_INPUT_MULTILINE, PROP_TEXT_INPUT_TEXT, TYPE_TEXT_INPUT};
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
+        use nuxie_render_api::RecordingFactory;
+
+        const TYPE_TEXT_INPUT_CURSOR: u16 = 571;
+        const TYPE_TEXT_INPUT_TEXT: u16 = 572;
+
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto");
+        let mut scene = Scene::with_size(300.0, 100.0);
+        scene.set_default_font(font);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(3, TYPE_TEXT_INPUT, Some(ObjectRef::Id(1)), None)
+            .set_bool(ObjectRef::Id(3), PROP_TEXT_INPUT_MULTILINE, true)
+            .set_text(ObjectRef::Id(3), PROP_TEXT_INPUT_TEXT, "\r\n")
+            .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+            .create(5, TYPE_TEXT_INPUT_TEXT, Some(ObjectRef::Id(3)), None)
+            .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+            .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xff112233)
+            .create(8, TYPE_TEXT_INPUT_CURSOR, Some(ObjectRef::Id(3)), None)
+            .create(9, TYPE_FILL, Some(ObjectRef::Id(8)), None)
+            .create(10, TYPE_SOLID_COLOR, Some(ObjectRef::Id(9)), None)
+            .set_color(ObjectRef::Id(10), PROP_SOLID_COLOR_VALUE, 0xffff0000);
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        scene.advance(0.0);
+
+        let ti_ref = ObjectRef::Id(3);
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Focus,
+        }));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Select { start: 2, end: 2 },
+        }));
+        // Mark an emoji after "\r\n" so marked_range starts at byte 2 (which becomes mid-emoji
+        // after "\r\n" collapses to 1-byte " ").
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti_ref,
+            kind: EngineTextEditKind::Mark {
+                text: "😀".to_owned(),
+                sel_start: 0,
+                sel_end: 2,
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti_ref), Some("\r\n😀"));
+
+        let mut flip = NxcbBuilder::new();
+        flip.set_bool(ti_ref, PROP_TEXT_INPUT_MULTILINE, false);
+        scene.apply_command_buffer(&flip.finish()).expect("flip");
+        assert_eq!(scene.text_input_value(ti_ref), Some(" 😀"));
+        assert_eq!(scene.text_input_state(ti_ref).unwrap().marked, None);
+
+        // Must draw cleanly without mid-UTF-8 char-boundary panics.
+        let mut factory = RecordingFactory::new();
+        let mut renderer = factory.make_renderer();
+        scene.draw(&mut renderer, &mut factory);
+    }
+
+    #[test]
+    fn univ_7170_held_outside_text_non_commit_exit_empty_mark_blur_and_selection_blink() {
+        use crate::input::{
+            PROP_TEXT_INPUT_MAX_CHARS, PROP_TEXT_INPUT_MULTILINE, PROP_TEXT_INPUT_TEXT,
+            TYPE_TEXT_INPUT,
+        };
+        use crate::shape::{PROP_SOLID_COLOR_VALUE, TYPE_FILL, TYPE_SOLID_COLOR};
+        use crate::text::{PROP_TEXT_STYLE_FONT_SIZE, TYPE_TEXT_STYLE};
+        use nuxie_render_api::RecordingFactory;
+
+        const TYPE_TEXT_INPUT_TEXT: u16 = 572;
+
+        let font = nux_kernels::text::font_hb::HbFont::decode(include_bytes!(
+            "../../../fixtures/fonts/roboto-input.ttf"
+        ))
+        .expect("decode roboto");
+        let mut scene = Scene::with_size(300.0, 120.0);
+        scene.set_default_font(font);
+        let mut b = NxcbBuilder::new();
+        b.create(1, TYPE_LAYOUT_COMPONENT, Some(ObjectRef::Loaded(0)), None)
+            .create(2, css_keys::LAYOUT_CSS_STYLE, Some(ObjectRef::Id(1)), None)
+            .set_unsigned(ObjectRef::Id(2), css_keys::WIDTH_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::WIDTH_KIND + 1, 200.0)
+            .set_unsigned(ObjectRef::Id(2), css_keys::HEIGHT_KIND, 1)
+            .set_number(ObjectRef::Id(2), css_keys::HEIGHT_KIND + 1, 40.0)
+            .create(3, TYPE_TEXT_INPUT, Some(ObjectRef::Id(1)), None)
+            .set_bool(ObjectRef::Id(3), PROP_TEXT_INPUT_MULTILINE, false)
+            .set_text(ObjectRef::Id(3), PROP_TEXT_INPUT_TEXT, "abc")
+            .create(4, TYPE_TEXT_STYLE, Some(ObjectRef::Id(3)), None)
+            .set_number(ObjectRef::Id(4), PROP_TEXT_STYLE_FONT_SIZE, 16.0)
+            .create(5, TYPE_TEXT_INPUT_TEXT, Some(ObjectRef::Id(3)), None)
+            .create(6, TYPE_FILL, Some(ObjectRef::Id(5)), None)
+            .create(7, TYPE_SOLID_COLOR, Some(ObjectRef::Id(6)), None)
+            .set_color(ObjectRef::Id(7), PROP_SOLID_COLOR_VALUE, 0xff112233)
+            // Second field (10) to test focus transfer blur-commit.
+            .create(10, TYPE_TEXT_INPUT, Some(ObjectRef::Id(1)), None)
+            .set_bool(ObjectRef::Id(10), PROP_TEXT_INPUT_MULTILINE, false)
+            .set_text(ObjectRef::Id(10), PROP_TEXT_INPUT_TEXT, "two");
+        scene.apply_command_buffer(&b.finish()).expect("setup");
+        let _ = scene.step(0.0);
+
+        let ti1 = ObjectRef::Id(3);
+        let ti2 = ObjectRef::Id(10);
+
+        // 1. Non-commit exit (Replace, Backspace, Delete, Insert, Undo) clears stale held_outside_text.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Focus,
+        }));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: "x".to_owned(),
+                sel_start: 1,
+                sel_end: 1,
+            },
+        }));
+        let mut stale = NxcbBuilder::new();
+        stale.set_text(ti1, PROP_TEXT_INPUT_TEXT, "stale");
+        scene.apply_command_buffer(&stale.finish()).expect("stale");
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Replace {
+                start: 0,
+                end: 4,
+                text: "fresh".to_owned(),
+            },
+        }));
+        // A later Commit must NOT flush "stale" onto "fresh".
+        assert!(!scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Commit,
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("fresh"));
+        let _ = scene.step(0.0);
+
+        // Same check for backspace exiting composition.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: "y".to_owned(),
+                sel_start: 1,
+                sel_end: 1,
+            },
+        }));
+        let mut stale2 = NxcbBuilder::new();
+        stale2.set_text(ti1, PROP_TEXT_INPUT_TEXT, "stale2");
+        scene
+            .apply_command_buffer(&stale2.finish())
+            .expect("stale2");
+        assert!(scene.backspace());
+        assert!(!scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Commit,
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("fresh"));
+        let _ = scene.step(0.0);
+
+        // 2. Mark { text: "" } after replacing a selection emits Change, and flushing held text emits Change.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Replace {
+                start: 0,
+                end: 10,
+                text: "abc".to_owned(),
+            },
+        }));
+        let _ = scene.step(0.0);
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Select { start: 1, end: 2 },
+        }));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: "z".to_owned(),
+                sel_start: 1,
+                sel_end: 1,
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("azc"));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: String::new(),
+                sel_start: 0,
+                sel_end: 0,
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("ac"));
+        let rep_empty = scene.step(0.0);
+        assert!(
+            rep_empty
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Change && p.text.as_deref() == Some("ac")),
+            "expected Change(\"ac\") when empty Mark ended composition with net change"
+        );
+
+        // Empty Mark flushing held_outside_text emits Change too.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: "w".to_owned(),
+                sel_start: 1,
+                sel_end: 1,
+            },
+        }));
+        let mut held = NxcbBuilder::new();
+        held.set_text(ti1, PROP_TEXT_INPUT_TEXT, "flushed");
+        scene.apply_command_buffer(&held.finish()).expect("held");
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: String::new(),
+                sel_start: 0,
+                sel_end: 0,
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("flushed"));
+        let rep_held = scene.step(0.0);
+        assert!(
+            rep_held
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Change && p.text.as_deref() == Some("flushed")),
+            "expected Change(\"flushed\") when empty Mark flushed held_outside_text"
+        );
+
+        // 3. Blurring a composing field commits with max_characters cut, emits Change, and draws no underline.
+        let mut cap = NxcbBuilder::new();
+        cap.set_unsigned(ti1, PROP_TEXT_INPUT_MAX_CHARS, 5);
+        scene.apply_command_buffer(&cap.finish()).expect("cap");
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Replace {
+                start: 0,
+                end: 20,
+                text: "ab".to_owned(),
+            },
+        }));
+        let _ = scene.step(0.0);
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Select { start: 1, end: 1 },
+        }));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Mark {
+                text: "123456".to_owned(),
+                sel_start: 6,
+                sel_end: 6,
+            },
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("a123456b"));
+
+        // Moving focus to ti2 blurs ti1 -> commits "123456" trimmed to "123" -> "a123b".
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti2,
+            kind: EngineTextEditKind::Focus,
+        }));
+        assert_eq!(scene.text_input_value(ti1), Some("a123b"));
+        assert_eq!(scene.text_input_state(ti1).unwrap().marked, None);
+        let rep_blur = scene.step(0.0);
+        assert!(
+            rep_blur
+                .presses
+                .iter()
+                .any(|p| p.kind == EnginePressKind::Change && p.text.as_deref() == Some("a123b")),
+            "expected Change(\"a123b\") when blur committed active composition"
+        );
+        // Unfocused ti1 must draw glyphs only (1 paint use, no composition underline).
+        let mut f_unfocused = RecordingFactory::new();
+        let mut r_unfocused = f_unfocused.make_renderer();
+        scene.draw(&mut r_unfocused, &mut f_unfocused);
+        assert_eq!(
+            f_unfocused
+                .canonical_recording()
+                .stream()
+                .matches("color=0xff112233")
+                .count(),
+            1
+        );
+
+        // 4. Caret blink does not wake (`owes_time == false`) when selection is non-empty.
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Focus,
+        }));
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Select { start: 2, end: 2 },
+        }));
+        assert!(
+            scene.advance(0.016).owes_time,
+            "collapsed caret should owe time for blink"
+        );
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Select { start: 1, end: 4 },
+        }));
+        assert!(
+            !scene.advance(0.016).owes_time,
+            "non-empty selection must not wake for caret blink"
+        );
+        assert!(
+            !scene.advance(0.6).owes_time,
+            "non-empty selection must stay idle across blink boundary"
+        );
+        assert!(scene.apply_text_edit(&EngineTextEdit {
+            target: ti1,
+            kind: EngineTextEditKind::Select { start: 4, end: 4 },
+        }));
+        assert!(
+            scene.advance(0.016).owes_time,
+            "collapsing selection resumes caret blink"
+        );
     }
 }

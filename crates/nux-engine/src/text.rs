@@ -1049,6 +1049,46 @@ impl TextTable {
         None
     }
 
+    fn resolve_style_font_readonly(&self, style_id: TextStyleId) -> Option<FontRef> {
+        let style = self.styles.get(style_id.as_usize())?;
+        if !style.alive {
+            return None;
+        }
+        if !style.font_options_dirty && style.resolved_font.is_some() {
+            return style.resolved_font.clone();
+        }
+        let base = self
+            .fonts
+            .get(&style.font_asset_id)
+            .cloned()
+            .or_else(|| self.default_font.clone())?;
+        let coords: Vec<Coord> = style
+            .axes
+            .iter()
+            .filter_map(|&aid| self.axes.get(aid as usize))
+            .filter(|a| a.alive && a.tag != 0)
+            .map(|a| Coord {
+                axis: a.tag,
+                value: a.value,
+            })
+            .collect();
+        let features: Vec<Feature> = style
+            .features
+            .iter()
+            .filter_map(|&fid| self.features.get(fid as usize))
+            .filter(|f| f.alive && f.tag != 0)
+            .map(|f| Feature {
+                tag: f.tag,
+                value: f.value,
+            })
+            .collect();
+        if coords.is_empty() && features.is_empty() {
+            Some(base)
+        } else {
+            Some(base.with_options(&coords, &features))
+        }
+    }
+
     fn resolve_style_font(&mut self, style_id: TextStyleId) -> Option<FontRef> {
         let style = self.styles.get(style_id.as_usize())?;
         if !style.alive {
@@ -2116,15 +2156,57 @@ impl TextTable {
         })
     }
 
-    /// Shape a single-line `TextInput` using its child `TextStyle` with CSS line-box metrics.
+    /// Shape a single-line `TextInput` using its child `TextStyle` with CSS line-box metrics
+    /// (left-aligned, intrinsic width).
     pub fn shape_text_input(
         &mut self,
         style_id: Option<TextStyleId>,
         display_text: &str,
     ) -> TextInputShaped {
+        self.shape_text_input_aligned(style_id, display_text, 0, 0.0)
+    }
+
+    /// Shape a single-line `TextInput` using its child `TextStyle`, honoring
+    /// horizontal alignment (`0=Left, 1=Right, 2=Center`) inside `box_width`.
+    pub fn shape_text_input_aligned(
+        &mut self,
+        style_id: Option<TextStyleId>,
+        display_text: &str,
+        align_value: u32,
+        box_width: f32,
+    ) -> TextInputShaped {
+        if let Some(sid) = style_id {
+            let _ = self.resolve_style_font(sid);
+        }
+        self.shape_text_input_readonly(style_id, display_text, align_value, box_width)
+    }
+
+    /// Read-only variant of [`Self::shape_text_input_aligned`] for immutable scene queries.
+    pub fn shape_text_input_readonly(
+        &self,
+        style_id: Option<TextStyleId>,
+        display_text: &str,
+        align_value: u32,
+        box_width: f32,
+    ) -> TextInputShaped {
+        let align = match align_value {
+            1 => TextAlign::Right,
+            2 => TextAlign::Center,
+            _ => TextAlign::Left,
+        };
+        let box_w = if box_width.is_finite() && box_width > 0.0 {
+            box_width
+        } else {
+            0.0
+        };
+        let empty_start_x = match align {
+            TextAlign::Right => box_w,
+            TextAlign::Center => box_w * 0.5,
+            TextAlign::Left | TextAlign::Unknown(_) => 0.0,
+        };
         let Some((font, font_size, line_height, letter_spacing)) = style_id
             .and_then(|sid| {
-                let font = self.resolve_style_font(sid)?;
+                let font = self.resolve_style_font_readonly(sid)?;
                 let style = self.styles.get(sid.as_usize()).filter(|s| s.alive)?;
                 Some((
                     font,
@@ -2153,9 +2235,11 @@ impl TextTable {
                 paragraphs: Vec::new(),
                 lines: Vec::new(),
                 width: 0.0,
+                layout_width: box_w,
                 height: font_size,
                 baseline: font_size * 0.8,
-                char_xs: vec![0.0; display_text.chars().count() + 1],
+                align,
+                char_xs: vec![empty_start_x; display_text.chars().count() + 1],
             };
         };
         let strut = TextRun {
@@ -2186,9 +2270,11 @@ impl TextTable {
                 paragraphs: Vec::new(),
                 lines: Vec::new(),
                 width: 0.0,
+                layout_width: box_w,
                 height: strut_height,
                 baseline: strut_baseline,
-                char_xs: vec![0.0],
+                align,
+                char_xs: vec![empty_start_x],
             };
         }
         let codepoints: Vec<Unichar> = display_text.chars().map(u32::from).collect();
@@ -2220,8 +2306,8 @@ impl TextTable {
             GlyphLine::compute_css_line_spacing(
                 &mut para_lines,
                 &paragraph.runs,
-                para_w,
-                TextAlign::Left,
+                box_w.max(para_w),
+                align,
                 &strut,
             );
             if pidx == 0
@@ -2235,10 +2321,11 @@ impl TextTable {
             lines.push(para_lines);
         }
         let height = if total_h > 0.0 { total_h } else { strut_height };
+        let layout_width = box_w.max(max_w);
         let mut char_xs = vec![0.0f32; char_count + 1];
+        let mut start_x = 0.0f32;
         let mut cursor_x = 0.0f32;
         let mut filled = vec![false; char_count + 1];
-        filled[0] = true;
         let mut ellipsis_run = GlyphRun::new(0);
         if let (Some(paragraph), Some(line)) =
             (paragraphs.first(), lines.first().and_then(|pl| pl.first()))
@@ -2246,14 +2333,17 @@ impl TextTable {
             let ordered = OrderedLine::new(
                 paragraph,
                 line,
-                max_w,
-                TextAlign::Left,
+                layout_width,
+                align,
                 false,
                 true,
                 &mut ellipsis_run,
                 line.baseline,
             );
-            cursor_x = ordered.start_x();
+            start_x = ordered.start_x();
+            cursor_x = start_x;
+            char_xs[0] = start_x;
+            filled[0] = true;
             let mut itr = ordered.begin();
             let end = ordered.end();
             while itr != end {
@@ -2272,19 +2362,25 @@ impl TextTable {
                 }
                 itr.advance();
             }
+        } else {
+            char_xs[0] = start_x;
+            filled[0] = true;
         }
         for i in 1..=char_count {
             if !filled[i] {
                 char_xs[i] = char_xs[i - 1];
             }
         }
-        char_xs[char_count] = max_w.max(cursor_x);
+        let run_width = (cursor_x - start_x).max(max_w);
+        char_xs[char_count] = start_x + run_width;
         TextInputShaped {
             paragraphs,
             lines,
-            width: max_w.max(cursor_x),
+            width: run_width,
+            layout_width: box_w.max(run_width),
             height,
             baseline: first_baseline,
+            align,
             char_xs,
         }
     }
@@ -2309,8 +2405,10 @@ pub struct TextInputShaped {
     pub paragraphs: Vec<Paragraph>,
     pub lines: Vec<Vec<GlyphLine>>,
     pub width: f32,
+    pub layout_width: f32,
     pub height: f32,
     pub baseline: f32,
+    pub align: TextAlign,
     /// X offset for each character boundary `0..=char_count`.
     pub char_xs: Vec<f32>,
 }
@@ -2349,6 +2447,7 @@ impl TextInputShaped {
         let mut has_glyphs = false;
         let mut ellipsis_run = GlyphRun::new(0);
         let mut y = 0.0f32;
+        let line_width = self.layout_width.max(self.width);
         for (pidx, paragraph) in self.paragraphs.iter().enumerate() {
             let Some(para_lines) = self.lines.get(pidx) else {
                 continue;
@@ -2357,8 +2456,8 @@ impl TextInputShaped {
                 let ordered = OrderedLine::new(
                     paragraph,
                     line,
-                    self.width,
-                    TextAlign::Left,
+                    line_width,
+                    self.align,
                     false,
                     true,
                     &mut ellipsis_run,

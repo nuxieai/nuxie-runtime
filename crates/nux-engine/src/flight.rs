@@ -272,6 +272,24 @@ impl FlightTable {
             .any(|f| f.currently_lifted && f.element == node)
     }
 
+    /// Surface-flight status for `node`:
+    /// - `None`: `node` is not the element of any active surface flight.
+    /// - `Some(true)`: `node` has an active surface flight and is currently lifted.
+    /// - `Some(false)`: `node` has an active surface flight that could not lift.
+    #[inline]
+    pub fn surface_flight_state(&self, node: NodeIdx) -> Option<bool> {
+        let mut found = false;
+        for f in &self.active_surface {
+            if f.element == node {
+                if f.currently_lifted {
+                    return Some(true);
+                }
+                found = true;
+            }
+        }
+        found.then_some(false)
+    }
+
     /// Return all node indices currently lifted by an active in-place surface flight, in flight order.
     pub fn active_surface_lifted_nodes(&self) -> Vec<NodeIdx> {
         let mut out = Vec::with_capacity(self.active_surface.len());

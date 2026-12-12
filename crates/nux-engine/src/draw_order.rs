@@ -1529,7 +1529,13 @@ impl DrawOrder {
                 } else {
                     ti.text.clone()
                 };
-                let shaped = texts.shape_text_input(style_id, &display_text);
+                let box_width = text_input_layout_width(tree, layout, transforms, node);
+                let shaped = texts.shape_text_input_aligned(
+                    style_id,
+                    &display_text,
+                    ti.align_value,
+                    box_width,
+                );
                 let world = transforms.world(node);
                 let is_focused = input.focused_node() == Some(node);
                 let (sel_lo_byte, sel_hi_byte) = ti.selection_byte_range();
@@ -1595,13 +1601,68 @@ impl DrawOrder {
                     }
                 }
 
-                // 3. Caret bar (1pt wide, full CSS line height) when focused and selection is empty.
+                // 2b. Composition underline under `marked_range` (text paint color; heavier under selected clause).
+                if is_focused
+                    && let Some((m_lo_byte, m_hi_byte)) = ti.marked_range
+                    && let Some(pid) = text_paint_id
+                    && shapes.paint(pid).is_some_and(|p| p.visible)
+                {
+                    let m_lo_clamped = crate::input::clamp_char_boundary(&ti.text, m_lo_byte);
+                    let m_hi_clamped = crate::input::clamp_char_boundary(&ti.text, m_hi_byte);
+                    if m_lo_clamped < m_hi_clamped {
+                        let m_lo_char = ti.text[..m_lo_clamped].chars().count();
+                        let m_hi_char = ti.text[..m_hi_clamped].chars().count();
+                        let mx0 = shaped.x_for_char(m_lo_char);
+                        let mx1 = shaped.x_for_char(m_hi_char);
+                        if mx1 > mx0 && shaped.height > 0.0 {
+                            let uy = (shaped.baseline + 2.0).min((shaped.height - 2.0).max(0.0));
+                            let mut raw = RawPath::default();
+                            raw.move_to(mx0, uy);
+                            raw.line_to(mx1, uy);
+                            raw.line_to(mx1, uy + 1.0);
+                            raw.line_to(mx0, uy + 1.0);
+                            raw.close();
+                            let clause_lo = sel_lo_byte.max(m_lo_clamped);
+                            let clause_hi = sel_hi_byte.min(m_hi_clamped);
+                            if clause_lo < clause_hi {
+                                let cx0 = shaped.x_for_char(ti.text[..clause_lo].chars().count());
+                                let cx1 = shaped.x_for_char(ti.text[..clause_hi].chars().count());
+                                if cx1 > cx0 {
+                                    raw.move_to(cx0, uy);
+                                    raw.line_to(cx1, uy);
+                                    raw.line_to(cx1, uy + 2.0);
+                                    raw.line_to(cx0, uy + 2.0);
+                                    raw.close();
+                                }
+                            }
+                            shapes.ensure_paint_opacity(pid, opacity, factory);
+                            if let Some(rp) =
+                                shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
+                            {
+                                let path = self
+                                    .text_input_rp
+                                    .get_or_insert_with(|| factory.make_empty_render_path());
+                                path.rewind();
+                                path.fill_rule(FillRule::NonZero);
+                                path.add_raw_path(raw.as_render_path_ref());
+                                renderer.save();
+                                renderer.transform(RenderMat2D(*world.values()));
+                                renderer.draw_path(path.as_ref(), rp);
+                                renderer.restore();
+                                drew_any = true;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Caret bar (1pt wide, full CSS line height) when focused, selection is empty, and blink phase is visible.
                 if is_focused
                     && sel_lo_byte == sel_hi_byte
+                    && ti.caret_visible()
                     && let Some(pid) = caret_paint_id
                     && shapes.paint(pid).is_some_and(|p| p.visible)
                 {
-                    let cursor_char = ti.text[..ti.cursor_byte.min(ti.text.len())].chars().count();
+                    let cursor_char = ti.text[..sel_lo_byte].chars().count();
                     let cx = shaped.x_for_char(cursor_char);
                     if shaped.height > 0.0 {
                         shapes.ensure_paint_opacity(pid, opacity, factory);
@@ -2057,4 +2118,29 @@ fn premultiplied_color_lerp(from: u32, to: u32, t: f32) -> u32 {
     };
     let pack = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     (pack(a) << 24) | (pack(r) << 16) | (pack(g) << 8) | pack(b)
+}
+
+/// Effective horizontal layout width for aligning a `TextInput` node.
+pub(crate) fn text_input_layout_width(
+    tree: &TreeTable,
+    layout: &LayoutTable,
+    transforms: &TransformTable,
+    node: NodeIdx,
+) -> f32 {
+    let leaf_w = layout.leaf_solved_rect(node).width;
+    let parent = tree.parent(node);
+    let parent_w =
+        if parent.is_some() && parent != NodeIdx::ROOT && tree.kind(parent) == NodeKind::Box {
+            layout
+                .solved_content_rect(BoxId(tree.payload(parent)))
+                .width
+        } else {
+            0.0
+        };
+    let fallback_w = transforms
+        .width
+        .get(node.as_usize())
+        .copied()
+        .unwrap_or(0.0);
+    leaf_w.max(parent_w).max(fallback_w)
 }

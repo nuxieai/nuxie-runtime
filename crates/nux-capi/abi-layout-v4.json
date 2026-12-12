@@ -1084,7 +1084,7 @@
     },
     {
       "name": "NuxPlayerPress",
-      "size": 80,
+      "size": 88,
       "alignment": 8,
       "fields": [
         {
@@ -1122,6 +1122,10 @@
         {
           "name": "row_key_count",
           "offset": 72
+        },
+        {
+          "name": "value",
+          "offset": 80
         }
       ]
     },
@@ -1189,7 +1193,7 @@
     },
     {
       "name": "NuxPlayerStep",
-      "size": 72,
+      "size": 88,
       "alignment": 8,
       "fields": [
         {
@@ -1227,6 +1231,14 @@
         {
           "name": "focus_input_count",
           "offset": 64
+        },
+        {
+          "name": "text_edits",
+          "offset": 72
+        },
+        {
+          "name": "text_edit_count",
+          "offset": 80
         }
       ]
     },
@@ -1317,6 +1329,45 @@
         {
           "name": "row_key_count",
           "offset": 48
+        }
+      ]
+    },
+    {
+      "name": "NuxPlayerTextEdit",
+      "size": 112,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "target",
+          "offset": 8
+        },
+        {
+          "name": "kind",
+          "offset": 72
+        },
+        {
+          "name": "range_start",
+          "offset": 76
+        },
+        {
+          "name": "range_end",
+          "offset": 80
+        },
+        {
+          "name": "sel_start",
+          "offset": 84
+        },
+        {
+          "name": "sel_end",
+          "offset": 88
+        },
+        {
+          "name": "text",
+          "offset": 96
         }
       ]
     },
@@ -2240,6 +2291,92 @@
         {
           "name": "layout_ancestor_max_y",
           "offset": 112
+        }
+      ]
+    },
+    {
+      "name": "NuxTextInputRect",
+      "size": 32,
+      "alignment": 4,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "min_x",
+          "offset": 4
+        },
+        {
+          "name": "min_y",
+          "offset": 8
+        },
+        {
+          "name": "max_x",
+          "offset": 12
+        },
+        {
+          "name": "max_y",
+          "offset": 16
+        },
+        {
+          "name": "writing_direction",
+          "offset": 20
+        },
+        {
+          "name": "contains_start",
+          "offset": 24
+        },
+        {
+          "name": "contains_end",
+          "offset": 28
+        }
+      ]
+    },
+    {
+      "name": "NuxTextInputState",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        {
+          "name": "struct_size",
+          "offset": 0
+        },
+        {
+          "name": "render_revision",
+          "offset": 8
+        },
+        {
+          "name": "focused",
+          "offset": 16
+        },
+        {
+          "name": "obscured",
+          "offset": 20
+        },
+        {
+          "name": "utf16_length",
+          "offset": 24
+        },
+        {
+          "name": "selection_start",
+          "offset": 28
+        },
+        {
+          "name": "selection_end",
+          "offset": 32
+        },
+        {
+          "name": "has_marked",
+          "offset": 36
+        },
+        {
+          "name": "marked_start",
+          "offset": 40
+        },
+        {
+          "name": "marked_end",
+          "offset": 44
         }
       ]
     },

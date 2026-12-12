@@ -524,6 +524,392 @@ pub unsafe extern "C" fn nux_player_scene_text_copy(
     })
 }
 
+/// Step-named UTF-16 editing and composition state for one `TextInput`.
+/// Canonical 0/1 flags for `focused`, `obscured`, and `has_marked`.
+/// Initialize `struct_size` to `sizeof(NuxTextInputState)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NuxTextInputState {
+    pub struct_size: u32,
+    pub render_revision: u64,
+    pub focused: u32,
+    pub obscured: u32,
+    pub utf16_length: u32,
+    pub selection_start: u32,
+    pub selection_end: u32,
+    pub has_marked: u32,
+    pub marked_start: u32,
+    pub marked_end: u32,
+}
+
+const NUX_TEXT_INPUT_STATE_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxTextInputState, marked_end) + std::mem::size_of::<u32>();
+
+/// World-space rectangle for a `TextInput` caret or selection run, read from a step.
+/// `writing_direction` is 0 for left-to-right and 1 for right-to-left.
+/// `contains_start` and `contains_end` are canonical 0/1 flags.
+/// Initialize `struct_size` to `sizeof(NuxTextInputRect)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NuxTextInputRect {
+    pub struct_size: u32,
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub writing_direction: u32,
+    pub contains_start: u32,
+    pub contains_end: u32,
+}
+
+const NUX_TEXT_INPUT_RECT_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxTextInputRect, contains_end) + std::mem::size_of::<u32>();
+
+fn text_input_step_is_current(player: &NuxPlayer, step: &NuxPlayerStepResult) -> bool {
+    step.status == NuxStatus::Ok
+        && step
+            .occurrence
+            .upgrade()
+            .is_some_and(|owner| Rc::ptr_eq(&owner, &player.artboard))
+        && step.scheduling.render_revision != 0
+        && step.scheduling.render_revision == player.artboard.render_revision.get()
+}
+
+/// Read UTF-16 editing and composition state for `object` from the state named
+/// by `step`. Stale or foreign steps return `HANDLE_MISMATCH`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_text_input_state(
+    player: *const NuxPlayer,
+    step: *const NuxPlayerStepResult,
+    object: *const NuxSceneObject,
+    out: *mut NuxTextInputState,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let _player = enter_status_handle!(player, HandleKind::Player);
+        let _step = enter_status_handle!(step, HandleKind::PlayerStepResult);
+        let player = unsafe { &*player };
+        let step = unsafe { &*step };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        if let Err(status) = player
+            .artboard
+            .refresh_renderer_domain_invalidation()
+            .and_then(|()| player.artboard.refresh_bound_view_model_invalidation())
+        {
+            player.artboard.poisoned.set(true);
+            return status;
+        }
+        if !text_input_step_is_current(player, step) {
+            return NuxStatus::HandleMismatch;
+        }
+        let object = match unsafe { read_scene_object(object) } {
+            Ok(object) => object,
+            Err(status) => return status,
+        };
+        let Some(engine_cell) = player.artboard.engine.as_ref() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(engine) = engine_cell.try_borrow() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let Some(obj_ref) = super::engine_backend::scene_object_to_engine_ref(&object) else {
+            return NuxStatus::NotFound;
+        };
+        let state = match engine.player.scene.text_input_state(obj_ref) {
+            Ok(state) => state,
+            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(_) => return NuxStatus::InvalidArgument,
+        };
+        let (Ok(utf16_length), Ok(selection_start), Ok(selection_end)) = (
+            u32::try_from(state.utf16_length),
+            u32::try_from(state.selection_start),
+            u32::try_from(state.selection_end),
+        ) else {
+            return NuxStatus::LimitExceeded;
+        };
+        let (has_marked, marked_start, marked_end) = match state.marked {
+            Some((ms, me)) => match (u32::try_from(ms), u32::try_from(me)) {
+                (Ok(s), Ok(e)) => (1, s, e),
+                _ => return NuxStatus::LimitExceeded,
+            },
+            None => (0, 0, 0),
+        };
+        let value = NuxTextInputState {
+            struct_size: std::mem::size_of::<NuxTextInputState>() as u32,
+            render_revision: step.scheduling.render_revision,
+            focused: u32::from(state.focused),
+            obscured: u32::from(state.obscured),
+            utf16_length,
+            selection_start,
+            selection_end,
+            has_marked,
+            marked_start,
+            marked_end,
+        };
+        unsafe { write_caller_struct(out, &value, NUX_TEXT_INPUT_STATE_MIN_SIZE) }
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
+    })
+}
+
+/// Read the world-space caret rectangle at `utf16_offset` inside `object` from
+/// the state named by `step`. Stale or foreign steps return `HANDLE_MISMATCH`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_text_input_caret_rect(
+    player: *const NuxPlayer,
+    step: *const NuxPlayerStepResult,
+    object: *const NuxSceneObject,
+    utf16_offset: u32,
+    out: *mut NuxTextInputRect,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        let _player = enter_status_handle!(player, HandleKind::Player);
+        let _step = enter_status_handle!(step, HandleKind::PlayerStepResult);
+        let player = unsafe { &*player };
+        let step = unsafe { &*step };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        if let Err(status) = player
+            .artboard
+            .refresh_renderer_domain_invalidation()
+            .and_then(|()| player.artboard.refresh_bound_view_model_invalidation())
+        {
+            player.artboard.poisoned.set(true);
+            return status;
+        }
+        if !text_input_step_is_current(player, step) {
+            return NuxStatus::HandleMismatch;
+        }
+        let object = match unsafe { read_scene_object(object) } {
+            Ok(object) => object,
+            Err(status) => return status,
+        };
+        let Some(engine_cell) = player.artboard.engine.as_ref() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(engine) = engine_cell.try_borrow() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let Some(obj_ref) = super::engine_backend::scene_object_to_engine_ref(&object) else {
+            return NuxStatus::NotFound;
+        };
+        let rect = match engine
+            .player
+            .scene
+            .text_input_caret_rect(obj_ref, utf16_offset as usize)
+        {
+            Ok(rect) => rect,
+            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(_) => return NuxStatus::InvalidArgument,
+        };
+        if ![rect.min_x, rect.min_y, rect.max_x, rect.max_y]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return NuxStatus::RuntimeError;
+        }
+        let value = NuxTextInputRect {
+            struct_size: std::mem::size_of::<NuxTextInputRect>() as u32,
+            min_x: rect.min_x,
+            min_y: rect.min_y,
+            max_x: rect.max_x,
+            max_y: rect.max_y,
+            writing_direction: rect.writing_direction,
+            contains_start: u32::from(rect.contains_start),
+            contains_end: u32::from(rect.contains_end),
+        };
+        unsafe { write_caller_struct(out, &value, NUX_TEXT_INPUT_RECT_MIN_SIZE) }
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
+    })
+}
+
+/// Read world-space selection rectangles for UTF-16 range `[start_utf16, end_utf16)`
+/// inside `object` from the state named by `step`. `*out_total` is always written;
+/// pass NULL `out` with `capacity == 0` to query the count. When `*out_total > capacity`,
+/// returns `OK` without writing into `out`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_text_input_selection_rects(
+    player: *const NuxPlayer,
+    step: *const NuxPlayerStepResult,
+    object: *const NuxSceneObject,
+    start_utf16: u32,
+    end_utf16: u32,
+    out: *mut NuxTextInputRect,
+    capacity: usize,
+    out_total: *mut usize,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_total.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        unsafe {
+            *out_total = 0;
+        }
+        if out.is_null() && capacity != 0 {
+            return NuxStatus::NullArgument;
+        }
+        let _player = enter_status_handle!(player, HandleKind::Player);
+        let _step = enter_status_handle!(step, HandleKind::PlayerStepResult);
+        let player = unsafe { &*player };
+        let step = unsafe { &*step };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        if let Err(status) = player
+            .artboard
+            .refresh_renderer_domain_invalidation()
+            .and_then(|()| player.artboard.refresh_bound_view_model_invalidation())
+        {
+            player.artboard.poisoned.set(true);
+            return status;
+        }
+        if !text_input_step_is_current(player, step) {
+            return NuxStatus::HandleMismatch;
+        }
+        let object = match unsafe { read_scene_object(object) } {
+            Ok(object) => object,
+            Err(status) => return status,
+        };
+        let Some(engine_cell) = player.artboard.engine.as_ref() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(engine) = engine_cell.try_borrow() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let Some(obj_ref) = super::engine_backend::scene_object_to_engine_ref(&object) else {
+            return NuxStatus::NotFound;
+        };
+        let rects = match engine.player.scene.text_input_selection_rects(
+            obj_ref,
+            start_utf16 as usize,
+            end_utf16 as usize,
+        ) {
+            Ok(rects) => rects,
+            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(_) => return NuxStatus::InvalidArgument,
+        };
+        let mut out_rects = Vec::with_capacity(rects.len());
+        for rect in &rects {
+            if ![rect.min_x, rect.min_y, rect.max_x, rect.max_y]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                return NuxStatus::RuntimeError;
+            }
+            out_rects.push(NuxTextInputRect {
+                struct_size: std::mem::size_of::<NuxTextInputRect>() as u32,
+                min_x: rect.min_x,
+                min_y: rect.min_y,
+                max_x: rect.max_x,
+                max_y: rect.max_y,
+                writing_direction: rect.writing_direction,
+                contains_start: u32::from(rect.contains_start),
+                contains_end: u32::from(rect.contains_end),
+            });
+        }
+        unsafe {
+            *out_total = out_rects.len();
+        }
+        if out_rects.is_empty() || out_rects.len() > capacity {
+            return NuxStatus::Ok;
+        }
+        let stride = match unsafe {
+            sized_array_stride(
+                out.cast_const(),
+                out_rects.len(),
+                NUX_TEXT_INPUT_RECT_MIN_SIZE,
+            )
+        } {
+            Ok(stride) => stride,
+            Err(status) => return status,
+        };
+        for (index, rect) in out_rects.iter().enumerate() {
+            let at = unsafe { sized_array_element(out.cast_const(), stride, index) };
+            if let Err(status) =
+                unsafe { write_caller_struct(at.cast_mut(), rect, NUX_TEXT_INPUT_RECT_MIN_SIZE) }
+            {
+                return status;
+            }
+        }
+        NuxStatus::Ok
+    })
+}
+
+/// Hit-test a world-space point `(x, y)` inside `object` from the state named by
+/// `step`, writing the closest UTF-16 code-unit offset into `*out_utf16_offset`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_text_input_offset_at(
+    player: *const NuxPlayer,
+    step: *const NuxPlayerStepResult,
+    object: *const NuxSceneObject,
+    x: f32,
+    y: f32,
+    out_utf16_offset: *mut u32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if out_utf16_offset.is_null() {
+            return NuxStatus::NullArgument;
+        }
+        if !x.is_finite() || !y.is_finite() {
+            return NuxStatus::InvalidArgument;
+        }
+        let _player = enter_status_handle!(player, HandleKind::Player);
+        let _step = enter_status_handle!(step, HandleKind::PlayerStepResult);
+        let player = unsafe { &*player };
+        let step = unsafe { &*step };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        if let Err(status) = player
+            .artboard
+            .refresh_renderer_domain_invalidation()
+            .and_then(|()| player.artboard.refresh_bound_view_model_invalidation())
+        {
+            player.artboard.poisoned.set(true);
+            return status;
+        }
+        if !text_input_step_is_current(player, step) {
+            return NuxStatus::HandleMismatch;
+        }
+        let object = match unsafe { read_scene_object(object) } {
+            Ok(object) => object,
+            Err(status) => return status,
+        };
+        let Some(engine_cell) = player.artboard.engine.as_ref() else {
+            return NuxStatus::NotFound;
+        };
+        let Ok(engine) = engine_cell.try_borrow() else {
+            return NuxStatus::ReentrantCall;
+        };
+        let Some(obj_ref) = super::engine_backend::scene_object_to_engine_ref(&object) else {
+            return NuxStatus::NotFound;
+        };
+        let offset = match engine.player.scene.text_input_offset_at(obj_ref, x, y) {
+            Ok(offset) => offset,
+            Err(nuxie::engine::EngineTextFieldError::NotFound) => return NuxStatus::NotFound,
+            Err(_) => return NuxStatus::InvalidArgument,
+        };
+        let Ok(offset_u32) = u32::try_from(offset) else {
+            return NuxStatus::LimitExceeded;
+        };
+        unsafe {
+            *out_utf16_offset = offset_u32;
+        }
+        NuxStatus::Ok
+    })
+}
+
 #[cfg(test)]
 #[path = "text_fields_tests.rs"]
 mod text_fields_tests;

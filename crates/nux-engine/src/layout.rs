@@ -6,6 +6,8 @@
 //! zero per-box heap allocations, zero child scans (`find_in`), zero
 //! `CoreHandle` or `Rc<DirtyQueue>`.
 
+use std::collections::HashMap;
+
 use nux_kernels::css_layout::{
     keys,
     paint::{Radii, add_rounded_rect, border_radii, padding_box},
@@ -168,6 +170,8 @@ pub struct LayoutTable {
     flight_size_overrides: Vec<(BoxId, f32, f32)>,
     /// Sparse corner-radius overrides for active `LiveFlight`s (zero cost when empty).
     flight_corner_overrides: Vec<(BoxId, [f32; 4])>,
+    /// Host-reported intrinsic natural sizes `(width, height)` for island boxes.
+    natural_sizes: HashMap<BoxId, (f32, f32)>,
 
     last_root_size: (f32, f32),
     layout_dirty: bool,
@@ -227,6 +231,7 @@ impl LayoutTable {
             leaving_boxes: Vec::new(),
             flight_size_overrides: Vec::new(),
             flight_corner_overrides: Vec::new(),
+            natural_sizes: HashMap::new(),
             last_root_size: (f32::NAN, f32::NAN),
             layout_dirty: true,
             force_full_rect_sync: true,
@@ -474,6 +479,53 @@ impl LayoutTable {
     #[inline]
     pub fn is_pressable(&self, id: BoxId) -> bool {
         self.css_slot_value(id, keys::PRESSABLE) > 0.5
+    }
+
+    /// Raw pressable mode from CSS `pressable`: `0` = none, `1` = tap, `2` = slider track.
+    #[inline]
+    pub fn pressable_mode(&self, id: BoxId) -> u8 {
+        self.css_slot_value(id, keys::PRESSABLE).round().max(0.0) as u8
+    }
+
+    #[inline]
+    pub fn is_slider(&self, id: BoxId) -> bool {
+        self.pressable_mode(id) == 2
+    }
+
+    /// Host-reported intrinsic natural `(width, height)` for an island box, if set.
+    #[inline]
+    pub fn natural_size(&self, id: BoxId) -> Option<(f32, f32)> {
+        self.natural_sizes.get(&id).copied()
+    }
+
+    /// Set or clear a host-reported intrinsic natural `(width, height)` for an
+    /// island `LayoutBox`. Marks the Taffy node dirty and returns `true` when
+    /// the stored natural size changed.
+    pub fn set_box_natural_size(&mut self, id: BoxId, size: Option<(f32, f32)>) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        let prev = self.natural_sizes.get(&id).copied();
+        let changed = match (prev, size) {
+            (None, None) => false,
+            (Some((pw, ph)), Some((nw, nh))) => {
+                pw.to_bits() != nw.to_bits() || ph.to_bits() != nh.to_bits()
+            }
+            _ => true,
+        };
+        if !changed {
+            return false;
+        }
+        match size {
+            Some(s) => {
+                self.natural_sizes.insert(id, s);
+            }
+            None => {
+                self.natural_sizes.remove(&id);
+            }
+        }
+        self.mark_box_measure_dirty(id);
+        true
     }
 
     #[inline]
@@ -1193,6 +1245,7 @@ impl LayoutTable {
         self.leaving_boxes.retain(|l| l.box_id != id);
         self.flight_size_overrides.retain(|(bid, _, _)| *bid != id);
         self.flight_corner_overrides.retain(|(bid, _)| *bid != id);
+        self.natural_sizes.remove(&id);
         self.free_list.push(id);
         self.layout_dirty = true;
     }
@@ -1361,6 +1414,7 @@ impl LayoutTable {
                 AvailableSpace::MaxContent
             },
         };
+        let natural_sizes = &self.natural_sizes;
         let _ = self.taffy.compute_layout_with_measure(
             root_tid,
             available,
@@ -1398,6 +1452,18 @@ impl LayoutTable {
                                     |_, _| Size::ZERO,
                                 ),
                             }
+                        } else if let Some(&(nw, nh)) =
+                            natural_sizes.get(&BoxId(tree.payload(node)))
+                        {
+                            taffy::compute_leaf_layout(
+                                inputs,
+                                style,
+                                |_, _| 0.0,
+                                |known, _| Size {
+                                    width: known.width.unwrap_or(nw),
+                                    height: known.height.unwrap_or(nh),
+                                },
+                            )
                         } else {
                             taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
                         }
@@ -1501,6 +1567,7 @@ impl LayoutTable {
                         AvailableSpace::MaxContent
                     },
                 };
+                let natural_sizes = &self.natural_sizes;
                 let _ = self.taffy.compute_layout_with_measure(
                     tid,
                     avail,
@@ -1514,6 +1581,51 @@ impl LayoutTable {
                             );
                         };
                         match tree.kind(node) {
+                            NodeKind::Box => {
+                                if let Some(pic) = single_picture_child(tree, node) {
+                                    match tree.kind(pic) {
+                                        NodeKind::Image => {
+                                            LayoutOutput::from_outer_size(media.measure_for_taffy(
+                                                ImageId(tree.payload(pic)),
+                                                style,
+                                                inputs,
+                                            ))
+                                        }
+                                        NodeKind::Video => {
+                                            LayoutOutput::from_outer_size(videos.measure_for_taffy(
+                                                VideoId(tree.payload(pic)),
+                                                style,
+                                                inputs,
+                                            ))
+                                        }
+                                        _ => taffy::compute_leaf_layout(
+                                            inputs,
+                                            style,
+                                            |_, _| 0.0,
+                                            |_, _| Size::ZERO,
+                                        ),
+                                    }
+                                } else if let Some(&(nw, nh)) =
+                                    natural_sizes.get(&BoxId(tree.payload(node)))
+                                {
+                                    taffy::compute_leaf_layout(
+                                        inputs,
+                                        style,
+                                        |_, _| 0.0,
+                                        |known, _| Size {
+                                            width: known.width.unwrap_or(nw),
+                                            height: known.height.unwrap_or(nh),
+                                        },
+                                    )
+                                } else {
+                                    taffy::compute_leaf_layout(
+                                        inputs,
+                                        style,
+                                        |_, _| 0.0,
+                                        |_, _| Size::ZERO,
+                                    )
+                                }
+                            }
                             NodeKind::Image => LayoutOutput::from_outer_size(
                                 media.measure_for_taffy(ImageId(tree.payload(node)), style, inputs),
                             ),

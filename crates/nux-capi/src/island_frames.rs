@@ -409,6 +409,67 @@ pub unsafe extern "C" fn nux_player_island_frames(
     })
 }
 
+/// Set or clear a host-reported intrinsic natural size (`width`, `height`) in
+/// points for a `LayoutBox` island. When `has_size` is `1`, `width` and
+/// `height` must be finite and non-negative; when `has_size` is `0`, any
+/// previously set natural size is cleared and `width`/`height` are ignored.
+/// Layout settles on the next `nux_player_step`. A changed natural size
+/// invalidates the rendered frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nux_player_island_natural_size_set(
+    player: *mut NuxPlayer,
+    object: *const NuxSceneObject,
+    has_size: u32,
+    width: f32,
+    height: f32,
+) -> NuxStatus {
+    ffi_guard(NuxStatus::RuntimeError, || {
+        if has_size > 1 {
+            return NuxStatus::InvalidArgument;
+        }
+        let size = if has_size == 1 {
+            if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+                return NuxStatus::InvalidArgument;
+            }
+            Some((width, height))
+        } else {
+            None
+        };
+        let _player = enter_status_handle!(player, HandleKind::Player);
+        let player = unsafe { &*player };
+        let _occurrence = match enter_occurrence(&player.artboard) {
+            Ok(guard) => guard,
+            Err(status) => return status,
+        };
+        let object = match unsafe { read_scene_object(object) } {
+            Ok(object) => object,
+            Err(status) => return status,
+        };
+        let Some(engine_cell) = player.artboard.engine.as_ref() else {
+            return NuxStatus::NotFound;
+        };
+        let changed = {
+            let Ok(mut engine) = engine_cell.try_borrow_mut() else {
+                return NuxStatus::ReentrantCall;
+            };
+            let Some(obj_ref) = super::engine_backend::scene_object_to_engine_ref(&object) else {
+                return NuxStatus::NotFound;
+            };
+            match engine.player.scene.set_island_natural_size(obj_ref, size) {
+                Ok(changed) => changed,
+                Err(nuxie::engine::EngineIslandError::NotFound) => return NuxStatus::NotFound,
+                Err(nuxie::engine::EngineIslandError::NotABox) => {
+                    return NuxStatus::InvalidArgument;
+                }
+            }
+        };
+        player
+            .artboard
+            .commit_runtime_change(changed)
+            .map_or_else(|status| status, |()| NuxStatus::Ok)
+    })
+}
+
 #[cfg(test)]
 #[path = "island_frames_tests.rs"]
 mod island_frames_tests;

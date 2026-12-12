@@ -8,14 +8,20 @@
 
 use std::collections::HashMap;
 
-use nux_kernels::math::{mat2d::Mat2D, raw_path::RawPath};
+use nux_kernels::css_layout::paint::{
+    BorderStyle, add_overflow_clip, border_marks, box_border, inner_radii,
+};
+use nux_kernels::math::{aabb::Aabb, mat2d::Mat2D, raw_path::RawPath};
 use nuxie_render_api::{
     BlendMode, Factory, FillRule, Mat2D as RenderMat2D, RenderPaint, RenderPaintStyle, RenderPath,
     Renderer,
 };
 
 use crate::flight::FlightTable;
-use crate::id::{BoxId, ImageId, NodeIdx, ScriptId, ShapeId, StackingCtxId, TextId, VideoId};
+use crate::id::{
+    BoxId, ImageId, NodeIdx, PaintId, ScriptId, ShapeId, StackingCtxId, TextId, TextInputId,
+    TextStyleId, VideoId,
+};
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
 use crate::media::MediaTable;
@@ -62,6 +68,11 @@ pub enum DrawOp {
     Shape { node: NodeIdx, shape_id: ShapeId },
     /// Draw a shaped rich text node (`TextId` + owning `NodeIdx`).
     Text { node: NodeIdx, text_id: TextId },
+    /// Draw a single-line/multi-line interactive `TextInput` (selection, glyphs, caret).
+    TextInput {
+        node: NodeIdx,
+        text_input_id: TextInputId,
+    },
     /// Draw a bitmap/GPU image (`ImageId` + owning `NodeIdx`).
     Image { node: NodeIdx, image_id: ImageId },
     /// Draw a decoded video frame or poster (`VideoId` + owning `NodeIdx`).
@@ -105,6 +116,11 @@ pub struct DrawOrder {
     owner_to_clips: HashMap<NodeIdx, Vec<u32>>,
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
     flight_shadow_paint: Option<Box<dyn RenderPaint>>,
+    border_paint: Option<Box<dyn RenderPaint>>,
+    border_ring_rp: Option<Box<dyn RenderPath>>,
+    border_aux_rp: Option<Box<dyn RenderPath>>,
+    clip_box_rp: Option<Box<dyn RenderPath>>,
+    text_input_rp: Option<Box<dyn RenderPath>>,
     shadow_spread_raw: RawPath,
     shadow_spread_rp: Option<Box<dyn RenderPath>>,
 }
@@ -128,6 +144,11 @@ impl DrawOrder {
             owner_to_clips: HashMap::new(),
             pressed_overlay_paint: None,
             flight_shadow_paint: None,
+            border_paint: None,
+            border_ring_rp: None,
+            border_aux_rp: None,
+            clip_box_rp: None,
+            text_input_rp: None,
             shadow_spread_raw: RawPath::default(),
             shadow_spread_rp: None,
         }
@@ -435,7 +456,7 @@ impl DrawOrder {
         transforms: &TransformTable,
         layout: &mut LayoutTable,
         shapes: &mut ShapeTable,
-        texts: &TextTable,
+        texts: &mut TextTable,
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
@@ -499,7 +520,7 @@ impl DrawOrder {
         transforms: &TransformTable,
         layout: &mut LayoutTable,
         shapes: &mut ShapeTable,
-        texts: &TextTable,
+        texts: &mut TextTable,
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
@@ -525,7 +546,7 @@ impl DrawOrder {
         transforms: &TransformTable,
         layout: &mut LayoutTable,
         shapes: &mut ShapeTable,
-        texts: &TextTable,
+        texts: &mut TextTable,
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
@@ -563,7 +584,7 @@ impl DrawOrder {
         transforms: &TransformTable,
         layout: &mut LayoutTable,
         shapes: &mut ShapeTable,
-        texts: &TextTable,
+        texts: &mut TextTable,
         media: &MediaTable,
         videos: &VideoTable,
         scripts: &mut ScriptTable,
@@ -582,9 +603,11 @@ impl DrawOrder {
                 {
                     return;
                 }
-                let pressed = input.pressed_node() == Some(node);
-                let press_opacity = if pressed {
-                    layout.press_opacity(box_id).unwrap_or(1.0)
+                let press_amount = layout.press_amount(box_id);
+                let press_opacity = if press_amount > 0.0
+                    && let Some(po) = layout.press_opacity(box_id)
+                {
+                    (1.0 + (po - 1.0) * press_amount).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -605,7 +628,7 @@ impl DrawOrder {
                 if opacity <= 0.0 {
                     return;
                 }
-                let press_bg = if pressed {
+                let press_bg = if press_amount > 0.0 {
                     layout.press_bg_color(box_id)
                 } else {
                     None
@@ -615,26 +638,53 @@ impl DrawOrder {
                     return;
                 }
                 let rect = layout.solved_rect(box_id);
+                let border_box = Aabb::new(0.0, 0.0, rect.width, rect.height);
+                let border = layout.solved_border(box_id);
+                let pad_box = layout.box_padding_box(box_id);
                 for pi in 0..paint_count {
                     if let Some(&paint_id) = layout.box_paints(box_id).get(pi)
                         && shapes.paint(paint_id).is_some_and(|p| p.visible)
                     {
-                        shapes.sync_box_gradient_size(paint_id, rect.width, rect.height);
+                        shapes.sync_box_gradient_size(paint_id, pad_box);
                         shapes.ensure_paint_opacity(paint_id, opacity, factory);
                     }
                 }
                 let mut world = transforms.world(node);
-                if pressed
+                if press_amount > 0.0
                     && let Some(ps) = layout.press_scale(box_id)
-                    && (ps - 1.0).abs() > 1e-6
                 {
-                    let cx = rect.width * 0.5;
-                    let cy = rect.height * 0.5;
-                    let scale_about_center =
-                        Mat2D::new(ps, 0.0, 0.0, ps, cx * (1.0 - ps), cy * (1.0 - ps));
-                    world = world * scale_about_center;
+                    let scale = 1.0 + (ps - 1.0) * press_amount;
+                    if (scale - 1.0).abs() > 1e-6 {
+                        let cx = rect.width * 0.5;
+                        let cy = rect.height * 0.5;
+                        let scale_about_center = Mat2D::new(
+                            scale,
+                            0.0,
+                            0.0,
+                            scale,
+                            cx * (1.0 - scale),
+                            cy * (1.0 - scale),
+                        );
+                        world = world * scale_about_center;
+                    }
                 }
                 layout.ensure_box_render_path(box_id, factory);
+                let has_solid_fill = press_bg.is_some()
+                    && (0..paint_count).any(|pi| {
+                        layout
+                            .box_paints(box_id)
+                            .get(pi)
+                            .and_then(|&pid| shapes.paint(pid))
+                            .is_some_and(|p| {
+                                p.visible
+                                    && matches!(p.kind, crate::shape::PaintKind::Fill { .. })
+                                    && p.gradient.is_none()
+                                    && p.feather.is_none()
+                                    && p.shadow_spread.abs() <= 1e-4
+                                    && !p.has_box_border
+                            })
+                    });
+                let mut drew_fallback_press_bg = false;
                 let mut drew_any = false;
                 for pi in 0..paint_count {
                     let Some(&paint_id) = layout.box_paints(box_id).get(pi) else {
@@ -646,11 +696,153 @@ impl DrawOrder {
                     if !paint.visible {
                         continue;
                     }
+                    let is_outer_shadow =
+                        paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
+                    if let Some(target_bg) = press_bg
+                        && !has_solid_fill
+                        && !drew_fallback_press_bg
+                        && !is_outer_shadow
+                        && let Some(render_path) = layout.box_render_path(box_id)
+                    {
+                        let blended =
+                            premultiplied_color_lerp(0x0000_0000, target_bg, press_amount);
+                        let overlay = self
+                            .pressed_overlay_paint
+                            .get_or_insert_with(|| factory.make_render_paint());
+                        overlay.style(RenderPaintStyle::Fill);
+                        overlay.color(color_modulate_opacity(blended, opacity));
+                        overlay.blend_mode(BlendMode::SrcOver);
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.draw_path(render_path, overlay.as_ref());
+                        renderer.restore();
+                        drew_fallback_press_bg = true;
+                        drew_any = true;
+                    }
+                    if paint.has_box_border {
+                        let sides = (paint.box_border_sides as u8) & 15;
+                        let has_width = (0..4).any(|s| (sides & (1 << s)) != 0 && border[s] > 0.0);
+                        if sides != 0 && has_width {
+                            let radii = layout.box_radii(box_id);
+                            let inner = inner_radii(radii, border);
+                            let geom = box_border(border_box, radii, pad_box, inner, sides);
+                            let border_color = color_modulate_opacity(paint.color, opacity);
+                            let border_style = match paint.box_border_style {
+                                1 => BorderStyle::Dashed,
+                                2 => BorderStyle::Dotted,
+                                _ => BorderStyle::Solid,
+                            };
+                            let ring_rp = self
+                                .border_ring_rp
+                                .get_or_insert_with(|| factory.make_empty_render_path());
+                            ring_rp.rewind();
+                            ring_rp.fill_rule(FillRule::EvenOdd);
+                            ring_rp.add_raw_path(geom.path.outline.as_render_path_ref());
+                            if !geom.path.holes.empty() {
+                                ring_rp.add_raw_path(geom.path.holes.as_render_path_ref());
+                            }
+                            let marks =
+                                border_marks(border_box, radii, border, sides, border_style);
+                            let bp = self
+                                .border_paint
+                                .get_or_insert_with(|| factory.make_render_paint());
+                            bp.color(border_color);
+                            bp.blend_mode(paint.blend_mode);
+                            if !marks.is_empty() {
+                                renderer.save();
+                                renderer.transform(RenderMat2D(*world.values()));
+                                renderer.clip_path(ring_rp.as_ref());
+                                for group in marks {
+                                    renderer.save();
+                                    if group.sides & 15 != 15 {
+                                        let ggeom = box_border(
+                                            border_box,
+                                            radii,
+                                            pad_box,
+                                            inner,
+                                            group.sides,
+                                        );
+                                        if let Some(clip) = ggeom.clip {
+                                            let clip_rp =
+                                                self.border_aux_rp.get_or_insert_with(|| {
+                                                    factory.make_empty_render_path()
+                                                });
+                                            clip_rp.rewind();
+                                            clip_rp.fill_rule(FillRule::NonZero);
+                                            clip_rp.add_raw_path(clip.outline.as_render_path_ref());
+                                            renderer.clip_path(clip_rp.as_ref());
+                                        }
+                                    }
+                                    if !group.fills.empty() {
+                                        bp.style(RenderPaintStyle::Fill);
+                                        let frp = self.border_aux_rp.get_or_insert_with(|| {
+                                            factory.make_empty_render_path()
+                                        });
+                                        frp.rewind();
+                                        frp.fill_rule(FillRule::NonZero);
+                                        frp.add_raw_path(group.fills.as_render_path_ref());
+                                        renderer.draw_path(frp.as_ref(), bp.as_ref());
+                                    }
+                                    for (spath, thickness) in group.strokes {
+                                        if !spath.empty() {
+                                            bp.style(RenderPaintStyle::Stroke);
+                                            bp.thickness(thickness);
+                                            let srp = self.border_aux_rp.get_or_insert_with(|| {
+                                                factory.make_empty_render_path()
+                                            });
+                                            srp.rewind();
+                                            srp.fill_rule(FillRule::NonZero);
+                                            srp.add_raw_path(spath.as_render_path_ref());
+                                            renderer.draw_path(srp.as_ref(), bp.as_ref());
+                                        }
+                                    }
+                                    renderer.restore();
+                                }
+                                renderer.restore();
+                            } else {
+                                bp.style(RenderPaintStyle::Fill);
+                                renderer.save();
+                                renderer.transform(RenderMat2D(*world.values()));
+                                if let Some(clip) = geom.clip {
+                                    let clip_rp = self
+                                        .border_aux_rp
+                                        .get_or_insert_with(|| factory.make_empty_render_path());
+                                    clip_rp.rewind();
+                                    clip_rp.fill_rule(FillRule::NonZero);
+                                    clip_rp.add_raw_path(clip.outline.as_render_path_ref());
+                                    renderer.clip_path(clip_rp.as_ref());
+                                }
+                                renderer.draw_path(ring_rp.as_ref(), bp.as_ref());
+                                renderer.restore();
+                            }
+                            drew_any = true;
+                        }
+                        continue;
+                    }
+                    if let Some(target_bg) = press_bg
+                        && matches!(paint.kind, crate::shape::PaintKind::Fill { .. })
+                        && paint.gradient.is_none()
+                        && !is_outer_shadow
+                        && let Some(render_path) = layout.box_render_path(box_id)
+                    {
+                        let blended =
+                            premultiplied_color_lerp(paint.color, target_bg, press_amount);
+                        let overlay = self
+                            .pressed_overlay_paint
+                            .get_or_insert_with(|| factory.make_render_paint());
+                        overlay.style(RenderPaintStyle::Fill);
+                        overlay.color(color_modulate_opacity(blended, opacity));
+                        overlay.blend_mode(paint.blend_mode);
+                        renderer.save();
+                        renderer.transform(RenderMat2D(*world.values()));
+                        renderer.draw_path(render_path, overlay.as_ref());
+                        renderer.restore();
+                        drew_any = true;
+                        continue;
+                    }
                     let Some(render_paint) = paint.render_paint.as_deref() else {
                         continue;
                     };
-                    let is_outer_shadow =
-                        paint.feather.is_some() || paint.shadow_spread.abs() > 1e-4;
                     if is_outer_shadow && let Some(fs) = flight_shadow {
                         let modulated = color_modulate_opacity(fs.color, opacity);
                         if (modulated >> 24) == 0 {
@@ -723,13 +915,16 @@ impl DrawOrder {
                     }
                 }
                 if let Some(bg_color) = press_bg
+                    && !has_solid_fill
+                    && !drew_fallback_press_bg
                     && let Some(render_path) = layout.box_render_path(box_id)
                 {
+                    let blended = premultiplied_color_lerp(0x0000_0000, bg_color, press_amount);
                     let overlay = self
                         .pressed_overlay_paint
                         .get_or_insert_with(|| factory.make_render_paint());
                     overlay.style(RenderPaintStyle::Fill);
-                    overlay.color(color_modulate_opacity(bg_color, opacity));
+                    overlay.color(color_modulate_opacity(blended, opacity));
                     overlay.blend_mode(BlendMode::SrcOver);
                     renderer.save();
                     renderer.transform(RenderMat2D(*world.values()));
@@ -744,10 +939,26 @@ impl DrawOrder {
             DrawOp::PushClipBox { node, box_id } => {
                 renderer.save();
                 let world = transforms.world(node);
-                layout.ensure_box_render_path(box_id, factory);
-                if let Some(clip_rp) = layout.box_render_path(box_id) {
+                let clip_axes = layout.box_overflow_axes(box_id);
+                let axes = if clip_axes.0 || clip_axes.1 {
+                    clip_axes
+                } else {
+                    (true, true)
+                };
+                let border = layout.solved_border(box_id);
+                let pad_box = layout.box_padding_box(box_id);
+                let radii = layout.box_radii(box_id);
+                let inner = inner_radii(radii, border);
+                let mut raw = RawPath::default();
+                if add_overflow_clip(&mut raw, pad_box, inner, axes) {
+                    let clip_rp = self
+                        .clip_box_rp
+                        .get_or_insert_with(|| factory.make_empty_render_path());
+                    clip_rp.rewind();
+                    clip_rp.fill_rule(FillRule::NonZero);
+                    clip_rp.add_raw_path(raw.as_render_path_ref());
                     renderer.transform(RenderMat2D(*world.values()));
-                    renderer.clip_path(clip_rp);
+                    renderer.clip_path(clip_rp.as_ref());
                     let mut inv = Mat2D::default();
                     if world.invert(&mut inv) {
                         renderer.transform(RenderMat2D(*inv.values()));
@@ -866,9 +1077,10 @@ impl DrawOrder {
                         continue;
                     };
                     let paints = texts.style_paints(rs.style_id);
+                    let eff_opacity = (opacity * rs.opacity_mod).clamp(0.0, 1.0);
                     for &paint_id in paints {
                         if shapes.paint(paint_id).is_some_and(|p| p.visible) {
-                            shapes.ensure_paint_opacity(paint_id, opacity, factory);
+                            shapes.ensure_paint_opacity(paint_id, eff_opacity, factory);
                         }
                     }
                     for &paint_id in paints {
@@ -888,6 +1100,148 @@ impl DrawOrder {
                         drew_any = true;
                     }
                 }
+                if drew_any {
+                    stats.texts_drawn = stats.texts_drawn.saturating_add(1);
+                }
+            }
+            DrawOp::TextInput {
+                node,
+                text_input_id,
+            } => {
+                let flags = tree.flags(node);
+                if flags.intersects(NodeFlags::ASLEEP)
+                    || flags.intersects(NodeFlags::COLLAPSED)
+                    || !tree.node_is_css_visible(node)
+                {
+                    return;
+                }
+                let opacity = transforms.render_opacity(node);
+                if opacity <= 0.0 {
+                    return;
+                }
+                let Some(ti) = input.text_input(text_input_id) else {
+                    return;
+                };
+                let style_id = tree.children(node).find_map(|c| {
+                    (tree.kind(c) == NodeKind::TextStyle).then(|| TextStyleId(tree.payload(c)))
+                });
+                let find_drawable_paint = |drawable_kind: NodeKind| -> Option<PaintId> {
+                    tree.children(node)
+                        .filter(|&c| tree.kind(c) == drawable_kind)
+                        .find_map(|drawable| {
+                            tree.children(drawable).find_map(|p| {
+                                (tree.kind(p) == NodeKind::Paint).then(|| PaintId(tree.payload(p)))
+                            })
+                        })
+                };
+                let text_paint_id = find_drawable_paint(NodeKind::TextInputText);
+                let selection_paint_id = find_drawable_paint(NodeKind::TextInputSelection);
+                let caret_paint_id = find_drawable_paint(NodeKind::TextInputCursor);
+
+                let display_text = if ti.obscured {
+                    "•".repeat(ti.text.chars().count())
+                } else {
+                    ti.text.clone()
+                };
+                let shaped = texts.shape_text_input(style_id, &display_text);
+                let world = transforms.world(node);
+                let is_focused = input.focused_node() == Some(node);
+                let (sel_lo_byte, sel_hi_byte) = ti.selection_byte_range();
+                let mut drew_any = false;
+
+                // 1. Selection highlight behind text when focused and selection is non-empty.
+                if is_focused
+                    && sel_lo_byte < sel_hi_byte
+                    && let Some(pid) = selection_paint_id
+                    && shapes.paint(pid).is_some_and(|p| p.visible)
+                {
+                    let lo_char = ti.text[..sel_lo_byte].chars().count();
+                    let hi_char = ti.text[..sel_hi_byte].chars().count();
+                    let x0 = shaped.x_for_char(lo_char);
+                    let x1 = shaped.x_for_char(hi_char);
+                    if x1 > x0 && shaped.height > 0.0 {
+                        shapes.ensure_paint_opacity(pid, opacity, factory);
+                        if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
+                        {
+                            let mut raw = RawPath::default();
+                            raw.move_to(x0, 0.0);
+                            raw.line_to(x1, 0.0);
+                            raw.line_to(x1, shaped.height);
+                            raw.line_to(x0, shaped.height);
+                            raw.close();
+                            let path = self
+                                .text_input_rp
+                                .get_or_insert_with(|| factory.make_empty_render_path());
+                            path.rewind();
+                            path.fill_rule(FillRule::NonZero);
+                            path.add_raw_path(raw.as_render_path_ref());
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*world.values()));
+                            renderer.draw_path(path.as_ref(), rp);
+                            renderer.restore();
+                            drew_any = true;
+                        }
+                    }
+                }
+
+                // 2. Text glyphs (if non-empty).
+                if !display_text.is_empty()
+                    && let Some(pid) = text_paint_id
+                    && shapes.paint(pid).is_some_and(|p| p.visible)
+                {
+                    let mut raw = RawPath::default();
+                    if shaped.build_glyph_path(&mut raw) {
+                        shapes.ensure_paint_opacity(pid, opacity, factory);
+                        if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
+                        {
+                            let path = self
+                                .text_input_rp
+                                .get_or_insert_with(|| factory.make_empty_render_path());
+                            path.rewind();
+                            path.fill_rule(FillRule::NonZero);
+                            path.add_raw_path(raw.as_render_path_ref());
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*world.values()));
+                            renderer.draw_path(path.as_ref(), rp);
+                            renderer.restore();
+                            drew_any = true;
+                        }
+                    }
+                }
+
+                // 3. Caret bar (1pt wide, full CSS line height) when focused and selection is empty.
+                if is_focused
+                    && sel_lo_byte == sel_hi_byte
+                    && let Some(pid) = caret_paint_id
+                    && shapes.paint(pid).is_some_and(|p| p.visible)
+                {
+                    let cursor_char = ti.text[..ti.cursor_byte.min(ti.text.len())].chars().count();
+                    let cx = shaped.x_for_char(cursor_char);
+                    if shaped.height > 0.0 {
+                        shapes.ensure_paint_opacity(pid, opacity, factory);
+                        if let Some(rp) = shapes.paint(pid).and_then(|p| p.render_paint.as_deref())
+                        {
+                            let mut raw = RawPath::default();
+                            raw.move_to(cx, 0.0);
+                            raw.line_to(cx + 1.0, 0.0);
+                            raw.line_to(cx + 1.0, shaped.height);
+                            raw.line_to(cx, shaped.height);
+                            raw.close();
+                            let path = self
+                                .text_input_rp
+                                .get_or_insert_with(|| factory.make_empty_render_path());
+                            path.rewind();
+                            path.fill_rule(FillRule::NonZero);
+                            path.add_raw_path(raw.as_render_path_ref());
+                            renderer.save();
+                            renderer.transform(RenderMat2D(*world.values()));
+                            renderer.draw_path(path.as_ref(), rp);
+                            renderer.restore();
+                            drew_any = true;
+                        }
+                    }
+                }
+
                 if drew_any {
                     stats.texts_drawn = stats.texts_drawn.saturating_add(1);
                 }
@@ -1106,6 +1460,12 @@ fn collect_subtree_ops(
                             text_id: TextId(tree.payload(child)),
                         });
                     }
+                    NodeKind::TextInput => {
+                        out.push(DrawOp::TextInput {
+                            node: child,
+                            text_input_id: TextInputId(tree.payload(child)),
+                        });
+                    }
                     NodeKind::Image => {
                         out.push(DrawOp::Image {
                             node: child,
@@ -1145,6 +1505,10 @@ fn collect_subtree_ops(
                         | NodeKind::BoxGradient
                         | NodeKind::Clip
                         | NodeKind::Text
+                        | NodeKind::TextInput
+                        | NodeKind::TextInputText
+                        | NodeKind::TextInputCursor
+                        | NodeKind::TextInputSelection
                         | NodeKind::TextStyle
                         | NodeKind::TextRun
                         | NodeKind::TextStyleAxis
@@ -1228,6 +1592,12 @@ fn collect_lifted_node_ops(
                 text_id: TextId(tree.payload(node)),
             });
         }
+        NodeKind::TextInput => {
+            out.push(DrawOp::TextInput {
+                node,
+                text_input_id: TextInputId(tree.payload(node)),
+            });
+        }
         NodeKind::Image => {
             out.push(DrawOp::Image {
                 node,
@@ -1259,4 +1629,30 @@ fn collect_lifted_node_ops(
     if pushed_clip {
         out.push(DrawOp::PopClip);
     }
+}
+
+/// Premultiplied sRGB ARGB color blend matching CSS Color 4 (`t` in `0.0..=1.0`).
+fn premultiplied_color_lerp(from: u32, to: u32, t: f32) -> u32 {
+    let f = t.clamp(0.0, 1.0);
+    let unpack = |c: u32| -> (f32, f32, f32, f32) {
+        let a = ((c >> 24) & 0xFF) as f32 / 255.0;
+        let r = ((c >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((c >> 8) & 0xFF) as f32 / 255.0;
+        let b = (c & 0xFF) as f32 / 255.0;
+        (a, r * a, g * a, b * a)
+    };
+    let (a0, r0, g0, b0) = unpack(from);
+    let (a1, r1, g1, b1) = unpack(to);
+    let a = a0 + (a1 - a0) * f;
+    let (r, g, b) = if a > 1e-6 {
+        (
+            (r0 + (r1 - r0) * f) / a,
+            (g0 + (g1 - g0) * f) / a,
+            (b0 + (b1 - b0) * f) / a,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let pack = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (pack(a) << 24) | (pack(r) << 16) | (pack(g) << 8) | pack(b)
 }

@@ -44,7 +44,7 @@ pub enum ImageFit {
 }
 
 impl ImageFit {
-    fn from_u8(v: u8) -> Self {
+    pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Contain,
             2 => Self::Cover,

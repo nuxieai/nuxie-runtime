@@ -153,6 +153,7 @@ pub struct ScrollEntry {
     pub threshold: f32,
     pub drag_multiplier: f32,
     pub active_drag: bool,
+    pub moved_this_frame: bool,
     last_applied_x: f32,
     last_applied_y: f32,
 }
@@ -212,6 +213,18 @@ impl ScrollEntry {
         dt: f32,
         allow_overscroll: bool,
     ) -> (f32, f32) {
+        self.apply_scroll_delta_with_vel(delta_x, delta_y, delta_x, delta_y, dt, allow_overscroll)
+    }
+
+    pub fn apply_scroll_delta_with_vel(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        vel_dx: f32,
+        vel_dy: f32,
+        dt: f32,
+        allow_overscroll: bool,
+    ) -> (f32, f32) {
         self.snap_target_x = None;
         self.snap_target_y = None;
         let speed_mult = match self.physics {
@@ -220,72 +233,83 @@ impl ScrollEntry {
             } => speed_multiplier,
             ScrollPhysicsKind::Clamped => 1.0,
         };
-        let elastic_factor = match self.physics {
-            ScrollPhysicsKind::Elastic { elastic_factor, .. } => elastic_factor.clamp(0.05, 1.0),
-            ScrollPhysicsKind::Clamped => 0.0,
-        };
 
         let mut rem_x = delta_x;
         let mut rem_y = delta_y;
+        self.moved_this_frame = true;
 
-        if self.direction.allows_x() && delta_x.abs() > 0.0 {
-            let max_x = self.max_scroll_x();
-            let prev = self.offset_x;
-            if allow_overscroll && self.is_elastic() {
-                let in_overscroll =
-                    (prev < 0.0 && delta_x < 0.0) || (prev > max_x && delta_x > 0.0);
-                let factor = if in_overscroll {
-                    let over = if prev < 0.0 { -prev } else { prev - max_x };
-                    let dim = self.viewport_width.max(100.0);
-                    (elastic_factor / (1.0 + over / dim)).clamp(0.05, 1.0)
-                } else {
-                    1.0
-                };
-                self.offset_x += delta_x * factor;
-                if dt > 1e-4 {
-                    self.velocity_x = (delta_x * factor * speed_mult) / dt;
-                }
-                rem_x = 0.0;
+        if self.direction.allows_x() {
+            if delta_x.abs() <= 1e-6 {
+                self.velocity_x = 0.0;
             } else {
-                let target = (prev + delta_x).clamp(0.0, max_x);
-                let consumed = target - prev;
-                self.offset_x = target;
-                rem_x = delta_x - consumed;
-                if dt > 1e-4 && consumed.abs() > 1e-4 {
-                    self.velocity_x = (consumed * speed_mult) / dt;
-                } else if consumed.abs() <= 1e-4 {
-                    self.velocity_x = 0.0;
+                let max_x = self.max_scroll_x();
+                let prev = self.offset_x;
+                if allow_overscroll && self.is_elastic() {
+                    self.offset_x += delta_x;
+                    if dt > 1e-4 && max_x > 1e-4 {
+                        let raw_v = vel_dx / dt;
+                        self.velocity_x = if raw_v.abs() > 100.0 {
+                            raw_v * 0.25 * speed_mult
+                        } else {
+                            0.0
+                        };
+                    } else {
+                        self.velocity_x = 0.0;
+                    }
+                    rem_x = 0.0;
+                } else {
+                    let target = (prev + delta_x).clamp(0.0, max_x);
+                    let consumed = target - prev;
+                    self.offset_x = target;
+                    rem_x = delta_x - consumed;
+                    if dt > 1e-4 && consumed.abs() > 1e-4 {
+                        let raw_v = vel_dx / dt;
+                        self.velocity_x = if raw_v.abs() > 100.0 {
+                            raw_v * 0.25 * speed_mult
+                        } else {
+                            0.0
+                        };
+                    } else {
+                        self.velocity_x = 0.0;
+                    }
                 }
             }
         }
 
-        if self.direction.allows_y() && delta_y.abs() > 0.0 {
-            let max_y = self.max_scroll_y();
-            let prev = self.offset_y;
-            if allow_overscroll && self.is_elastic() {
-                let in_overscroll =
-                    (prev < 0.0 && delta_y < 0.0) || (prev > max_y && delta_y > 0.0);
-                let factor = if in_overscroll {
-                    let over = if prev < 0.0 { -prev } else { prev - max_y };
-                    let dim = self.viewport_height.max(100.0);
-                    (elastic_factor / (1.0 + over / dim)).clamp(0.05, 1.0)
-                } else {
-                    1.0
-                };
-                self.offset_y += delta_y * factor;
-                if dt > 1e-4 {
-                    self.velocity_y = (delta_y * factor * speed_mult) / dt;
-                }
-                rem_y = 0.0;
+        if self.direction.allows_y() {
+            if delta_y.abs() <= 1e-6 {
+                self.velocity_y = 0.0;
             } else {
-                let target = (prev + delta_y).clamp(0.0, max_y);
-                let consumed = target - prev;
-                self.offset_y = target;
-                rem_y = delta_y - consumed;
-                if dt > 1e-4 && consumed.abs() > 1e-4 {
-                    self.velocity_y = (consumed * speed_mult) / dt;
-                } else if consumed.abs() <= 1e-4 {
-                    self.velocity_y = 0.0;
+                let max_y = self.max_scroll_y();
+                let prev = self.offset_y;
+                if allow_overscroll && self.is_elastic() {
+                    self.offset_y += delta_y;
+                    if dt > 1e-4 && max_y > 1e-4 {
+                        let raw_v = vel_dy / dt;
+                        self.velocity_y = if raw_v.abs() > 100.0 {
+                            raw_v * 0.25 * speed_mult
+                        } else {
+                            0.0
+                        };
+                    } else {
+                        self.velocity_y = 0.0;
+                    }
+                    rem_y = 0.0;
+                } else {
+                    let target = (prev + delta_y).clamp(0.0, max_y);
+                    let consumed = target - prev;
+                    self.offset_y = target;
+                    rem_y = delta_y - consumed;
+                    if dt > 1e-4 && consumed.abs() > 1e-4 {
+                        let raw_v = vel_dy / dt;
+                        self.velocity_y = if raw_v.abs() > 100.0 {
+                            raw_v * 0.25 * speed_mult
+                        } else {
+                            0.0
+                        };
+                    } else {
+                        self.velocity_y = 0.0;
+                    }
                 }
             }
         }
@@ -370,6 +394,8 @@ pub struct ScrollTable {
     drags: Vec<DragEntry>,
     free_drags: Vec<DragId>,
     node_to_drag: HashMap<NodeIdx, DragId>,
+
+    physics_nodes: HashMap<NodeIdx, (ScrollPhysicsKind, Option<ScrollId>)>,
 }
 
 impl ScrollTable {
@@ -381,7 +407,75 @@ impl ScrollTable {
             drags: Vec::new(),
             free_drags: Vec::new(),
             node_to_drag: HashMap::new(),
+            physics_nodes: HashMap::new(),
         }
+    }
+
+    /// Register a `ScrollPhysics` node (`ClampedScrollPhysics` / `ElasticScrollPhysics`).
+    pub fn register_physics_node(
+        &mut self,
+        node: NodeIdx,
+        kind: ScrollPhysicsKind,
+        scroll: Option<ScrollId>,
+    ) {
+        self.physics_nodes.insert(node, (kind, scroll));
+        if let Some(sid) = scroll {
+            self.set_scroll_physics(sid, kind);
+        }
+    }
+
+    /// Link a `ScrollConstraint` to a `ScrollPhysics` node referenced by `PROP_SCROLL_PHYSICS_ID` (726).
+    pub fn link_physics_node(&mut self, scroll_id: ScrollId, physics_node: NodeIdx) -> bool {
+        let Some((kind, linked)) = self.physics_nodes.get_mut(&physics_node) else {
+            return false;
+        };
+        let kind_copy = *kind;
+        *linked = Some(scroll_id);
+        self.set_scroll_physics(scroll_id, kind_copy)
+    }
+
+    /// Update an elastic physics property on a `ScrollPhysics` node (and any linked `ScrollConstraint`).
+    pub fn set_physics_node_property(
+        &mut self,
+        physics_node: NodeIdx,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let Some((kind, linked)) = self.physics_nodes.get_mut(&physics_node) else {
+            return false;
+        };
+        let ScrollPhysicsKind::Elastic {
+            friction,
+            speed_multiplier,
+            elastic_factor,
+        } = kind
+        else {
+            return false;
+        };
+        let changed = match (property, value) {
+            (PROP_ELASTIC_FRICTION, BorrowedValue::Number(v)) => {
+                *friction = v.max(0.5);
+                true
+            }
+            (PROP_ELASTIC_SPEED_MULT, BorrowedValue::Number(v)) => {
+                *speed_multiplier = v.max(0.0);
+                true
+            }
+            (PROP_ELASTIC_FACTOR, BorrowedValue::Number(v)) => {
+                *elastic_factor = v.clamp(0.05, 1.0);
+                true
+            }
+            _ => false,
+        };
+        if changed && let Some(sid) = *linked {
+            let kind_copy = *kind;
+            self.set_scroll_physics(sid, kind_copy);
+        }
+        changed
+    }
+
+    pub fn retire_physics_node(&mut self, physics_node: NodeIdx) {
+        self.physics_nodes.remove(&physics_node);
     }
 
     #[inline]
@@ -442,9 +536,10 @@ impl ScrollTable {
                     physics: ScrollPhysicsKind::Clamped,
                     snap_target_x: None,
                     snap_target_y: None,
-                    threshold: 4.0,
+                    threshold: 10.0,
                     drag_multiplier: 1.0,
                     active_drag: false,
+                    moved_this_frame: false,
                     last_applied_x: f32::NAN,
                     last_applied_y: f32::NAN,
                 };
@@ -472,9 +567,10 @@ impl ScrollTable {
                 physics: ScrollPhysicsKind::Clamped,
                 snap_target_x: None,
                 snap_target_y: None,
-                threshold: 4.0,
+                threshold: 10.0,
                 drag_multiplier: 1.0,
                 active_drag: false,
+                moved_this_frame: false,
                 last_applied_x: f32::NAN,
                 last_applied_y: f32::NAN,
             });
@@ -868,29 +964,54 @@ impl ScrollTable {
                 continue;
             }
             // Refresh viewport & content extents from solved LayoutTable rects.
-            let vp = layout.solved_rect(s.owner_box);
-            s.viewport_width = vp.width;
-            s.viewport_height = vp.height;
+            // In CSS scroll containers, `ScrollConstraint` lives on the inner
+            // content box whose parent is the scrolling viewport box (with
+            // `overflow: scroll|hidden|clip`). Use the viewport's CSS padding
+            // box and Taffy's scrollable overflow range (`scroll_width/height`)
+            // so `max-height`, end padding, and shrink-to-fit match CSS exactly.
+            let vp_parent = tree.parent(s.owner_node);
+            let css_viewport = (vp_parent.is_some()
+                && vp_parent != NodeIdx::ROOT
+                && tree.kind(vp_parent) == NodeKind::Box
+                && !tree.flags(vp_parent).contains(NodeFlags::HAS_SCROLL))
+            .then(|| BoxId(tree.payload(vp_parent)))
+            .filter(|&vp_box| layout.has_css_style(vp_box) && layout.box_clips_overflow(vp_box));
 
-            let mut max_right = 0.0f32;
-            let mut max_bottom = 0.0f32;
-            let mut child = tree.first_child(s.owner_node);
-            while child.is_some() {
-                if !tree.flags(child).intersects(NodeFlags::COLLAPSED) {
-                    let r = match tree.kind(child) {
-                        NodeKind::Box => Some(layout.solved_rect(BoxId(tree.payload(child)))),
-                        NodeKind::Text | NodeKind::Image => Some(layout.leaf_solved_rect(child)),
-                        _ => None,
-                    };
-                    if let Some(r) = r {
-                        max_right = max_right.max(r.x + r.width);
-                        max_bottom = max_bottom.max(r.y + r.height);
+            if let Some(vp_box) = css_viewport {
+                let vp = layout.solved_rect(vp_box);
+                let [bt, br, bb, bl] = layout.solved_border(vp_box);
+                s.viewport_width = (vp.width - bl - br).max(0.0);
+                s.viewport_height = (vp.height - bt - bb).max(0.0);
+                let (sw, sh) = layout.solved_scroll_range(vp_box);
+                s.content_width = s.viewport_width + sw.max(0.0);
+                s.content_height = s.viewport_height + sh.max(0.0);
+            } else {
+                let vp = layout.solved_rect(s.owner_box);
+                s.viewport_width = vp.width;
+                s.viewport_height = vp.height;
+
+                let mut max_right = 0.0f32;
+                let mut max_bottom = 0.0f32;
+                let mut child = tree.first_child(s.owner_node);
+                while child.is_some() {
+                    if !tree.flags(child).intersects(NodeFlags::COLLAPSED) {
+                        let r = match tree.kind(child) {
+                            NodeKind::Box => Some(layout.solved_rect(BoxId(tree.payload(child)))),
+                            NodeKind::Text | NodeKind::Image | NodeKind::Video => {
+                                Some(layout.leaf_solved_rect(child))
+                            }
+                            _ => None,
+                        };
+                        if let Some(r) = r {
+                            max_right = max_right.max(r.x + r.width);
+                            max_bottom = max_bottom.max(r.y + r.height);
+                        }
                     }
+                    child = tree.next_sibling(child);
                 }
-                child = tree.next_sibling(child);
+                s.content_width = max_right;
+                s.content_height = max_bottom;
             }
-            s.content_width = max_right;
-            s.content_height = max_bottom;
 
             // Step inertial velocity, elastic bounce-back, and snap-to-child when not actively dragging.
             if !s.active_drag {
@@ -993,8 +1114,15 @@ impl ScrollTable {
                         }
                     }
                 }
-            } else if !s.is_elastic() {
-                s.clamp_offsets();
+            } else {
+                if !s.moved_this_frame {
+                    s.velocity_x = 0.0;
+                    s.velocity_y = 0.0;
+                }
+                s.moved_this_frame = false;
+                if !s.is_elastic() {
+                    s.clamp_offsets();
+                }
             }
             let _ = decay;
 
@@ -1008,7 +1136,10 @@ impl ScrollTable {
                 let mut child = tree.first_child(s.owner_node);
                 while child.is_some() {
                     let kind = tree.kind(child);
-                    if matches!(kind, NodeKind::Box | NodeKind::Text | NodeKind::Image) {
+                    if matches!(
+                        kind,
+                        NodeKind::Box | NodeKind::Text | NodeKind::Image | NodeKind::Video
+                    ) {
                         let base = if kind == NodeKind::Box {
                             layout.solved_rect(BoxId(tree.payload(child)))
                         } else {
@@ -1145,20 +1276,41 @@ impl ScrollTable {
                 && let Some(s) = self.scrolls.get_mut(sid.as_usize())
                 && s.alive
             {
-                let v_world = transforms.world(s.owner_node);
-                let v_rect = layout.solved_rect(s.owner_box);
-                let vp0 = v_world * Vec2D::new(0.0, 0.0);
-                let vp1 = v_world * Vec2D::new(v_rect.width, v_rect.height);
+                let vp_parent = tree.parent(s.owner_node);
+                let vp_node = if vp_parent.is_some()
+                    && vp_parent != NodeIdx::ROOT
+                    && tree.kind(vp_parent) == NodeKind::Box
+                    && !tree.flags(vp_parent).contains(NodeFlags::HAS_SCROLL)
+                    && layout.has_css_style(BoxId(tree.payload(vp_parent)))
+                    && layout.box_clips_overflow(BoxId(tree.payload(vp_parent)))
+                {
+                    vp_parent
+                } else {
+                    s.owner_node
+                };
+                let vp_box = BoxId(tree.payload(vp_node));
+                let v_world = transforms.world(vp_node);
+                let v_rect = layout.solved_rect(vp_box);
+                let [bt, br, bb, bl] = layout.solved_border(vp_box);
+                let vp0 = v_world * Vec2D::new(bl, bt);
+                let vp1 =
+                    v_world * Vec2D::new((v_rect.width - br).max(bl), (v_rect.height - bb).max(bt));
                 let v_min_x = vp0.x.min(vp1.x);
                 let v_max_x = vp0.x.max(vp1.x);
                 let v_min_y = vp0.y.min(vp1.y);
                 let v_max_y = vp0.y.max(vp1.y);
 
                 if s.direction.allows_x() {
+                    let target_w = t_max_x - t_min_x;
+                    let vp_w = v_max_x - v_min_x;
                     let delta = if t_min_x < v_min_x {
                         t_min_x - v_min_x
                     } else if t_max_x > v_max_x {
-                        t_max_x - v_max_x
+                        if target_w > vp_w {
+                            t_min_x - v_min_x
+                        } else {
+                            t_max_x - v_max_x
+                        }
                     } else {
                         0.0
                     };
@@ -1171,10 +1323,16 @@ impl ScrollTable {
                     }
                 }
                 if s.direction.allows_y() {
+                    let target_h = t_max_y - t_min_y;
+                    let vp_h = v_max_y - v_min_y;
                     let delta = if t_min_y < v_min_y {
                         t_min_y - v_min_y
                     } else if t_max_y > v_max_y {
-                        t_max_y - v_max_y
+                        if target_h > vp_h {
+                            t_min_y - v_min_y
+                        } else {
+                            t_max_y - v_max_y
+                        }
                     } else {
                         0.0
                     };

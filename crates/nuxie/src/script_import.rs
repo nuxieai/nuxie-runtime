@@ -1215,6 +1215,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
         let inner = self.host.borrow().instantiate(name, factory.as_mut())?;
         Ok(Box::new(EngineScriptInstanceAdapter {
             inner,
+            host: Rc::clone(&self.host),
             factory: Rc::clone(&self.factory),
         }))
     }
@@ -1222,6 +1223,7 @@ impl nux_engine::ExternalScriptBackend for EngineScriptBackend {
 
 struct EngineScriptInstanceAdapter {
     inner: Box<dyn ScriptInstance>,
+    host: Rc<RefCell<EngineScriptHost>>,
     factory: Rc<RefCell<Box<dyn Factory>>>,
 }
 
@@ -1251,15 +1253,43 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 
     fn set_artboard(&mut self, name: &str, template: Option<nux_engine::ScriptArtboardTemplate>) {
+        self.set_artboard_with_init(name, template, None);
+    }
+
+    fn set_artboard_with_init(
+        &mut self,
+        name: &str,
+        template: Option<nux_engine::ScriptArtboardTemplate>,
+        init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
+    ) {
         if let Some(tpl) = template {
-            let _ = self
-                .inner
-                .set_artboard_input(name, Box::new(EngineScriptArtboard::new(tpl)));
+            let _ = self.inner.set_artboard_input(
+                name,
+                Box::new(EngineScriptArtboard::new(
+                    tpl,
+                    Rc::clone(&self.host),
+                    Rc::clone(&self.factory),
+                    init,
+                )),
+            );
         }
     }
 
     fn set_image(&mut self, name: &str, image: Option<Rc<dyn nuxie_render_api::RenderImage>>) {
         let _ = self.inner.set_image_input(name, image);
+    }
+
+    fn set_video(&mut self, name: &str, video: Option<Rc<RefCell<nux_engine::ScriptVideoBridge>>>) {
+        let controller = video.map(|bridge| {
+            Rc::new(EngineScriptVideoController { bridge })
+                as Rc<dyn nuxie_runtime::ScriptVideoController>
+        });
+        let _ = self.inner.set_video_controller(name, controller);
+    }
+
+    fn call_trigger(&mut self, name: &str) {
+        let mut host = nuxie_runtime::NoopScriptHost;
+        let _ = self.inner.call_input_trigger(name, &mut host);
     }
 
     fn init(&mut self) -> std::result::Result<bool, nux_engine::ScriptError> {
@@ -1338,21 +1368,163 @@ impl nux_engine::ExternalScriptInstance for EngineScriptInstanceAdapter {
     }
 }
 
+struct EngineScriptVideoController {
+    bridge: Rc<RefCell<nux_engine::ScriptVideoBridge>>,
+}
+
+impl nuxie_runtime::ScriptVideoController for EngineScriptVideoController {
+    fn is_alive(&self) -> bool {
+        self.bridge.borrow().alive
+    }
+
+    fn duration(&self) -> f64 {
+        self.bridge.borrow().duration
+    }
+
+    fn position(&self) -> f64 {
+        self.bridge.borrow().position
+    }
+
+    fn state(&self) -> f64 {
+        self.bridge.borrow().state as u8 as f64
+    }
+
+    fn caption(&self) -> String {
+        self.bridge.borrow().caption.clone()
+    }
+
+    fn is_resource_limited(&self) -> bool {
+        self.bridge.borrow().is_resource_limited
+    }
+
+    fn wants_play(&self) -> bool {
+        self.bridge.borrow().wants_play
+    }
+
+    fn next_event(&self) -> Option<&'static str> {
+        self.bridge
+            .borrow_mut()
+            .events
+            .pop_front()
+            .map(|ev| match ev {
+                nux_engine::EngineVideoEvent::State(s) => match s {
+                    nux_engine::VideoPlaybackState::Opening => "opening",
+                    nux_engine::VideoPlaybackState::Ready => "ready",
+                    nux_engine::VideoPlaybackState::Playing => "playing",
+                    nux_engine::VideoPlaybackState::Paused => "paused",
+                    nux_engine::VideoPlaybackState::Seeking => "seeking",
+                    nux_engine::VideoPlaybackState::Buffering => "buffering",
+                    nux_engine::VideoPlaybackState::Ended => "ended",
+                    nux_engine::VideoPlaybackState::Failed => "failed",
+                    nux_engine::VideoPlaybackState::Disposed => "disposed",
+                },
+                nux_engine::EngineVideoEvent::FirstFrame => "firstFrame",
+                nux_engine::EngineVideoEvent::Looped => "looped",
+                nux_engine::EngineVideoEvent::PlayBlocked => "playBlocked",
+                nux_engine::EngineVideoEvent::Error => "error",
+                nux_engine::EngineVideoEvent::ResourceLimited(true) => "resourceLimited",
+                nux_engine::EngineVideoEvent::ResourceLimited(false) => "resourceRestored",
+            })
+    }
+
+    fn render_image(&self) -> Option<Rc<dyn nuxie_render_api::RenderImage>> {
+        self.bridge.borrow().frame_image.clone()
+    }
+
+    fn play(&self) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::Play);
+    }
+
+    fn pause(&self) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::Pause);
+    }
+
+    fn seek(&self, seconds: f64) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::Seek(seconds));
+    }
+
+    fn set_rate(&self, rate: f32) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::SetRate(rate));
+    }
+
+    fn set_volume(&self, volume: f32) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::SetVolume(volume));
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::SetMuted(muted));
+    }
+
+    fn set_looping(&self, enabled: bool) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::SetLooping(enabled));
+    }
+
+    fn set_loop_range(&self, start: f64, end: f64) {
+        self.bridge
+            .borrow_mut()
+            .pending_commands
+            .push(nux_engine::ScriptVideoCommand::SetLoopRange { start, end });
+    }
+}
+
 struct EngineScriptArtboard {
     template: nux_engine::ScriptArtboardTemplate,
+    host: Rc<RefCell<EngineScriptHost>>,
+    factory: Rc<RefCell<Box<dyn Factory>>>,
+    scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
     scene: Rc<RefCell<nux_engine::Scene>>,
     frame_origin: bool,
 }
 
 impl EngineScriptArtboard {
-    fn new(template: nux_engine::ScriptArtboardTemplate) -> Self {
+    fn new(
+        template: nux_engine::ScriptArtboardTemplate,
+        host: Rc<RefCell<EngineScriptHost>>,
+        factory: Rc<RefCell<Box<dyn Factory>>>,
+        scene_init: Option<Rc<dyn Fn(&mut nux_engine::Scene)>>,
+    ) -> Self {
         let mut scene = nux_engine::Scene::with_size(template.width, template.height);
+        scene
+            .scripts
+            .set_external_backend(Box::new(EngineScriptBackend::new(
+                Rc::clone(&host),
+                Rc::clone(&factory),
+            )));
+        if let Some(init) = scene_init.as_ref() {
+            init(&mut scene);
+            scene.scripts.set_scene_initializer(Rc::clone(init));
+        }
         for batch in &template.init_batches {
             let _ = scene.apply_command_buffer(batch);
         }
+        scene.advance(0.0);
         scene.refresh_layout();
         Self {
             template,
+            host,
+            factory,
+            scene_init,
             scene: Rc::new(RefCell::new(scene)),
             frame_origin: true,
         }
@@ -1363,6 +1535,9 @@ impl nuxie_runtime::ScriptArtboard for EngineScriptArtboard {
     fn retained_handle(&self) -> Box<dyn nuxie_runtime::ScriptArtboard> {
         Box::new(Self {
             template: self.template.clone(),
+            host: Rc::clone(&self.host),
+            factory: Rc::clone(&self.factory),
+            scene_init: self.scene_init.clone(),
             scene: Rc::clone(&self.scene),
             frame_origin: self.frame_origin,
         })
@@ -1433,7 +1608,12 @@ impl nuxie_runtime::ScriptArtboard for EngineScriptArtboard {
         &self,
         _view_model: Option<ScriptViewModel>,
     ) -> std::result::Result<Box<dyn nuxie_runtime::ScriptArtboard>, ScriptError> {
-        Ok(Box::new(Self::new(self.template.clone())))
+        Ok(Box::new(Self::new(
+            self.template.clone(),
+            Rc::clone(&self.host),
+            Rc::clone(&self.factory),
+            self.scene_init.clone(),
+        )))
     }
 
     fn advance(&mut self, seconds: f32) -> std::result::Result<bool, ScriptError> {

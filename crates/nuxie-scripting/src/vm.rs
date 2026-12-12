@@ -76,7 +76,6 @@ mod lua_renderer;
 mod lua_renderer_library;
 #[cfg(feature = "legacy-runtime")]
 mod lua_transition;
-#[cfg(feature = "legacy-runtime")]
 pub(crate) mod lua_video;
 mod luau_audio_processor_engine;
 mod non_finite;
@@ -4651,6 +4650,37 @@ impl ScriptInstance for LuaScriptInstance {
         };
         table
             .set(key, value)
+            .map_err(|error| self.script_error(error))
+    }
+
+    fn set_video_controller(
+        &mut self,
+        name: &str,
+        video: Option<Rc<dyn nuxie_runtime::ScriptVideoController>>,
+    ) -> std::result::Result<(), ScriptError> {
+        self.reset_execution_budget();
+        if self.table.is_none() {
+            return Ok(());
+        }
+        let table = self.live_table()?;
+        let lua = table.lua();
+        let alive = self
+            .context_alive
+            .clone()
+            .unwrap_or_else(|| Rc::new(Cell::new(true)));
+        let value = match video {
+            Some(controller) => Value::UserData(
+                lua.create_userdata(lua_video::ScriptVideoControllerUserData::new(
+                    controller,
+                    alive,
+                    Rc::clone(&self.context_mark_needs_update_requested),
+                ))
+                .map_err(|error| self.script_error(error))?,
+            ),
+            None => Value::Nil,
+        };
+        table
+            .set(name, value)
             .map_err(|error| self.script_error(error))
     }
 }

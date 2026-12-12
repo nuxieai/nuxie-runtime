@@ -23,12 +23,14 @@ use nuxie_render_api::{
     Renderer,
 };
 
-use crate::id::{NodeIdx, ScriptId};
+use crate::id::{NodeIdx, ScriptId, VideoId};
 use crate::nxcb::BorrowedValue;
 use crate::tree::{NodeFlags, TreeTable};
+use crate::video::ScriptVideoBridge;
 
 pub const TYPE_SCRIPTED_DRAWABLE: u16 = 603;
 pub const TYPE_SCRIPT_INPUT_NUMBER: u16 = 611;
+pub const TYPE_SCRIPT_INPUT_TRIGGER: u16 = 618;
 pub const TYPE_SCRIPT_INPUT_ARTBOARD: u16 = 621;
 pub const TYPE_SCRIPT_INPUT_COLOR: u16 = 626;
 pub const TYPE_SCRIPT_INPUT_STRING: u16 = 627;
@@ -45,6 +47,7 @@ pub const PROP_CUSTOM_NUMBER_VALUE: u16 = 243;
 pub const PROP_CUSTOM_BOOL_VALUE: u16 = 245;
 pub const PROP_CUSTOM_STRING_VALUE: u16 = 246;
 pub const PROP_CUSTOM_COLOR_VALUE: u16 = 836;
+pub const PROP_CUSTOM_TRIGGER_VALUE: u16 = 870;
 pub const PROP_SCRIPTED_DRAWABLE_ASSET_ID: u16 = 848;
 pub const PROP_SCRIPT_INPUT_ARTBOARD_ID: u16 = 876;
 pub const PROP_SCRIPT_INPUT_IMAGE_ASSET_ID: u16 = 60048;
@@ -75,6 +78,7 @@ pub enum ScriptInputValue {
     Artboard(Option<String>),
     Image(Option<String>),
     Video(Option<String>),
+    Trigger(u32),
 }
 
 /// Immediate draw command emitted by a `ScriptedDrawable::draw(self, renderer)` callback.
@@ -130,7 +134,17 @@ pub trait ExternalScriptInstance {
     fn set_string(&mut self, name: &str, value: &str);
     fn set_color(&mut self, name: &str, value: ColorInt);
     fn set_artboard(&mut self, name: &str, template: Option<ScriptArtboardTemplate>);
+    fn set_artboard_with_init(
+        &mut self,
+        name: &str,
+        template: Option<ScriptArtboardTemplate>,
+        _init: Option<Rc<dyn Fn(&mut crate::scene::Scene)>>,
+    ) {
+        self.set_artboard(name, template);
+    }
     fn set_image(&mut self, _name: &str, _image: Option<Rc<dyn RenderImage>>) {}
+    fn set_video(&mut self, _name: &str, _video: Option<Rc<RefCell<ScriptVideoBridge>>>) {}
+    fn call_trigger(&mut self, _name: &str) {}
     fn init(&mut self) -> Result<bool, ScriptError>;
     fn advance(&mut self, dt: f32) -> Result<bool, ScriptError>;
     fn evaluate_condition(&mut self) -> Result<bool, ScriptError> {
@@ -184,6 +198,7 @@ pub struct ScriptEntry {
     pub solved_width: f32,
     pub solved_height: f32,
     pub inputs: HashMap<String, ScriptInputValue>,
+    video_inputs: HashMap<String, Rc<RefCell<ScriptVideoBridge>>>,
     methods: Option<PreInternedMethods>,
     external: Option<Box<dyn ExternalScriptInstance>>,
     pub last_error: Option<ScriptError>,
@@ -200,6 +215,7 @@ impl ScriptEntry {
             solved_width: 0.0,
             solved_height: 0.0,
             inputs: HashMap::new(),
+            video_inputs: HashMap::new(),
             methods: None,
             external: None,
             last_error: None,
@@ -217,6 +233,7 @@ struct ScriptInputSlot {
     owner_script: ScriptId,
     name: String,
     value: ScriptInputValue,
+    hidden_video: VideoId,
 }
 
 /// Statistics returned by [`ScriptTable::advance`].
@@ -238,6 +255,8 @@ pub struct ScriptTable {
     artboard_templates: Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
     artboard_instances: Rc<RefCell<Vec<crate::scene::Scene>>>,
     image_assets: Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
+    video_bridges: HashMap<VideoId, Rc<RefCell<ScriptVideoBridge>>>,
+    scene_initializer: Option<Rc<dyn Fn(&mut crate::scene::Scene)>>,
     renderer_table: Option<Table>,
 
     assets: HashMap<u32, ScriptAsset>,
@@ -260,6 +279,8 @@ impl ScriptTable {
             artboard_templates: Rc::new(RefCell::new(HashMap::new())),
             artboard_instances: Rc::new(RefCell::new(Vec::new())),
             image_assets: Rc::new(RefCell::new(HashMap::new())),
+            video_bridges: HashMap::new(),
+            scene_initializer: None,
             renderer_table: None,
             assets: HashMap::new(),
             scripts: Vec::new(),
@@ -273,6 +294,12 @@ impl ScriptTable {
     /// Attach an optional external script backend (e.g. `nuxie-scripting::ScriptVm`).
     pub fn set_external_backend(&mut self, backend: Box<dyn ExternalScriptBackend>) {
         self.external_backend = Some(backend);
+    }
+
+    /// Attach a callback that syncs owning file assets (fonts, images, videos, scripts,
+    /// artboard templates) into nested `Input<Artboard>` scenes.
+    pub fn set_scene_initializer(&mut self, init: Rc<dyn Fn(&mut crate::scene::Scene)>) {
+        self.scene_initializer = Some(init);
     }
 
     /// True if any live script entry in this table has an initialized runtime instance.
@@ -426,6 +453,7 @@ impl ScriptTable {
             s.methods = None;
             s.external = None;
             s.inputs.clear();
+            s.video_inputs.clear();
             self.free_scripts.push(id);
         }
     }
@@ -436,6 +464,7 @@ impl ScriptTable {
             owner_script,
             name: String::new(),
             value: initial,
+            hidden_video: VideoId::NONE,
         };
         if let Some(reused) = self.free_input_slots.pop() {
             if let Some(dst) = self.input_slots.get_mut(reused as usize) {
@@ -449,12 +478,65 @@ impl ScriptTable {
         }
     }
 
-    pub fn retire_input_slot(&mut self, id: u32) {
+    pub fn retire_input_slot(&mut self, id: u32) -> VideoId {
         if let Some(slot) = self.input_slots.get_mut(id as usize)
             && slot.alive
         {
             slot.alive = false;
+            let old_video = std::mem::replace(&mut slot.hidden_video, VideoId::NONE);
+            if old_video.is_some() {
+                self.video_bridges.remove(&old_video);
+            }
             self.free_input_slots.push(id);
+            return old_video;
+        }
+        VideoId::NONE
+    }
+
+    pub fn slot_hidden_video(&self, slot_id: u32) -> VideoId {
+        self.input_slots
+            .get(slot_id as usize)
+            .filter(|s| s.alive)
+            .map(|s| s.hidden_video)
+            .unwrap_or(VideoId::NONE)
+    }
+
+    /// Bind or clear the hidden [`VideoId`] and [`ScriptVideoBridge`] for a `ScriptInputVideo` slot.
+    pub fn set_slot_hidden_video(
+        &mut self,
+        slot_id: u32,
+        video_id: VideoId,
+        bridge: Option<Rc<RefCell<ScriptVideoBridge>>>,
+    ) {
+        let Some((owner, name)) = self.input_slots.get_mut(slot_id as usize).and_then(|s| {
+            if !s.alive {
+                return None;
+            }
+            let prev = s.hidden_video;
+            if prev.is_some() && prev != video_id {
+                self.video_bridges.remove(&prev);
+            }
+            s.hidden_video = video_id;
+            Some((s.owner_script, s.name.clone()))
+        }) else {
+            return;
+        };
+        if video_id.is_some()
+            && let Some(b) = bridge.as_ref()
+        {
+            self.video_bridges.insert(video_id, Rc::clone(b));
+        }
+        if !name.is_empty()
+            && let Some(s) = self.scripts.get_mut(owner.as_usize()).filter(|s| s.alive)
+        {
+            if let Some(b) = bridge.as_ref() {
+                s.video_inputs.insert(name.clone(), Rc::clone(b));
+            } else {
+                s.video_inputs.remove(&name);
+            }
+            if let Some(ext) = s.external.as_mut() {
+                ext.set_video(&name, bridge);
+            }
         }
     }
 
@@ -604,12 +686,35 @@ impl ScriptTable {
                 slot.value = next;
                 ch
             }
+            (PROP_CUSTOM_TRIGGER_VALUE, BorrowedValue::Unsigned(v)) => {
+                let next = ScriptInputValue::Trigger(v);
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
+            (PROP_CUSTOM_TRIGGER_VALUE, BorrowedValue::Number(v)) => {
+                let next = ScriptInputValue::Trigger(v as u32);
+                let ch = slot.value != next;
+                slot.value = next;
+                ch
+            }
             _ => false,
         };
         if changed && !slot.name.is_empty() {
             let owner = slot.owner_script;
             let name = slot.name.clone();
             let val = slot.value.clone();
+            let hidden_video = slot.hidden_video;
+            let video_bridge = if hidden_video.is_some() {
+                self.video_bridges.get(&hidden_video).cloned()
+            } else {
+                None
+            };
+            if let Some(b) = video_bridge.as_ref()
+                && let Some(s) = self.scripts.get_mut(owner.as_usize()).filter(|s| s.alive)
+            {
+                s.video_inputs.insert(name.clone(), Rc::clone(b));
+            }
             self.write_script_input(owner, &name, val);
         }
         changed
@@ -621,10 +726,34 @@ impl ScriptTable {
         let images = Rc::clone(&self.image_assets);
         let instances = Rc::clone(&self.artboard_instances);
         let draw_cmds = Rc::clone(&self.draw_cmds);
+        let scene_init = self.scene_initializer.clone();
         if let Some(s) = self.scripts.get_mut(id.as_usize()).filter(|s| s.alive) {
+            if let ScriptInputValue::Trigger(v) = value {
+                let prev = match s.inputs.get(name) {
+                    Some(ScriptInputValue::Trigger(p)) => *p,
+                    _ => 0,
+                };
+                s.inputs
+                    .insert(name.to_owned(), ScriptInputValue::Trigger(v));
+                if v != prev
+                    && let Some(ext) = s.external.as_mut()
+                {
+                    ext.call_trigger(name);
+                }
+                return;
+            }
             s.inputs.insert(name.to_owned(), value.clone());
+            let video_bridge = s.video_inputs.get(name).cloned();
             if let Some(ext) = s.external.as_mut() {
-                apply_external_input(ext.as_mut(), name, &value, &templates, &images);
+                apply_external_input(
+                    ext.as_mut(),
+                    name,
+                    &value,
+                    &templates,
+                    &images,
+                    video_bridge,
+                    scene_init.as_ref(),
+                );
             } else if let Some(methods) = s.methods.as_ref() {
                 let tbl = methods.self_table.clone();
                 if let Some(vm) = self.vm.as_mut() {
@@ -965,11 +1094,16 @@ impl ScriptTable {
     /// Instantiate a script's Luau chunk, pre-intern all optional method slots,
     /// apply inputs, and invoke `init(self)` if present.
     pub fn instantiate_script(&mut self, id: ScriptId) -> Result<(), ScriptError> {
-        let (asset_id, protocol, inputs_snapshot) = {
+        let (asset_id, protocol, inputs_snapshot, video_snapshot) = {
             let Some(s) = self.scripts.get(id.as_usize()).filter(|s| s.alive) else {
                 return Ok(());
             };
-            (s.asset_id, s.protocol, s.inputs.clone())
+            (
+                s.asset_id,
+                s.protocol,
+                s.inputs.clone(),
+                s.video_inputs.clone(),
+            )
         };
         if asset_id == u32::MAX {
             return Ok(());
@@ -985,11 +1119,20 @@ impl ScriptTable {
         if let Some(mut backend) = self.external_backend.take() {
             let templates = Rc::clone(&self.artboard_templates);
             let images = Rc::clone(&self.image_assets);
+            let scene_init = self.scene_initializer.clone();
             let res = backend
                 .instantiate(asset_id, &name, &bytecode, protocol)
                 .and_then(|mut inst| {
                     for (k, v) in &inputs_snapshot {
-                        apply_external_input(inst.as_mut(), k, v, &templates, &images);
+                        apply_external_input(
+                            inst.as_mut(),
+                            k,
+                            v,
+                            &templates,
+                            &images,
+                            video_snapshot.get(k).cloned(),
+                            scene_init.as_ref(),
+                        );
                     }
                     let ok = inst.init()?;
                     if ok { Ok(Some(inst)) } else { Ok(None) }
@@ -1481,7 +1624,8 @@ fn set_table_input(
         ScriptInputValue::Color(c) => table.set(vm, name, f64::from(*c)),
         ScriptInputValue::Artboard(None)
         | ScriptInputValue::Image(_)
-        | ScriptInputValue::Video(_) => table.set(vm, name, Value::Nil),
+        | ScriptInputValue::Video(_)
+        | ScriptInputValue::Trigger(_) => table.set(vm, name, Value::Nil),
         ScriptInputValue::Artboard(Some(ab_name)) => {
             let ab_tbl = vm.create_table()?;
             let tpl_map = Rc::clone(templates);
@@ -1560,6 +1704,8 @@ fn apply_external_input(
     value: &ScriptInputValue,
     templates: &Rc<RefCell<HashMap<String, ScriptArtboardTemplate>>>,
     images: &Rc<RefCell<HashMap<String, Rc<dyn RenderImage>>>>,
+    video_bridge: Option<Rc<RefCell<ScriptVideoBridge>>>,
+    scene_init: Option<&Rc<dyn Fn(&mut crate::scene::Scene)>>,
 ) {
     match value {
         ScriptInputValue::Number(v) => ext.set_number(name, *v),
@@ -1570,7 +1716,7 @@ fn apply_external_input(
             let tpl = opt_name
                 .as_deref()
                 .and_then(|n| templates.borrow().get(n).cloned());
-            ext.set_artboard(name, tpl);
+            ext.set_artboard_with_init(name, tpl, scene_init.cloned());
         }
         ScriptInputValue::Image(opt_name) => {
             let img = opt_name
@@ -1578,6 +1724,9 @@ fn apply_external_input(
                 .and_then(|n| images.borrow().get(n).cloned());
             ext.set_image(name, img);
         }
-        ScriptInputValue::Video(_) => {}
+        ScriptInputValue::Video(_) => {
+            ext.set_video(name, video_bridge);
+        }
+        ScriptInputValue::Trigger(_) => {}
     }
 }

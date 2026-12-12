@@ -8,7 +8,7 @@
 
 use nux_kernels::css_layout::{
     keys,
-    paint::{Radii, add_rounded_rect, border_radii},
+    paint::{Radii, add_rounded_rect, border_radii, padding_box},
     style::{self as css_style, CssRole, CssValues},
 };
 use nux_kernels::math::{aabb::Aabb, raw_path::RawPath};
@@ -16,7 +16,10 @@ use nuxie_render_api::{Factory, FillRule, RenderPath};
 use taffy::prelude::{AvailableSpace, Dimension, Size, Style, TaffyTree};
 use taffy::tree::LayoutOutput;
 
-use crate::id::{BoxId, ImageId, NodeIdx, PaintId, ScriptId, TextId, VideoId};
+use crate::id::{
+    BoxId, ImageId, NodeIdx, PaintId, ScriptId, TextId, TextInputId, TextStyleId, VideoId,
+};
+use crate::input::InputTable;
 use crate::media::MediaTable;
 use crate::nxcb::BorrowedValue;
 use crate::script::ScriptTable;
@@ -53,6 +56,59 @@ pub struct LeavingLayoutState {
     pub height_keyed: bool,
 }
 
+const PRESS_LOOK_DURATION_SECONDS: f32 = 0.12;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PressLookState {
+    held: bool,
+    easing: bool,
+    amount: f32,
+    from: f32,
+    to: f32,
+    elapsed: f32,
+}
+
+impl PressLookState {
+    fn set_held(&mut self, held: bool) -> bool {
+        if self.held == held {
+            return false;
+        }
+        self.held = held;
+        let target = if held { 1.0 } else { 0.0 };
+        if (self.amount - target).abs() <= f32::EPSILON {
+            self.amount = target;
+            self.from = target;
+            self.to = target;
+            self.elapsed = PRESS_LOOK_DURATION_SECONDS;
+            self.easing = false;
+        } else {
+            self.from = self.amount;
+            self.to = target;
+            self.elapsed = 0.0;
+            self.easing = true;
+        }
+        true
+    }
+
+    fn advance(&mut self, dt: f32) -> bool {
+        if !self.easing || !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        self.elapsed += dt;
+        if self.elapsed >= PRESS_LOOK_DURATION_SECONDS {
+            self.elapsed = PRESS_LOOK_DURATION_SECONDS;
+            self.amount = self.to;
+            self.from = self.to;
+            self.easing = false;
+        } else {
+            let progress = (self.elapsed / PRESS_LOOK_DURATION_SECONDS).clamp(0.0, 1.0);
+            let eased = crate::motion::cubic_bezier_ease(0.16, 1.0, 0.3, 1.0, progress);
+            self.amount = (self.from + (self.to - self.from) * eased).clamp(0.0, 1.0);
+        }
+        true
+    }
+}
+
 /// Statistics returned by [`LayoutTable::solve`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutSolveStats {
@@ -76,6 +132,7 @@ pub struct LayoutTable {
     css_slot_idx: Vec<u32>,
     flight_key: Vec<u32>,
     press_bg_color: Vec<Option<u32>>,
+    press_look: Vec<PressLookState>,
     solved_rect: Vec<LayoutRect>,
     solved_content_rect: Vec<LayoutRect>,
     style_queued: Vec<bool>,
@@ -84,6 +141,8 @@ pub struct LayoutTable {
     box_paints: Vec<Vec<PaintId>>,
     /// Corner radii in pixels `[tl, tr, br, bl]` for CSS box paint/clip.
     box_corner_radii_px: Vec<[f32; 4]>,
+    /// Whether `LayoutComponentStyle::linkCornerRadius` mirrors `tl` to all 4 corners (default true).
+    box_link_corner_radius: Vec<bool>,
     /// Reused GPU border-box path per box (populated lazily only if painted/clipped).
     box_render_path: Vec<Option<Box<dyn RenderPath>>>,
     box_path_dirty: Vec<bool>,
@@ -141,12 +200,14 @@ impl LayoutTable {
             css_slot_idx: vec![u32::MAX],
             flight_key: vec![0],
             press_bg_color: vec![None],
+            press_look: vec![PressLookState::default()],
             solved_rect: vec![LayoutRect::default()],
             solved_content_rect: vec![LayoutRect::default()],
             style_queued: vec![true],
             children_queued: vec![false],
             box_paints: vec![Vec::new()],
             box_corner_radii_px: vec![[0.0; 4]],
+            box_link_corner_radius: vec![true],
             box_render_path: vec![None],
             box_path_dirty: vec![true],
             box_path_scratch: RawPath::default(),
@@ -215,6 +276,20 @@ impl LayoutTable {
             .unwrap_or([0.0; 4])
     }
 
+    /// Taffy-solved scrollable overflow range `(scroll_width, scroll_height)` for `id`.
+    pub fn solved_scroll_range(&self, id: BoxId) -> (f32, f32) {
+        if !self.is_alive(id) {
+            return (0.0, 0.0);
+        }
+        let Some(&tn) = self.taffy_node.get(id.as_usize()) else {
+            return (0.0, 0.0);
+        };
+        self.taffy
+            .layout(tn)
+            .map(|l| (l.scroll_width(), l.scroll_height()))
+            .unwrap_or((0.0, 0.0))
+    }
+
     /// Taffy-solved padding `[top, right, bottom, left]` for `id`.
     pub fn solved_padding(&self, id: BoxId) -> [f32; 4] {
         if !self.is_alive(id) {
@@ -280,6 +355,67 @@ impl LayoutTable {
     }
 
     #[inline]
+    pub fn has_press_look(&self, id: BoxId) -> bool {
+        self.press_bg_color(id).is_some()
+            || self.press_opacity(id).is_some()
+            || self.press_scale(id).is_some()
+    }
+
+    /// Current `:active` pressed-look ease progress in `0.0..=1.0`.
+    #[inline]
+    pub fn press_amount(&self, id: BoxId) -> f32 {
+        self.press_look.get(id.as_usize()).map_or(0.0, |s| s.amount)
+    }
+
+    /// CSS padding box (`border_box` inset by `solved_border`) in box-local coordinates.
+    #[inline]
+    pub fn box_padding_box(&self, id: BoxId) -> Aabb {
+        let rect = self.solved_rect(id);
+        padding_box(
+            Aabb::new(0.0, 0.0, rect.width, rect.height),
+            self.solved_border(id),
+        )
+    }
+
+    /// Sync `:active` press hold state for all boxes with pressed looks and
+    /// advance their 120ms ease curves. Returns `true` while any box is still easing.
+    pub fn advance_press_looks(
+        &mut self,
+        dt: f32,
+        tree: &TreeTable,
+        input: &InputTable,
+        semantics: &crate::semantics::SemanticsTable,
+    ) -> bool {
+        let pressed_node = input.pressed_node();
+        let mut owes_time = false;
+        let len = self.alive.len();
+        for bi in 0..len {
+            if !self.alive[bi] {
+                continue;
+            }
+            let box_id = BoxId(bi as u32);
+            if !self.has_press_look(box_id) {
+                continue;
+            }
+            let owner = self.node[bi];
+            let held = pressed_node == Some(owner)
+                && tree.is_idx_alive(owner)
+                && !tree.flags(owner).intersects(NodeFlags(
+                    NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
+                ))
+                && !semantics.nearest_disabled(tree, owner);
+            if let Some(state) = self.press_look.get_mut(bi) {
+                state.set_held(held);
+                state.advance(dt);
+                if state.easing {
+                    owes_time = true;
+                }
+            }
+        }
+        owes_time
+    }
+
+    #[inline]
     pub fn is_pressable(&self, id: BoxId) -> bool {
         self.css_slot_value(id, keys::PRESSABLE) > 0.5
     }
@@ -328,7 +464,7 @@ impl LayoutTable {
     pub fn alloc_box(&mut self, node: NodeIdx, role: CssRole) -> BoxId {
         let tid = self
             .taffy
-            .new_leaf(Style::default())
+            .new_leaf_with_context(Style::default(), node)
             .unwrap_or_else(|_| unreachable!("taffy box allocation cannot fail"));
 
         let id = if let Some(reused) = self.free_list.pop() {
@@ -354,6 +490,9 @@ impl LayoutTable {
             if let Some(v) = self.press_bg_color.get_mut(i) {
                 *v = None;
             }
+            if let Some(v) = self.press_look.get_mut(i) {
+                *v = PressLookState::default();
+            }
             if let Some(v) = self.solved_rect.get_mut(i) {
                 *v = LayoutRect::default();
             }
@@ -372,6 +511,9 @@ impl LayoutTable {
             if let Some(v) = self.box_corner_radii_px.get_mut(i) {
                 *v = [0.0; 4];
             }
+            if let Some(v) = self.box_link_corner_radius.get_mut(i) {
+                *v = true;
+            }
             if let Some(v) = self.box_path_dirty.get_mut(i) {
                 *v = true;
             }
@@ -385,12 +527,14 @@ impl LayoutTable {
             self.css_slot_idx.push(u32::MAX);
             self.flight_key.push(0);
             self.press_bg_color.push(None);
+            self.press_look.push(PressLookState::default());
             self.solved_rect.push(LayoutRect::default());
             self.solved_content_rect.push(LayoutRect::default());
             self.style_queued.push(false);
             self.children_queued.push(false);
             self.box_paints.push(Vec::new());
             self.box_corner_radii_px.push([0.0; 4]);
+            self.box_link_corner_radius.push(true);
             self.box_render_path.push(None);
             self.box_path_dirty.push(true);
             id
@@ -422,6 +566,16 @@ impl LayoutTable {
     /// Mark a `Text` or `Image` leaf dirty in Taffy so its intrinsic measure re-runs.
     pub fn mark_leaf_dirty(&mut self, node: NodeIdx) {
         if let Some(Some(tid)) = self.leaf_taffy.get(node.as_usize()).copied() {
+            let _ = self.taffy.mark_dirty(tid);
+            self.layout_dirty = true;
+        }
+    }
+
+    /// Mark a box's Taffy node dirty so its leaf measure (e.g. replaced picture host) re-runs.
+    pub fn mark_box_measure_dirty(&mut self, box_id: BoxId) {
+        if self.is_alive(box_id)
+            && let Some(&tid) = self.taffy_node.get(box_id.as_usize())
+        {
             let _ = self.taffy.mark_dirty(tid);
             self.layout_dirty = true;
         }
@@ -480,6 +634,93 @@ impl LayoutTable {
                 *dirty = true;
             }
         }
+    }
+
+    /// Apply a `LayoutComponentStyle` (type 420) corner-radius property (`639..=643`).
+    pub fn set_layout_style_property(
+        &mut self,
+        id: BoxId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> bool {
+        let bi = id.as_usize();
+        if !self.is_alive(id) {
+            return false;
+        }
+        match (property, value) {
+            (639, BorrowedValue::Bool(link)) => {
+                if let Some(slot) = self.box_link_corner_radius.get_mut(bi)
+                    && *slot != link
+                {
+                    *slot = link;
+                    if let Some(dirty) = self.box_path_dirty.get_mut(bi) {
+                        *dirty = true;
+                    }
+                    return true;
+                }
+                false
+            }
+            (640 | 641 | 642 | 643, BorrowedValue::Number(n)) => {
+                let idx = match property {
+                    640 => 0, // TL
+                    641 => 1, // TR
+                    643 => 2, // BR
+                    642 => 3, // BL
+                    _ => unreachable!(),
+                };
+                let val = if n.is_finite() { n.max(0.0) } else { 0.0 };
+                if let Some(slot) = self.box_corner_radii_px.get_mut(bi)
+                    && slot[idx].to_bits() != val.to_bits()
+                {
+                    slot[idx] = val;
+                    if let Some(dirty) = self.box_path_dirty.get_mut(bi) {
+                        *dirty = true;
+                    }
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Read a `LayoutComponentStyle` corner-radius property (`640..=643`).
+    pub fn read_layout_style_number(&self, id: BoxId, property: u16) -> Option<f32> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        let radii = self.box_corner_radii_px.get(id.as_usize()).copied()?;
+        let linked = self
+            .box_link_corner_radius
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or(true);
+        let idx = match property {
+            640 => 0,
+            641 => {
+                if linked {
+                    0
+                } else {
+                    1
+                }
+            }
+            643 => {
+                if linked {
+                    0
+                } else {
+                    2
+                }
+            }
+            642 => {
+                if linked {
+                    0
+                } else {
+                    3
+                }
+            }
+            _ => return None,
+        };
+        Some(radii[idx])
     }
 
     /// Read a CSS numeric slot value for `id` (falling back to the key's default).
@@ -642,11 +883,21 @@ impl LayoutTable {
         {
             return border_radii(rect.width, rect.height, corners, [0.0; 4]);
         }
-        let points = self
+        let raw_points = self
             .box_corner_radii_px
             .get(id.as_usize())
             .copied()
             .unwrap_or([0.0; 4]);
+        let linked = self
+            .box_link_corner_radius
+            .get(id.as_usize())
+            .copied()
+            .unwrap_or(true);
+        let points = if linked {
+            [raw_points[0]; 4]
+        } else {
+            raw_points
+        };
         let percents = [
             self.css_slot_value(id, keys::RADIUS_TOP_LEFT_PERCENT),
             self.css_slot_value(id, keys::RADIUS_TOP_LEFT_PERCENT + 1),
@@ -662,7 +913,12 @@ impl LayoutTable {
         let ox = self.css_slot_value(id, keys::OVERFLOW_X) as u8;
         let oy = self.css_slot_value(id, keys::OVERFLOW_Y) as u8;
         // 0 = visible; 1 = clip, 2 = hidden, 3 = scroll.
-        (ox != 0, oy != 0)
+        // CSS Overflow 3: `scroll` on either axis promotes `visible` on the other to `auto` (clips).
+        if ox == 3 || oy == 3 {
+            (true, true)
+        } else {
+            (ox != 0, oy != 0)
+        }
     }
 
     /// Whether `id`'s CSS `overflow-x` or `overflow-y` clips its children.
@@ -888,6 +1144,7 @@ impl LayoutTable {
         media: &mut MediaTable,
         videos: &mut VideoTable,
         scripts: &mut ScriptTable,
+        input: &InputTable,
     ) -> LayoutSolveStats {
         let root_w = transforms
             .width
@@ -930,7 +1187,13 @@ impl LayoutTable {
             let Some(&tid) = self.taffy_node.get(bi) else {
                 continue;
             };
-            let style = self.build_taffy_style(box_id, root_w, root_h);
+            let Some(&owner_node) = self.node.get(bi) else {
+                continue;
+            };
+            let mut style = self.build_taffy_style(tree, box_id, root_w, root_h);
+            if single_picture_child(tree, owner_node).is_some() {
+                style.item_is_replaced = true;
+            }
             let _ = self.taffy.set_style(tid, style);
             stats.styles_synced = stats.styles_synced.saturating_add(1);
         }
@@ -957,36 +1220,50 @@ impl LayoutTable {
                 continue;
             };
 
+            let is_pic_host = single_picture_child(tree, owner_node).is_some();
+            if let Ok(existing) = self.taffy.style(tid)
+                && existing.item_is_replaced != is_pic_host
+            {
+                let mut style = self.build_taffy_style(tree, box_id, root_w, root_h);
+                style.item_is_replaced = is_pic_host;
+                let _ = self.taffy.set_style(tid, style);
+                stats.styles_synced = stats.styles_synced.saturating_add(1);
+            }
+
             self.children_scratch.clear();
-            let mut child = tree.first_child(owner_node);
-            while child.is_some() {
-                if !tree
-                    .flags(child)
-                    .intersects(NodeFlags(NodeFlags::LEAVING.0 | NodeFlags::ASLEEP.0))
-                {
-                    match tree.kind(child) {
-                        NodeKind::Box => {
-                            let child_box = BoxId(tree.payload(child));
-                            if self.is_alive(child_box)
-                                && let Some(&child_tid) = self.taffy_node.get(child_box.as_usize())
-                            {
-                                self.children_scratch.push(child_tid);
+            if !is_pic_host {
+                let mut child = tree.first_child(owner_node);
+                while child.is_some() {
+                    if !tree
+                        .flags(child)
+                        .intersects(NodeFlags(NodeFlags::LEAVING.0 | NodeFlags::ASLEEP.0))
+                    {
+                        match tree.kind(child) {
+                            NodeKind::Box => {
+                                let child_box = BoxId(tree.payload(child));
+                                if self.is_alive(child_box)
+                                    && let Some(&child_tid) =
+                                        self.taffy_node.get(child_box.as_usize())
+                                {
+                                    self.children_scratch.push(child_tid);
+                                }
                             }
-                        }
-                        NodeKind::Text
-                        | NodeKind::Image
-                        | NodeKind::Video
-                        | NodeKind::ScriptedLayout => {
-                            if let Some(Some(leaf_tid)) =
-                                self.leaf_taffy.get(child.as_usize()).copied()
-                            {
-                                self.children_scratch.push(leaf_tid);
+                            NodeKind::Text
+                            | NodeKind::TextInput
+                            | NodeKind::Image
+                            | NodeKind::Video
+                            | NodeKind::ScriptedLayout => {
+                                if let Some(Some(leaf_tid)) =
+                                    self.leaf_taffy.get(child.as_usize()).copied()
+                                {
+                                    self.children_scratch.push(leaf_tid);
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                    child = tree.next_sibling(child);
                 }
-                child = tree.next_sibling(child);
             }
             let _ = self.taffy.set_children(tid, &self.children_scratch);
             stats.children_synced = stats.children_synced.saturating_add(1);
@@ -1022,6 +1299,34 @@ impl LayoutTable {
                     );
                 };
                 match tree.kind(node) {
+                    NodeKind::Box => {
+                        if let Some(pic) = single_picture_child(tree, node) {
+                            match tree.kind(pic) {
+                                NodeKind::Image => {
+                                    LayoutOutput::from_outer_size(media.measure_for_taffy(
+                                        ImageId(tree.payload(pic)),
+                                        style,
+                                        inputs,
+                                    ))
+                                }
+                                NodeKind::Video => {
+                                    LayoutOutput::from_outer_size(videos.measure_for_taffy(
+                                        VideoId(tree.payload(pic)),
+                                        style,
+                                        inputs,
+                                    ))
+                                }
+                                _ => taffy::compute_leaf_layout(
+                                    inputs,
+                                    style,
+                                    |_, _| 0.0,
+                                    |_, _| Size::ZERO,
+                                ),
+                            }
+                        } else {
+                            taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO)
+                        }
+                    }
                     NodeKind::Image => LayoutOutput::from_outer_size(media.measure_for_taffy(
                         ImageId(tree.payload(node)),
                         style,
@@ -1064,6 +1369,28 @@ impl LayoutTable {
                             style,
                             |_, _| 0.0,
                             |known, avail| texts.measure_for_taffy(text_id, known, avail),
+                        )
+                    }
+                    NodeKind::TextInput => {
+                        let ti_id = TextInputId(tree.payload(node));
+                        let style_id = tree.children(node).find_map(|c| {
+                            (tree.kind(c) == NodeKind::TextStyle)
+                                .then(|| TextStyleId(tree.payload(c)))
+                        });
+                        let display_text = input.text_input(ti_id).map_or_else(String::new, |ti| {
+                            if ti.obscured {
+                                "•".repeat(ti.text.chars().count())
+                            } else {
+                                ti.text.clone()
+                            }
+                        });
+                        taffy::compute_leaf_layout(
+                            inputs,
+                            style,
+                            |_, _| 0.0,
+                            |known, _avail| {
+                                texts.measure_text_input_for_taffy(style_id, &display_text, known)
+                            },
                         )
                     }
                     _ => taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
@@ -1241,23 +1568,68 @@ impl LayoutTable {
                     }
                 }
 
-                let mut child = tree.last_child(node);
-                while child.is_some() {
-                    if matches!(
-                        tree.kind(child),
-                        NodeKind::Box
-                            | NodeKind::Text
-                            | NodeKind::Image
-                            | NodeKind::Video
-                            | NodeKind::ScriptedLayout
-                    ) {
-                        self.walk_scratch.push(child);
+                let pic_child = single_picture_child(tree, node);
+                if let Some(pic) = pic_child {
+                    let c_rect = self.solved_content_rect(box_id);
+                    let pi = pic.as_usize();
+                    let prev_pic = self.leaf_solved_rect.get(pi).copied().unwrap_or_default();
+                    if prev_pic.x.to_bits() != c_rect.x.to_bits()
+                        || prev_pic.y.to_bits() != c_rect.y.to_bits()
+                        || prev_pic.width.to_bits() != c_rect.width.to_bits()
+                        || prev_pic.height.to_bits() != c_rect.height.to_bits()
+                    {
+                        if let Some(slot) = self.leaf_solved_rect.get_mut(pi) {
+                            *slot = c_rect;
+                        }
+                        if let Some(lx) = transforms.layout_x.get_mut(pi) {
+                            *lx = c_rect.x;
+                        }
+                        if let Some(ly) = transforms.layout_y.get_mut(pi) {
+                            *ly = c_rect.y;
+                        }
+                        tree.mark_dirty(pic, DirtyBits::WORLD_TRANSFORM);
+                        match tree.kind(pic) {
+                            NodeKind::Image => {
+                                media.set_solved_size(
+                                    ImageId(tree.payload(pic)),
+                                    c_rect.width,
+                                    c_rect.height,
+                                );
+                            }
+                            NodeKind::Video => {
+                                videos.set_solved_size(
+                                    VideoId(tree.payload(pic)),
+                                    c_rect.width,
+                                    c_rect.height,
+                                );
+                            }
+                            _ => {}
+                        }
                     }
-                    child = tree.prev_sibling(child);
+                } else {
+                    let mut child = tree.last_child(node);
+                    while child.is_some() {
+                        if matches!(
+                            tree.kind(child),
+                            NodeKind::Box
+                                | NodeKind::Text
+                                | NodeKind::TextInput
+                                | NodeKind::Image
+                                | NodeKind::Video
+                                | NodeKind::ScriptedLayout
+                        ) {
+                            self.walk_scratch.push(child);
+                        }
+                        child = tree.prev_sibling(child);
+                    }
                 }
             } else if matches!(
                 kind,
-                NodeKind::Text | NodeKind::Image | NodeKind::Video | NodeKind::ScriptedLayout
+                NodeKind::Text
+                    | NodeKind::TextInput
+                    | NodeKind::Image
+                    | NodeKind::Video
+                    | NodeKind::ScriptedLayout
             ) {
                 let ni = node.as_usize();
                 if let Some(Some(tid)) = self.leaf_taffy.get(ni).copied()
@@ -1440,7 +1812,7 @@ impl LayoutTable {
         stats
     }
 
-    fn build_taffy_style(&self, id: BoxId, root_w: f32, root_h: f32) -> Style {
+    fn build_taffy_style(&self, tree: &TreeTable, id: BoxId, root_w: f32, root_h: f32) -> Style {
         let mut style = Style::default();
         let bi = id.as_usize();
         let role = self.role.get(bi).copied().unwrap_or(CssRole::Box);
@@ -1466,6 +1838,22 @@ impl LayoutTable {
                     values: values_slice,
                 };
                 css_style::apply(values, &mut style, role, true);
+            }
+            if let Some(&owner_node) = self.node.get(bi) {
+                if tree.flags(owner_node).intersects(NodeFlags::HAS_SCROLL) {
+                    style.scroll_content = true;
+                }
+                if style.overflow.x == taffy::Overflow::Scroll
+                    || style.overflow.y == taffy::Overflow::Scroll
+                {
+                    for axis in [&mut style.overflow.x, &mut style.overflow.y] {
+                        *axis = match *axis {
+                            taffy::Overflow::Visible => taffy::Overflow::Scroll,
+                            taffy::Overflow::Clip => taffy::Overflow::Hidden,
+                            other => other,
+                        };
+                    }
+                }
             }
         }
         // Hold frozen size on non-keyed axes for standalone leaving roots.
@@ -1497,4 +1885,36 @@ impl Default for LayoutTable {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// If `owner` is a non-root layout box whose sole active layout child is a
+/// single `Image` or `Video` node, returns that picture node so the box acts
+/// as a CSS replaced-element host (`resolve_replaced_size`).
+fn single_picture_child(tree: &TreeTable, owner: NodeIdx) -> Option<NodeIdx> {
+    if owner == NodeIdx::ROOT || tree.kind(owner) != NodeKind::Box {
+        return None;
+    }
+    let mut found: Option<NodeIdx> = None;
+    let mut child = tree.first_child(owner);
+    while child.is_some() {
+        if !tree
+            .flags(child)
+            .intersects(NodeFlags(NodeFlags::LEAVING.0 | NodeFlags::ASLEEP.0))
+        {
+            match tree.kind(child) {
+                NodeKind::Image | NodeKind::Video => {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(child);
+                }
+                NodeKind::Box | NodeKind::Text | NodeKind::ScriptedLayout => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        child = tree.next_sibling(child);
+    }
+    found
 }

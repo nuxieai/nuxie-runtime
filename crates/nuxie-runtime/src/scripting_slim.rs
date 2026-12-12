@@ -951,6 +951,37 @@ pub trait ScriptInstance {
         })?;
         self.set_image_input(name, image)
     }
+    fn set_video_controller(
+        &mut self,
+        name: &str,
+        video: Option<Rc<dyn ScriptVideoController>>,
+    ) -> Result<(), ScriptError> {
+        let _ = (name, video);
+        Err(ScriptError::new(
+            "script video controller inputs require backend userdata support",
+        ))
+    }
+}
+
+/// Engine-agnostic video occurrence controller exposed to Luau `Input<Video>` scripts.
+pub trait ScriptVideoController {
+    fn is_alive(&self) -> bool;
+    fn duration(&self) -> f64;
+    fn position(&self) -> f64;
+    fn state(&self) -> f64;
+    fn caption(&self) -> String;
+    fn is_resource_limited(&self) -> bool;
+    fn wants_play(&self) -> bool;
+    fn next_event(&self) -> Option<&'static str>;
+    fn render_image(&self) -> Option<Rc<dyn nuxie_render_api::RenderImage>>;
+    fn play(&self);
+    fn pause(&self);
+    fn seek(&self, seconds: f64);
+    fn set_rate(&self, rate: f32);
+    fn set_volume(&self, volume: f32);
+    fn set_muted(&self, muted: bool);
+    fn set_looping(&self, enabled: bool);
+    fn set_loop_range(&self, start: f64, end: f64);
 }
 
 #[derive(Clone)]

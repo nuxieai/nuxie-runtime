@@ -40,9 +40,13 @@ pub const TYPE_TRANSITION_TRIGGER_CONDITION: u16 = 68;
 pub const TYPE_TRANSITION_NUMBER_CONDITION: u16 = 70;
 pub const TYPE_TRANSITION_BOOL_CONDITION: u16 = 71;
 pub const TYPE_KEYFRAME_BOOL: u16 = 84;
+pub const TYPE_EVENT: u16 = 128;
 pub const TYPE_CUBIC_VALUE_INTERPOLATOR: u16 = 138;
 pub const TYPE_CUBIC_INTERPOLATOR: u16 = 139;
+pub const TYPE_STATE_MACHINE_FIRE_EVENT: u16 = 169;
+pub const TYPE_KEYFRAME_CALLBACK: u16 = 171;
 pub const TYPE_ELASTIC_INTERPOLATOR: u16 = 174;
+pub const TYPE_KEYFRAME_UINT: u16 = 450;
 pub const TYPE_SPRING_INTERPOLATOR: u16 = 60004;
 pub const TYPE_PROPERTY_TRANSITION: u16 = 60005;
 pub const TYPE_ANIMATION_FOLLOW: u16 = 60006;
@@ -78,6 +82,11 @@ pub const PROP_KEYFRAME_DOUBLE_VALUE: u16 = 70;
 pub const PROP_KEYFRAME_COLOR_VALUE: u16 = 88;
 pub const PROP_KEYFRAME_ID_VALUE: u16 = 122;
 pub const PROP_KEYFRAME_BOOL_VALUE: u16 = 181;
+pub const PROP_KEYFRAME_UINT_VALUE: u16 = 631;
+pub const PROP_EVENT_NAME: u16 = 4;
+pub const PROP_FIRE_EVENT_ID: u16 = 392;
+pub const PROP_FIRE_EVENT_OCCURS: u16 = 393;
+pub const PROP_EVENT_TRIGGER: u16 = 395;
 
 pub const PROP_ELASTIC_EASING: u16 = 405;
 pub const PROP_ELASTIC_AMPLITUDE: u16 = 406;
@@ -108,9 +117,10 @@ pub const PROP_CONDITION_INPUT_ID: u16 = 155;
 pub const PROP_CONDITION_OP: u16 = 156;
 pub const PROP_CONDITION_NUMBER_VALUE: u16 = 157;
 
-/// StateTransition flags matching upstream Rive.
+/// StateTransition flags matching upstream Rive (`StateTransitionFlags`).
 const TRANSITION_FLAG_DISABLED: u32 = 1 << 0;
-const TRANSITION_FLAG_ENABLE_EXIT_TIME: u32 = 1 << 1;
+const TRANSITION_FLAG_DURATION_IS_PERCENTAGE: u32 = 1 << 1;
+const TRANSITION_FLAG_ENABLE_EXIT_TIME: u32 = 1 << 2;
 const TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE: u32 = 1 << 3;
 
 /// Classification of parentless `Create` definition parts handled by [`MotionTable`].
@@ -123,6 +133,10 @@ pub enum MotionPart {
     KeyFrameColor,
     KeyFrameBool,
     KeyFrameId,
+    KeyFrameUint,
+    KeyFrameCallback,
+    Event,
+    FireEvent,
     CubicEase,
     CubicValue,
     Elastic,
@@ -153,6 +167,10 @@ impl MotionPart {
             TYPE_KEYFRAME_COLOR => Some(Self::KeyFrameColor),
             TYPE_KEYFRAME_BOOL => Some(Self::KeyFrameBool),
             TYPE_KEYFRAME_ID => Some(Self::KeyFrameId),
+            TYPE_KEYFRAME_UINT => Some(Self::KeyFrameUint),
+            TYPE_KEYFRAME_CALLBACK => Some(Self::KeyFrameCallback),
+            TYPE_EVENT => Some(Self::Event),
+            TYPE_STATE_MACHINE_FIRE_EVENT => Some(Self::FireEvent),
             TYPE_CUBIC_EASE_INTERPOLATOR | TYPE_CUBIC_INTERPOLATOR => Some(Self::CubicEase),
             TYPE_CUBIC_VALUE_INTERPOLATOR => Some(Self::CubicValue),
             TYPE_ELASTIC_INTERPOLATOR => Some(Self::Elastic),
@@ -284,6 +302,7 @@ enum TrackKind {
     Color,
     Bool,
     Unsigned,
+    Callback,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -342,7 +361,7 @@ struct AnimationDef {
     work_start: u32,
     work_end: u32,
     enable_work_area: bool,
-    quantize: f32,
+    quantize: bool,
     keyed_objects: Vec<usize>,
     follow: Option<FollowDef>,
     compiled: bool,
@@ -366,7 +385,7 @@ impl AnimationDef {
             work_start: 0,
             work_end: 0,
             enable_work_area: false,
-            quantize: 0.0,
+            quantize: false,
             keyed_objects: Vec::new(),
             follow: None,
             compiled: false,
@@ -434,6 +453,24 @@ struct SmConditionDef {
 }
 
 #[derive(Clone, Debug)]
+struct MotionEventDef {
+    name: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SmFireEventDef {
+    event_cmd_id: CommandId,
+    event_idx: Option<usize>,
+    occurs: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SmFireOwner {
+    State(usize),
+    Transition(usize),
+}
+
+#[derive(Clone, Debug)]
 struct SmTransitionDef {
     state_to_cmd_id: CommandId,
     state_to_idx: Option<usize>,
@@ -444,6 +481,7 @@ struct SmTransitionDef {
     interp_id: u32,
     is_hold: bool,
     conditions: Vec<usize>,
+    fire_events: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -451,6 +489,7 @@ struct SmStateDef {
     cmd_id: CommandId,
     kind: SmStateKind,
     transitions: Vec<usize>,
+    fire_events: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -481,6 +520,8 @@ enum DefHandle {
     SmState { state_idx: usize },
     SmTransition(usize),
     SmCondition(usize),
+    Event(usize),
+    FireEvent(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -514,6 +555,7 @@ enum PlayingKind {
     Follow {
         def_idx: usize,
         source: Option<NodeIdx>,
+        needs_reset: bool,
     },
     StateMachine {
         def_idx: usize,
@@ -525,8 +567,10 @@ enum PlayingKind {
 
 struct PlayingMotion {
     alive: bool,
+    asleep: bool,
     motion_id: CommandId,
     targets: Vec<Option<NodeIdx>>,
+    event_targets: Vec<Option<usize>>,
     kind: PlayingKind,
 }
 
@@ -662,6 +706,8 @@ pub struct MotionTable {
     sm_states: Vec<SmStateDef>,
     sm_transitions: Vec<SmTransitionDef>,
     sm_conditions: Vec<SmConditionDef>,
+    events: Vec<MotionEventDef>,
+    sm_fire_events: Vec<SmFireEventDef>,
 
     def_map: HashMap<CommandId, DefHandle>,
     /// Active playing motions indexed by `CommandId`.
@@ -679,6 +725,8 @@ pub struct MotionTable {
     blend_scratch: Vec<(NodeIdx, u16, MotionValue)>,
     /// State transitions observed since the last `drain_state_changes()` call.
     state_changes: Vec<StateChangeReport>,
+    /// Motion events (`Event` / `animationcue` / `animationend` / state `entered`) reported since last drain.
+    reported_events: Vec<String>,
 
     /// Sequential parentless-stream cursors matching Rive/NXCB definition order.
     last_animation: Option<usize>,
@@ -688,6 +736,7 @@ pub struct MotionTable {
     last_sm_layer: Option<usize>,
     last_sm_state: Option<usize>,
     last_sm_transition: Option<usize>,
+    last_sm_fire_owner: Option<SmFireOwner>,
 }
 
 impl MotionTable {
@@ -702,6 +751,8 @@ impl MotionTable {
             sm_states: Vec::new(),
             sm_transitions: Vec::new(),
             sm_conditions: Vec::new(),
+            events: Vec::new(),
+            sm_fire_events: Vec::new(),
             def_map: HashMap::new(),
             playing: Vec::new(),
             motion_map: HashMap::new(),
@@ -711,6 +762,7 @@ impl MotionTable {
             running_prop_transitions: Vec::new(),
             blend_scratch: Vec::new(),
             state_changes: Vec::new(),
+            reported_events: Vec::new(),
             last_animation: None,
             last_keyed_object: None,
             last_keyed_property: None,
@@ -718,7 +770,26 @@ impl MotionTable {
             last_sm_layer: None,
             last_sm_state: None,
             last_sm_transition: None,
+            last_sm_fire_owner: None,
         }
+    }
+
+    #[inline]
+    pub fn is_event_definition(&self, id: CommandId) -> bool {
+        matches!(self.def_map.get(&id), Some(DefHandle::Event(_)))
+    }
+
+    #[inline]
+    pub fn resolve_event_def(&self, id: CommandId) -> Option<usize> {
+        match self.def_map.get(&id) {
+            Some(&DefHandle::Event(idx)) => Some(idx),
+            _ => None,
+        }
+    }
+
+    /// Drain reported motion events (`#m <base> <event>`) since the last step.
+    pub fn drain_reported_events(&mut self, out: &mut Vec<String>) {
+        out.append(&mut self.reported_events);
     }
 
     #[inline]
@@ -748,10 +819,49 @@ impl MotionTable {
             || !self.running_prop_transitions.is_empty()
             || self.playing.iter().any(|m| {
                 m.alive
+                    && !m.asleep
                     && match &m.kind {
                         PlayingKind::Animation { finished, .. } => !finished,
                         PlayingKind::Follow { .. } => false,
-                        PlayingKind::StateMachine { .. } => true,
+                        PlayingKind::StateMachine {
+                            layers, started, ..
+                        } => {
+                            if !started {
+                                return true;
+                            }
+                            layers.iter().any(|layer| {
+                                if layer.from_state.is_some() || layer.owes_pose {
+                                    return true;
+                                }
+                                let Some(cur_sid) = layer.current_state else {
+                                    return false;
+                                };
+                                let Some(st) = self.sm_states.get(cur_sid) else {
+                                    return false;
+                                };
+                                match st.kind {
+                                    SmStateKind::Entry => true,
+                                    SmStateKind::Exit | SmStateKind::Any => false,
+                                    SmStateKind::Animation(aidx) => {
+                                        let Some(anim) = self.animations.get(aidx as usize) else {
+                                            return false;
+                                        };
+                                        match anim.loop_mode {
+                                            LoopMode::Loop | LoopMode::PingPong => true,
+                                            LoopMode::OneShot => {
+                                                let start = anim.start_seconds();
+                                                let end = anim.end_seconds();
+                                                if anim.speed >= 0.0 {
+                                                    layer.state_time + 1e-5 < end
+                                                } else {
+                                                    layer.state_time - 1e-5 > start
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                        }
                     }
             })
     }
@@ -876,21 +986,32 @@ impl MotionTable {
         if !spec.alive {
             return false;
         }
-        match (property, value) {
+        let mut cancel_running: Option<(NodeIdx, u16)> = None;
+        let changed = match (property, value) {
             (PROP_PROP_TRANSITION_KEY, BorrowedValue::Unsigned(v)) => {
                 let k = v as u16;
                 let c = spec.property_key != k;
+                if c {
+                    cancel_running = Some((spec.target, spec.property_key));
+                }
                 spec.property_key = k;
                 c
             }
             (PROP_PROP_TRANSITION_DURATION, BorrowedValue::Number(v)) => {
-                let c = spec.duration.to_bits() != v.to_bits();
-                spec.duration = v.max(0.0);
+                let next = v.max(0.0);
+                let c = spec.duration.to_bits() != next.to_bits();
+                spec.duration = next;
+                if spec.duration + spec.delay <= 0.0 {
+                    cancel_running = Some((spec.target, spec.property_key));
+                }
                 c
             }
             (PROP_PROP_TRANSITION_DELAY, BorrowedValue::Number(v)) => {
                 let c = spec.delay.to_bits() != v.to_bits();
                 spec.delay = v;
+                if spec.duration + spec.delay <= 0.0 {
+                    cancel_running = Some((spec.target, spec.property_key));
+                }
                 c
             }
             (PROP_PROP_TRANSITION_INTERP_ID, _) => {
@@ -908,7 +1029,12 @@ impl MotionTable {
                 c
             }
             _ => false,
+        };
+        if let Some((target, key)) = cancel_running {
+            self.running_prop_transitions
+                .retain(|r| !(r.target == target && r.property == key));
         }
+        changed
     }
 
     /// Attempt to start or retarget a CSS property transition for a host driver write.
@@ -1142,7 +1268,9 @@ impl MotionTable {
             MotionPart::KeyFrameDouble
             | MotionPart::KeyFrameColor
             | MotionPart::KeyFrameBool
-            | MotionPart::KeyFrameId => {
+            | MotionPart::KeyFrameId
+            | MotionPart::KeyFrameUint
+            | MotionPart::KeyFrameCallback => {
                 let prop_idx = match parent_handle {
                     Some(DefHandle::KeyedProperty(i)) => i,
                     None => match self.last_keyed_property {
@@ -1154,7 +1282,8 @@ impl MotionTable {
                 let kind = match part {
                     MotionPart::KeyFrameColor => TrackKind::Color,
                     MotionPart::KeyFrameBool => TrackKind::Bool,
-                    MotionPart::KeyFrameId => TrackKind::Unsigned,
+                    MotionPart::KeyFrameId | MotionPart::KeyFrameUint => TrackKind::Unsigned,
+                    MotionPart::KeyFrameCallback => TrackKind::Callback,
                     _ => TrackKind::Number,
                 };
                 let kf_idx = if let Some(prop) = self.keyed_properties.get_mut(prop_idx) {
@@ -1314,12 +1443,14 @@ impl MotionTable {
                     cmd_id: id,
                     kind,
                     transitions: Vec::new(),
+                    fire_events: Vec::new(),
                 });
                 if let Some(layer) = self.sm_layers.get_mut(layer_idx) {
                     layer.states.push(state_idx);
                 }
                 self.last_sm_state = Some(state_idx);
                 self.last_sm_transition = None;
+                self.last_sm_fire_owner = Some(SmFireOwner::State(state_idx));
                 DefHandle::SmState { state_idx }
             }
             MotionPart::Transition => {
@@ -1342,12 +1473,51 @@ impl MotionTable {
                     interp_id: u32::MAX,
                     is_hold: false,
                     conditions: Vec::new(),
+                    fire_events: Vec::new(),
                 });
                 if let Some(st) = self.sm_states.get_mut(state_idx) {
                     st.transitions.push(trans_idx);
                 }
                 self.last_sm_transition = Some(trans_idx);
+                self.last_sm_fire_owner = Some(SmFireOwner::Transition(trans_idx));
                 DefHandle::SmTransition(trans_idx)
+            }
+            MotionPart::Event => {
+                let ev_idx = self.events.len();
+                self.events.push(MotionEventDef {
+                    name: String::new(),
+                });
+                DefHandle::Event(ev_idx)
+            }
+            MotionPart::FireEvent => {
+                let owner = match parent_handle {
+                    Some(DefHandle::SmState { state_idx }) => SmFireOwner::State(state_idx),
+                    Some(DefHandle::SmTransition(tr_idx)) => SmFireOwner::Transition(tr_idx),
+                    None => match self.last_sm_fire_owner {
+                        Some(o) => o,
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                let fe_idx = self.sm_fire_events.len();
+                self.sm_fire_events.push(SmFireEventDef {
+                    event_cmd_id: 0,
+                    event_idx: None,
+                    occurs: 0,
+                });
+                match owner {
+                    SmFireOwner::State(state_idx) => {
+                        if let Some(st) = self.sm_states.get_mut(state_idx) {
+                            st.fire_events.push(fe_idx);
+                        }
+                    }
+                    SmFireOwner::Transition(tr_idx) => {
+                        if let Some(tr) = self.sm_transitions.get_mut(tr_idx) {
+                            tr.fire_events.push(fe_idx);
+                        }
+                    }
+                }
+                DefHandle::FireEvent(fe_idx)
             }
             MotionPart::CondBool | MotionPart::CondNumber | MotionPart::CondTrigger => {
                 let trans_idx = match parent_handle {
@@ -1403,7 +1573,8 @@ impl MotionTable {
                     (PROP_ANIM_ENABLE_WORK_AREA, BorrowedValue::Bool(v)) => {
                         anim.enable_work_area = v;
                     }
-                    (PROP_ANIM_QUANTIZE, BorrowedValue::Number(v)) => anim.quantize = v,
+                    (PROP_ANIM_QUANTIZE, BorrowedValue::Bool(v)) => anim.quantize = v,
+                    (PROP_ANIM_QUANTIZE, BorrowedValue::Number(v)) => anim.quantize = v > 0.0,
                     _ => return false,
                 }
                 true
@@ -1458,7 +1629,12 @@ impl MotionTable {
                     }
                     (PROP_KEYFRAME_DOUBLE_VALUE, BorrowedValue::Number(v)) => kf.f32_val = v,
                     (PROP_KEYFRAME_COLOR_VALUE, BorrowedValue::Color(c)) => kf.u32_val = c,
-                    (PROP_KEYFRAME_ID_VALUE, BorrowedValue::Unsigned(u)) => kf.u32_val = u,
+                    (
+                        PROP_KEYFRAME_ID_VALUE | PROP_KEYFRAME_UINT_VALUE,
+                        BorrowedValue::Unsigned(u),
+                    ) => {
+                        kf.u32_val = u;
+                    }
                     (PROP_KEYFRAME_BOOL_VALUE, BorrowedValue::Bool(b)) => kf.bool_val = b,
                     _ => return false,
                 }
@@ -1657,6 +1833,44 @@ impl MotionTable {
                 }
                 true
             }
+            DefHandle::Event(ev_idx) => {
+                if property == PROP_EVENT_NAME
+                    && let BorrowedValue::Text(s) = value
+                    && let Some(ev) = self.events.get_mut(ev_idx)
+                {
+                    ev.name.clear();
+                    ev.name.push_str(s);
+                    return true;
+                }
+                false
+            }
+            DefHandle::FireEvent(fe_idx) => {
+                let resolved_ev = match (property, value) {
+                    (PROP_FIRE_EVENT_ID, BorrowedValue::Id(crate::id::ObjectRef::Id(cid))) => {
+                        Some((cid, self.resolve_event_def(cid)))
+                    }
+                    _ => None,
+                };
+                let Some(fe) = self.sm_fire_events.get_mut(fe_idx) else {
+                    return false;
+                };
+                if let Some((cid, ev_idx)) = resolved_ev {
+                    fe.event_cmd_id = cid;
+                    fe.event_idx = ev_idx;
+                    return true;
+                }
+                match (property, value) {
+                    (PROP_FIRE_EVENT_ID, BorrowedValue::Unsigned(idx)) => {
+                        fe.event_idx = Some(idx as usize);
+                        true
+                    }
+                    (PROP_FIRE_EVENT_OCCURS, BorrowedValue::Unsigned(occ)) => {
+                        fe.occurs = occ as u8;
+                        true
+                    }
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -1745,6 +1959,22 @@ impl MotionTable {
                     {
                         anims_to_compile.push(aidx as usize);
                     }
+                    let state_fires = st.fire_events.clone();
+                    for fe_idx in state_fires {
+                        let cmd_id = self
+                            .sm_fire_events
+                            .get(fe_idx)
+                            .map(|f| f.event_cmd_id)
+                            .unwrap_or(0);
+                        if cmd_id != 0 {
+                            let resolved = self.resolve_event_def(cmd_id);
+                            if let Some(fe) = self.sm_fire_events.get_mut(fe_idx)
+                                && fe.event_idx.is_none()
+                            {
+                                fe.event_idx = resolved;
+                            }
+                        }
+                    }
                     let trans = st.transitions.clone();
                     for tr_idx in trans {
                         if let Some(tr) = self.sm_transitions.get_mut(tr_idx) {
@@ -1763,6 +1993,7 @@ impl MotionTable {
                             {
                                 tr.state_to_idx = Some(layer_states[local_idx]);
                             }
+                            let tr_fires = tr.fire_events.clone();
                             let conds = tr.conditions.clone();
                             for cidx in conds {
                                 if let Some(cond) = self.sm_conditions.get_mut(cidx)
@@ -1771,6 +2002,21 @@ impl MotionTable {
                                 {
                                     cond.input_idx =
                                         inputs.iter().position(|&cid| cid == cond.input_cmd_id);
+                                }
+                            }
+                            for fe_idx in tr_fires {
+                                let cmd_id = self
+                                    .sm_fire_events
+                                    .get(fe_idx)
+                                    .map(|f| f.event_cmd_id)
+                                    .unwrap_or(0);
+                                if cmd_id != 0 {
+                                    let resolved = self.resolve_event_def(cmd_id);
+                                    if let Some(fe) = self.sm_fire_events.get_mut(fe_idx)
+                                        && fe.event_idx.is_none()
+                                    {
+                                        fe.event_idx = resolved;
+                                    }
                                 }
                             }
                         }
@@ -1795,6 +2041,17 @@ impl MotionTable {
         motion_id: CommandId,
         def_id: CommandId,
         targets: Vec<Option<NodeIdx>>,
+        exit_element: Option<NodeIdx>,
+    ) -> bool {
+        self.play_with_events(motion_id, def_id, targets, Vec::new(), exit_element)
+    }
+
+    pub fn play_with_events(
+        &mut self,
+        motion_id: CommandId,
+        def_id: CommandId,
+        targets: Vec<Option<NodeIdx>>,
+        event_targets: Vec<Option<usize>>,
         exit_element: Option<NodeIdx>,
     ) -> bool {
         let Some(&handle) = self.def_map.get(&def_id) else {
@@ -1867,8 +2124,10 @@ impl MotionTable {
         let slot = self.playing.len();
         self.playing.push(PlayingMotion {
             alive: true,
+            asleep: false,
             motion_id,
             targets,
+            event_targets,
             kind,
         });
         self.motion_map.insert(motion_id, slot);
@@ -1890,9 +2149,15 @@ impl MotionTable {
         let slot = self.playing.len();
         self.playing.push(PlayingMotion {
             alive: true,
+            asleep: false,
             motion_id,
             targets,
-            kind: PlayingKind::Follow { def_idx, source },
+            event_targets: Vec::new(),
+            kind: PlayingKind::Follow {
+                def_idx,
+                source,
+                needs_reset: source.is_none(),
+            },
         });
         self.motion_map.insert(motion_id, slot);
         true
@@ -1904,9 +2169,50 @@ impl MotionTable {
         };
         if let Some(m) = self.playing.get_mut(slot)
             && m.alive
-            && let PlayingKind::Follow { source: s, .. } = &mut m.kind
+            && let PlayingKind::Follow {
+                source: s,
+                needs_reset,
+                ..
+            } = &mut m.kind
         {
             *s = source;
+            if source.is_none() {
+                *needs_reset = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Unbind any `Follow` motion whose source node was dropped from `tree` and
+    /// schedule a one-shot reset back to progress `0.0`.
+    pub fn unbind_dead_follow_sources(&mut self, tree: &crate::tree::TreeTable) {
+        for m in &mut self.playing {
+            if !m.alive {
+                continue;
+            }
+            if let PlayingKind::Follow {
+                source,
+                needs_reset,
+                ..
+            } = &mut m.kind
+                && let Some(src) = *source
+                && !tree.is_idx_alive(src)
+            {
+                *source = None;
+                *needs_reset = true;
+            }
+        }
+    }
+
+    pub fn set_motion_sleep(&mut self, motion_id: CommandId, asleep: bool) -> bool {
+        let Some(&slot) = self.motion_map.get(&motion_id) else {
+            return false;
+        };
+        if let Some(m) = self.playing.get_mut(slot)
+            && m.alive
+        {
+            m.asleep = asleep;
             return true;
         }
         false
@@ -2327,10 +2633,9 @@ impl MotionTable {
         let mut active_motions = 0usize;
 
         for mi in 0..self.playing.len() {
-            if !self.playing[mi].alive {
+            if !self.playing[mi].alive || self.playing[mi].asleep {
                 continue;
             }
-            active_motions = active_motions.saturating_add(1);
 
             // Split borrow cleanly by temporarily taking the targets/kind via index access.
             let kind_tag = match &self.playing[mi].kind {
@@ -2341,7 +2646,7 @@ impl MotionTable {
 
             match kind_tag {
                 0 => {
-                    let (def_idx, eval_time, completed_exit) = {
+                    let (def_idx, eval_time, should_eval, still_active, completed_exit) = {
                         let PlayingKind::Animation {
                             def_idx,
                             time,
@@ -2355,12 +2660,14 @@ impl MotionTable {
                         let Some(anim) = self.animations.get(*def_idx) else {
                             continue;
                         };
-                        let start = anim.start_seconds();
-                        let end = anim.end_seconds();
-                        let span = (end - start).max(0.0);
-                        let delta = dt * anim.speed.abs() * *direction;
+                        if *finished {
+                            (*def_idx, *time, false, false, None)
+                        } else {
+                            let start = anim.start_seconds();
+                            let end = anim.end_seconds();
+                            let span = (end - start).max(0.0);
+                            let delta = dt * anim.speed.abs() * *direction;
 
-                        if !*finished {
                             *time += delta;
                             match anim.loop_mode {
                                 LoopMode::OneShot => {
@@ -2393,13 +2700,16 @@ impl MotionTable {
                                     }
                                 }
                             }
-                        }
 
-                        let exit = if *finished { exit_element.take() } else { None };
-                        (*def_idx, *time, exit)
+                            let exit = if *finished { exit_element.take() } else { None };
+                            (*def_idx, *time, true, !*finished, exit)
+                        }
                     };
 
-                    if let Some(anim) = self.animations.get(def_idx) {
+                    if still_active {
+                        active_motions = active_motions.saturating_add(1);
+                    }
+                    if should_eval && let Some(anim) = self.animations.get(def_idx) {
                         eval_animation_tracks(
                             anim,
                             &self.interpolators,
@@ -2415,35 +2725,48 @@ impl MotionTable {
                     }
                 }
                 1 => {
-                    let (def_idx, source) = match &self.playing[mi].kind {
-                        PlayingKind::Follow { def_idx, source } => (*def_idx, *source),
+                    let (def_idx, source, reset_now) = match &mut self.playing[mi].kind {
+                        PlayingKind::Follow {
+                            def_idx,
+                            source,
+                            needs_reset,
+                        } => {
+                            let r = *needs_reset;
+                            if source.is_none() {
+                                *needs_reset = false;
+                            }
+                            (*def_idx, *source, r)
+                        }
                         _ => continue,
                     };
                     let Some(anim) = self.animations.get(def_idx) else {
                         continue;
                     };
                     let follow = anim.follow.unwrap_or_default();
-                    let Some(src_node) = source else {
+                    let eval_time = if let Some(src_node) = source {
+                        let Some((position, travel)) = sample_follow_source(src_node, follow.axis)
+                        else {
+                            continue;
+                        };
+                        let sample = if follow.range_unit == 1 {
+                            if travel > 0.0 { position / travel } else { 0.0 }
+                        } else {
+                            position
+                        };
+                        let range = follow.range_end - follow.range_start;
+                        let progress = if range.abs() > 1e-6 {
+                            ((sample - follow.range_start) / range).clamp(0.0, 1.0)
+                        } else if sample >= follow.range_end {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        anim.start_seconds() + progress * anim.duration_seconds()
+                    } else if reset_now {
+                        anim.start_seconds()
+                    } else {
                         continue;
                     };
-                    let Some((position, travel)) = sample_follow_source(src_node, follow.axis)
-                    else {
-                        continue;
-                    };
-                    let sample = if follow.range_unit == 1 {
-                        if travel > 0.0 { position / travel } else { 0.0 }
-                    } else {
-                        position
-                    };
-                    let range = follow.range_end - follow.range_start;
-                    let progress = if range.abs() > 1e-6 {
-                        ((sample - follow.range_start) / range).clamp(0.0, 1.0)
-                    } else if sample >= follow.range_end {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let eval_time = anim.start_seconds() + progress * anim.duration_seconds();
                     eval_animation_tracks(
                         anim,
                         &self.interpolators,
@@ -2453,7 +2776,9 @@ impl MotionTable {
                     );
                 }
                 _ => {
-                    self.advance_state_machine_slot(mi, dt, out_writes);
+                    if self.advance_state_machine_slot(mi, dt, out_writes) {
+                        active_motions = active_motions.saturating_add(1);
+                    }
                 }
             }
         }
@@ -2506,10 +2831,11 @@ impl MotionTable {
         mi: usize,
         dt: f32,
         out_writes: &mut Vec<PropertyWrite>,
-    ) {
+    ) -> bool {
         let PlayingMotion {
             motion_id,
             targets,
+            event_targets,
             kind,
             ..
         } = &mut self.playing[mi];
@@ -2521,10 +2847,29 @@ impl MotionTable {
             ..
         } = kind
         else {
-            return;
+            return false;
         };
+        let first_step = !*started;
         let step_dt = if *started { dt } else { 0.0 };
         *started = true;
+        let mut sm_owes_time = false;
+
+        let fire_list = |fire_ids: &[usize],
+                         occurs_filter: Option<u8>,
+                         sm_fire_events: &[SmFireEventDef],
+                         events: &[MotionEventDef],
+                         reported: &mut Vec<String>| {
+            for &fe_idx in fire_ids {
+                if let Some(fe) = sm_fire_events.get(fe_idx)
+                    && occurs_filter.is_none_or(|f| fe.occurs == f)
+                    && let Some(ev_idx) = fe.event_idx
+                    && let Some(ev) = events.get(ev_idx)
+                    && !ev.name.is_empty()
+                {
+                    reported.push(ev.name.clone());
+                }
+            }
+        };
 
         for (layer_ord, layer) in layers.iter_mut().enumerate() {
             // 0. Check StateTransitionHold (`isHold`, 60023): fast 1-bool check when no holds exist.
@@ -2568,67 +2913,98 @@ impl MotionTable {
                 })
             });
 
-            // Check AnyState transitions first, then current_state transitions.
-            let mut chosen: Option<usize> = None;
-            for candidate_state in [any_state, layer.current_state].into_iter().flatten() {
-                if chosen.is_some() {
-                    break;
-                }
-                let Some(st) = self.sm_states.get(candidate_state) else {
-                    continue;
-                };
-                for &tr_idx in &st.transitions {
-                    let Some(tr) = self.sm_transitions.get(tr_idx) else {
+            let pick_transition = |cur_state: Option<usize>,
+                                   state_time: f32,
+                                   held: bool|
+             -> Option<usize> {
+                for candidate_state in [any_state, cur_state].into_iter().flatten() {
+                    let Some(st) = self.sm_states.get(candidate_state) else {
                         continue;
                     };
-                    // Hold transitions are never taken.
-                    if tr.is_hold || (tr.flags & TRANSITION_FLAG_DISABLED) != 0 {
-                        continue;
-                    }
-                    let Some(dest) = tr.state_to_idx else {
-                        continue;
-                    };
-                    if Some(dest) == layer.current_state && st.kind == SmStateKind::Any {
-                        continue;
-                    }
-                    // Check exit time if enabled on an AnimationState (cannot become due while held).
-                    if (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) != 0 {
-                        if is_held {
+                    for &tr_idx in &st.transitions {
+                        let Some(tr) = self.sm_transitions.get(tr_idx) else {
+                            continue;
+                        };
+                        if tr.is_hold || (tr.flags & TRANSITION_FLAG_DISABLED) != 0 {
                             continue;
                         }
-                        if let SmStateKind::Animation(aidx) = st.kind
-                            && let Some(anim) = self.animations.get(aidx as usize)
-                        {
-                            let dur = anim.duration_seconds();
-                            let exit_sec =
-                                if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
-                                    dur * (tr.exit_time as f32 / 100.0)
-                                } else {
-                                    tr.exit_time as f32 / anim.fps.max(1) as f32
-                                };
-                            if layer.state_time < exit_sec {
+                        let Some(dest) = tr.state_to_idx else {
+                            continue;
+                        };
+                        if Some(dest) == cur_state && st.kind == SmStateKind::Any {
+                            continue;
+                        }
+                        if (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) != 0 {
+                            if held {
                                 continue;
                             }
+                            if let SmStateKind::Animation(aidx) = st.kind
+                                && let Some(anim) = self.animations.get(aidx as usize)
+                            {
+                                let dur = anim.duration_seconds();
+                                let exit_sec =
+                                    if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
+                                        anim.start_seconds() + dur * (tr.exit_time as f32 / 100.0)
+                                    } else {
+                                        anim.start_seconds() + tr.exit_time as f32 / 1000.0
+                                    };
+                                if state_time + 1e-5 < exit_sec {
+                                    continue;
+                                }
+                            }
+                        }
+                        let all_met = tr.conditions.iter().all(|&cidx| {
+                            self.sm_conditions
+                                .get(cidx)
+                                .is_some_and(|c| eval_condition(c, inputs))
+                        });
+                        if all_met {
+                            return Some(tr_idx);
                         }
                     }
-                    let all_met = tr.conditions.iter().all(|&cidx| {
-                        self.sm_conditions
-                            .get(cidx)
-                            .is_some_and(|c| eval_condition(c, inputs))
-                    });
-                    if all_met {
-                        chosen = Some(tr_idx);
-                        break;
-                    }
                 }
-            }
+                None
+            };
 
-            if let Some(tr_idx) = chosen
+            let mut entered_fresh = first_step;
+            if let Some(tr_idx) = pick_transition(layer.current_state, layer.state_time, is_held)
                 && let Some(tr) = self.sm_transitions.get(tr_idx)
                 && let Some(dest) = tr.state_to_idx
             {
                 let prev = layer.current_state;
-                let mix_dur = tr.duration_ms as f32 / 1000.0;
+                if let Some(p) = prev
+                    && let Some(pst) = self.sm_states.get(p)
+                {
+                    fire_list(
+                        &pst.fire_events,
+                        Some(1),
+                        &self.sm_fire_events,
+                        &self.events,
+                        &mut self.reported_events,
+                    );
+                }
+                fire_list(
+                    &tr.fire_events,
+                    None,
+                    &self.sm_fire_events,
+                    &self.events,
+                    &mut self.reported_events,
+                );
+                let mix_dur = if (tr.flags & TRANSITION_FLAG_DURATION_IS_PERCENTAGE) != 0 {
+                    let from_dur = prev
+                        .and_then(|p| self.sm_states.get(p))
+                        .and_then(|s| match s.kind {
+                            SmStateKind::Animation(aidx) => self
+                                .animations
+                                .get(aidx as usize)
+                                .map(AnimationDef::duration_seconds),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    tr.duration_ms as f32 / 100.0 * from_dur
+                } else {
+                    tr.duration_ms as f32 / 1000.0
+                };
                 if mix_dur > 0.0
                     && let Some(p) = prev
                     && matches!(
@@ -2646,12 +3022,29 @@ impl MotionTable {
                     layer.mix_duration = 0.0;
                 }
                 layer.current_state = Some(dest);
-                layer.state_time = 0.0;
+                layer.state_time = match self.sm_states.get(dest).map(|s| s.kind) {
+                    Some(SmStateKind::Animation(aidx)) => self
+                        .animations
+                        .get(aidx as usize)
+                        .map_or(0.0, AnimationDef::start_seconds),
+                    _ => 0.0,
+                };
+                if let Some(dst) = self.sm_states.get(dest) {
+                    fire_list(
+                        &dst.fire_events,
+                        Some(0),
+                        &self.sm_fire_events,
+                        &self.events,
+                        &mut self.reported_events,
+                    );
+                }
                 self.state_changes.push(StateChangeReport {
                     motion_id,
                     layer_index: layer_ord,
                     state_index: dest,
                 });
+                entered_fresh = true;
+                sm_owes_time = true;
             }
 
             // While held: freeze clocks and emit zero writes; layer owes its pose until release.
@@ -2661,7 +3054,8 @@ impl MotionTable {
             }
             layer.owes_pose = false;
 
-            // 2. Advance active state time (and cross-fade mix if blending).
+            // 2. Advance active state time (and cross-fade mix if blending), firing callback cues.
+            let mut raw_after_advance = layer.state_time;
             if let Some(cur_sid) = layer.current_state
                 && let Some(st) = self.sm_states.get(cur_sid)
                 && let SmStateKind::Animation(aidx) = st.kind
@@ -2670,11 +3064,66 @@ impl MotionTable {
                 let start = anim.start_seconds();
                 let end = anim.end_seconds();
                 let span = (end - start).max(0.0);
-                layer.state_time += step_dt * anim.speed;
+                let prev_time = layer.state_time;
+                raw_after_advance = prev_time + step_dt * anim.speed;
                 match anim.loop_mode {
-                    LoopMode::OneShot => layer.state_time = layer.state_time.clamp(start, end),
+                    LoopMode::OneShot => {
+                        layer.state_time = raw_after_advance.clamp(start, end);
+                        collect_animation_callbacks(
+                            anim,
+                            event_targets,
+                            &self.events,
+                            prev_time,
+                            layer.state_time,
+                            entered_fresh,
+                            &mut self.reported_events,
+                        );
+                        if (anim.speed >= 0.0 && layer.state_time + 1e-5 < end)
+                            || (anim.speed < 0.0 && layer.state_time - 1e-5 > start)
+                        {
+                            sm_owes_time = true;
+                        }
+                    }
                     LoopMode::Loop if span > 0.0 => {
-                        layer.state_time = start + (layer.state_time - start).rem_euclid(span);
+                        layer.state_time = start + (raw_after_advance - start).rem_euclid(span);
+                        if raw_after_advance >= end - 1e-5 {
+                            collect_animation_callbacks(
+                                anim,
+                                event_targets,
+                                &self.events,
+                                prev_time,
+                                end,
+                                entered_fresh,
+                                &mut self.reported_events,
+                            );
+                            if raw_after_advance > end + 1e-5 {
+                                collect_animation_callbacks(
+                                    anim,
+                                    event_targets,
+                                    &self.events,
+                                    start,
+                                    layer.state_time,
+                                    true,
+                                    &mut self.reported_events,
+                                );
+                            }
+                        } else {
+                            collect_animation_callbacks(
+                                anim,
+                                event_targets,
+                                &self.events,
+                                prev_time,
+                                raw_after_advance,
+                                entered_fresh,
+                                &mut self.reported_events,
+                            );
+                        }
+                        sm_owes_time = true;
+                    }
+                    LoopMode::PingPong if span > 0.0 => {
+                        let cycle = 2.0 * span;
+                        layer.state_time = start + (raw_after_advance - start).rem_euclid(cycle);
+                        sm_owes_time = true;
                     }
                     _ => {}
                 }
@@ -2694,10 +3143,31 @@ impl MotionTable {
                     layer.from_state = None;
                     1.0
                 } else {
+                    sm_owes_time = true;
                     eased
                 }
             } else {
                 1.0
+            };
+
+            let eval_time_for = |anim: &AnimationDef, t: f32| -> f32 {
+                if anim.loop_mode == LoopMode::PingPong {
+                    let start = anim.start_seconds();
+                    let end = anim.end_seconds();
+                    let span = (end - start).max(0.0);
+                    if span > 0.0 {
+                        let elapsed = (t - start).rem_euclid(2.0 * span);
+                        if elapsed <= span {
+                            start + elapsed
+                        } else {
+                            end - (elapsed - span)
+                        }
+                    } else {
+                        start
+                    }
+                } else {
+                    t
+                }
             };
 
             // 3. Emit blended or unblended animation writes.
@@ -2720,14 +3190,14 @@ impl MotionTable {
                     from_anim,
                     &self.interpolators,
                     targets,
-                    from_time,
+                    eval_time_for(from_anim, from_time),
                     &mut tmp_from,
                 );
                 eval_animation_tracks(
                     to_anim,
                     &self.interpolators,
                     targets,
-                    layer.state_time,
+                    eval_time_for(to_anim, layer.state_time),
                     &mut tmp_to,
                 );
                 for w in &tmp_from {
@@ -2760,9 +3230,135 @@ impl MotionTable {
                     anim,
                     &self.interpolators,
                     targets,
-                    layer.state_time,
+                    eval_time_for(anim, layer.state_time),
                     out_writes,
                 );
+            }
+
+            // 4. Post-advance exit-time transition chain (carrying leftover dt across
+            //    short/instant states like `playing -> restoring(1ms) -> done` so a coarse
+            //    step crosses mid-animation cues AND fires `done`'s `animationend` in the
+            //    same advance, matching upstream Rive).
+            if step_dt > 0.0 {
+                let mut cur_raw = raw_after_advance;
+                for _ in 0..8 {
+                    let Some(tr_idx) = pick_transition(layer.current_state, cur_raw, is_held)
+                    else {
+                        break;
+                    };
+                    let Some(tr) = self.sm_transitions.get(tr_idx) else {
+                        break;
+                    };
+                    if (tr.flags & TRANSITION_FLAG_ENABLE_EXIT_TIME) == 0 {
+                        break;
+                    }
+                    let Some(dest) = tr.state_to_idx else {
+                        break;
+                    };
+                    let prev = layer.current_state;
+                    let exit_sec = prev
+                        .and_then(|p| self.sm_states.get(p))
+                        .and_then(|st| match st.kind {
+                            SmStateKind::Animation(aidx) => {
+                                let anim = self.animations.get(aidx as usize)?;
+                                let dur = anim.duration_seconds();
+                                Some(
+                                    if (tr.flags & TRANSITION_FLAG_EXIT_TIME_IS_PERCENTAGE) != 0 {
+                                        anim.start_seconds() + dur * (tr.exit_time as f32 / 100.0)
+                                    } else {
+                                        anim.start_seconds() + tr.exit_time as f32 / 1000.0
+                                    },
+                                )
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(cur_raw);
+                    let leftover_dt = (cur_raw - exit_sec).max(0.0);
+
+                    if let Some(p) = prev
+                        && let Some(pst) = self.sm_states.get(p)
+                    {
+                        fire_list(
+                            &pst.fire_events,
+                            Some(1),
+                            &self.sm_fire_events,
+                            &self.events,
+                            &mut self.reported_events,
+                        );
+                    }
+                    fire_list(
+                        &tr.fire_events,
+                        None,
+                        &self.sm_fire_events,
+                        &self.events,
+                        &mut self.reported_events,
+                    );
+                    layer.from_state = None;
+                    layer.mix_duration = 0.0;
+                    layer.current_state = Some(dest);
+                    let dest_start = match self.sm_states.get(dest).map(|s| s.kind) {
+                        Some(SmStateKind::Animation(aidx)) => self
+                            .animations
+                            .get(aidx as usize)
+                            .map_or(0.0, AnimationDef::start_seconds),
+                        _ => 0.0,
+                    };
+                    layer.state_time = dest_start;
+                    if let Some(dst) = self.sm_states.get(dest) {
+                        fire_list(
+                            &dst.fire_events,
+                            Some(0),
+                            &self.sm_fire_events,
+                            &self.events,
+                            &mut self.reported_events,
+                        );
+                    }
+                    self.state_changes.push(StateChangeReport {
+                        motion_id,
+                        layer_index: layer_ord,
+                        state_index: dest,
+                    });
+                    if let Some(SmStateKind::Animation(aidx)) =
+                        self.sm_states.get(dest).map(|s| s.kind)
+                        && let Some(anim) = self.animations.get(aidx as usize)
+                    {
+                        let start = anim.start_seconds();
+                        let end = anim.end_seconds();
+                        let next_raw = dest_start + leftover_dt * anim.speed;
+                        match anim.loop_mode {
+                            LoopMode::OneShot => {
+                                layer.state_time = next_raw.clamp(start, end);
+                                collect_animation_callbacks(
+                                    anim,
+                                    event_targets,
+                                    &self.events,
+                                    dest_start,
+                                    layer.state_time,
+                                    true,
+                                    &mut self.reported_events,
+                                );
+                            }
+                            _ => {
+                                layer.state_time = next_raw;
+                            }
+                        }
+                        eval_animation_tracks(
+                            anim,
+                            &self.interpolators,
+                            targets,
+                            eval_time_for(anim, layer.state_time),
+                            out_writes,
+                        );
+                        cur_raw = next_raw;
+                        if anim.loop_mode != LoopMode::OneShot
+                            || (anim.speed >= 0.0 && layer.state_time + 1e-5 < end)
+                        {
+                            sm_owes_time = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2772,6 +3368,7 @@ impl MotionTable {
                 *fired = false;
             }
         }
+        sm_owes_time
     }
 }
 
@@ -2807,6 +3404,54 @@ fn eval_condition(cond: &SmConditionDef, inputs: &[SmInputValue]) -> bool {
     }
 }
 
+fn collect_animation_callbacks(
+    anim: &AnimationDef,
+    event_targets: &[Option<usize>],
+    events: &[MotionEventDef],
+    prev_time: f32,
+    curr_time: f32,
+    include_start: bool,
+    out_reported: &mut Vec<String>,
+) {
+    if event_targets.is_empty() {
+        return;
+    }
+    let fps = anim.fps.max(1) as f32;
+    let lo = prev_time.min(curr_time);
+    let hi = prev_time.max(curr_time);
+    if !include_start && (hi - lo) <= 1e-7 {
+        return;
+    }
+    for track in &anim.tracks {
+        if track.kind != TrackKind::Callback {
+            continue;
+        }
+        let Some(Some(ev_idx)) = event_targets.get(track.slot as usize).copied() else {
+            continue;
+        };
+        let Some(ev) = events.get(ev_idx) else {
+            continue;
+        };
+        if ev.name.is_empty() {
+            continue;
+        }
+        let start = track.range.start as usize;
+        let end = track.range.end as usize;
+        const EPS: f32 = 1e-5;
+        for &frame in &anim.kf_frames[start..end] {
+            let kf_sec = frame as f32 / fps;
+            let hit = if include_start && (kf_sec - lo).abs() <= EPS {
+                true
+            } else {
+                kf_sec > lo + EPS && kf_sec <= hi + EPS
+            };
+            if hit {
+                out_reported.push(ev.name.clone());
+            }
+        }
+    }
+}
+
 fn eval_animation_tracks(
     anim: &AnimationDef,
     interpolators: &[InterpolatorDef],
@@ -2815,13 +3460,16 @@ fn eval_animation_tracks(
     out: &mut Vec<PropertyWrite>,
 ) {
     let fps = anim.fps.max(1) as f32;
-    let frame_f = if anim.quantize > 0.0 {
-        (time_sec * fps / anim.quantize).floor() * anim.quantize
+    let frame_f = if anim.quantize {
+        (time_sec * fps + 1e-5).floor()
     } else {
         time_sec * fps
     };
 
     for track in &anim.tracks {
+        if track.kind == TrackKind::Callback {
+            continue;
+        }
         let Some(Some(target)) = targets.get(track.slot as usize).copied() else {
             continue;
         };
@@ -2850,18 +3498,25 @@ fn eval_animation_tracks(
                 let f1 = frames[hi] as f32;
                 let span = (f1 - f0).max(1e-6);
                 let raw = ((frame_f - f0) / span).clamp(0.0, 1.0);
-                let factor = if interp_type == 2
+                let from_val = read_kf_value(anim, track.kind, idx_lo);
+                let to_val = read_kf_value(anim, track.kind, idx_hi);
+                if interp_type == 2
                     && let Some(&interp) = interpolators.get(anim.kf_interp_id[idx_lo] as usize)
                 {
-                    interp.evaluate(raw, span / fps)
+                    if let (
+                        InterpolatorDef::CubicValue { x1, y1, x2, y2 },
+                        MotionValue::Number(from),
+                        MotionValue::Number(to),
+                    ) = (interp, from_val, to_val)
+                    {
+                        MotionValue::Number(cubic_bezier_value(x1, y1, x2, y2, from, to, raw))
+                    } else {
+                        let factor = interp.evaluate(raw, span / fps);
+                        lerp_motion_value(from_val, to_val, factor)
+                    }
                 } else {
-                    raw
-                };
-                lerp_motion_value(
-                    read_kf_value(anim, track.kind, idx_lo),
-                    read_kf_value(anim, track.kind, idx_hi),
-                    factor,
-                )
+                    lerp_motion_value(from_val, to_val, raw)
+                }
             }
         };
         out.push(PropertyWrite {
@@ -2879,6 +3534,7 @@ fn read_kf_value(anim: &AnimationDef, kind: TrackKind, idx: usize) -> MotionValu
         TrackKind::Color => MotionValue::Color(anim.kf_u32[idx]),
         TrackKind::Bool => MotionValue::Bool(anim.kf_bool[idx]),
         TrackKind::Unsigned => MotionValue::Unsigned(anim.kf_u32[idx]),
+        TrackKind::Callback => MotionValue::Unsigned(0),
     }
 }
 
@@ -2906,18 +3562,7 @@ pub fn color_lerp(from: ColorInt, to: ColorInt, mix: f32) -> ColorInt {
     (lerp_ch(24) << 24) | (lerp_ch(16) << 16) | (lerp_ch(8) << 8) | lerp_ch(0)
 }
 
-/// Cubic Bezier timing curve `B_y(t)` where `B_x(t) = x`, matching Rive's
-/// `CubicInterpolatorSolver` (Newton-Raphson with bisection fallback).
-pub fn cubic_bezier_ease(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    if (x1 - y1).abs() < 1e-6 && (x2 - y2).abs() < 1e-6 {
-        return x;
-    }
+fn solve_cubic_bezier_t(x1: f32, x2: f32, x: f32) -> f32 {
     let ax = 3.0 * x1 - 3.0 * x2 + 1.0;
     let bx = 3.0 * x2 - 6.0 * x1;
     let cx = 3.0 * x1;
@@ -2952,10 +3597,42 @@ pub fn cubic_bezier_ease(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
             t = 0.5 * (lo + hi);
         }
     }
+    t
+}
+
+/// Cubic Bezier timing curve `B_y(t)` where `B_x(t) = x`, matching Rive's
+/// `CubicInterpolatorSolver` (Newton-Raphson with bisection fallback).
+pub fn cubic_bezier_ease(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    if (x1 - y1).abs() < 1e-6 && (x2 - y2).abs() < 1e-6 {
+        return x;
+    }
+    let t = solve_cubic_bezier_t(x1, x2, x);
     let ay = 3.0 * y1 - 3.0 * y2 + 1.0;
     let by = 3.0 * y2 - 6.0 * y1;
     let cy = 3.0 * y1;
     ((ay * t + by) * t + cy) * t
+}
+
+/// Rive `CubicValueInterpolator`: `y1` and `y2` are absolute property value
+/// control points between `from` (`P0`) and `to` (`P3`).
+pub fn cubic_bezier_value(x1: f32, y1: f32, x2: f32, y2: f32, from: f32, to: f32, x: f32) -> f32 {
+    if x <= 0.0 {
+        return from;
+    }
+    if x >= 1.0 {
+        return to;
+    }
+    let t = solve_cubic_bezier_t(x1, x2, x);
+    let a = to + 3.0 * (y1 - y2) - from;
+    let b = 3.0 * (y2 - 2.0 * y1 + from);
+    let c = 3.0 * (y1 - from);
+    ((a * t + b) * t + c) * t + from
 }
 
 /// Elastic easing matching Rive's `ElasticInterpolator` (`0=In, 1=Out, 2=InOut`).

@@ -81,6 +81,7 @@ pub use text::{TextRebuildStats, TextTable};
 pub use transform::TransformTable;
 pub use tree::{ChildIter, DirtyBits, NodeFlags, NodeKind, TreeTable};
 pub use video::{
-    EngineCaptionCue, EngineVideoEvent, EngineVideoMediaEvent, VideoAdvanceStats, VideoAssetEntry,
-    VideoDecoderAction, VideoEntry, VideoPlaybackState, VideoTable,
+    EngineCaptionCue, EngineVideoEvent, EngineVideoMediaEvent, ScriptVideoBridge,
+    ScriptVideoCommand, VideoAdvanceStats, VideoAssetEntry, VideoDecoderAction, VideoEntry,
+    VideoPlaybackState, VideoTable,
 };

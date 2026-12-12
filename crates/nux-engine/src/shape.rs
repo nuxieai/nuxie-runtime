@@ -309,8 +309,10 @@ pub struct GradientSpec {
     pub opacity: f32,
     /// `(stop_node, position, color)` entries.
     pub stops: Vec<(NodeIdx, f32, ColorInt)>,
-    /// Optional CSS `BoxGradient` angle (radians) for box-relative resolution.
-    pub css_angle: Option<f32>,
+    /// Optional CSS `BoxGradient` property slab (`css_keys::BOX_GRADIENT`).
+    pub box_gradient_values: Option<Vec<f32>>,
+    /// Shader transform for elliptical CSS radial gradients.
+    pub shader_transform: Option<Mat2D>,
 }
 
 impl Default for GradientSpec {
@@ -323,7 +325,8 @@ impl Default for GradientSpec {
             end_y: 0.0,
             opacity: 1.0,
             stops: Vec::new(),
-            css_angle: None,
+            box_gradient_values: None,
+            shader_transform: None,
         }
     }
 }
@@ -390,6 +393,7 @@ pub struct PaintEntry {
     pub feather: Option<FeatherSpec>,
     pub trim: Option<TrimSpec>,
     pub dash: Option<DashSpec>,
+    pub has_box_border: bool,
     pub box_border_sides: u32,
     pub box_border_style: u32,
     pub shadow_spread: f32,
@@ -703,6 +707,7 @@ impl ShapeTable {
                 entry.feather = None;
                 entry.trim = None;
                 entry.dash = None;
+                entry.has_box_border = false;
                 entry.box_border_sides = 0x0f;
                 entry.box_border_style = 0;
                 entry.shadow_spread = 0.0;
@@ -728,6 +733,7 @@ impl ShapeTable {
                 feather: None,
                 trim: None,
                 dash: None,
+                has_box_border: false,
                 box_border_sides: 0x0f,
                 box_border_style: 0,
                 shadow_spread: 0.0,
@@ -1070,14 +1076,45 @@ impl ShapeTable {
         changed
     }
 
+    pub fn attach_box_border(&mut self, id: PaintId) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            p.has_box_border = true;
+            self.mark_paint_dirty(id);
+        }
+    }
+
+    pub fn attach_box_gradient(&mut self, id: PaintId) {
+        if let Some(p) = self.paints.get_mut(id.as_usize())
+            && p.alive
+        {
+            let g = p.gradient.get_or_insert_with(GradientSpec::default);
+            if g.box_gradient_values.is_none()
+                && let Some((first, count)) = css_keys::range(css_keys::BOX_GRADIENT)
+            {
+                let defaults: Vec<f32> = (0..count)
+                    .map(|off| css_keys::default_value(first.saturating_add(off as u16)))
+                    .collect();
+                g.box_gradient_values = Some(defaults);
+            }
+            self.mark_paint_dirty(id);
+        }
+    }
+
     pub fn attach_gradient(&mut self, id: PaintId, is_radial: bool) {
         if let Some(p) = self.paints.get_mut(id.as_usize())
             && p.alive
         {
-            p.gradient = Some(GradientSpec {
-                is_radial,
-                ..GradientSpec::default()
-            });
+            let existing = p.gradient.as_mut();
+            if let Some(g) = existing {
+                g.is_radial = is_radial;
+            } else {
+                p.gradient = Some(GradientSpec {
+                    is_radial,
+                    ..GradientSpec::default()
+                });
+            }
             self.mark_paint_dirty(id);
         }
     }
@@ -1105,17 +1142,44 @@ impl ShapeTable {
             return false;
         }
         let g = p.gradient.get_or_insert_with(GradientSpec::default);
-        let changed = match (property, value) {
-            (PROP_GRADIENT_START_X, BorrowedValue::Number(v)) => set_f32(&mut g.start_x, v),
-            (PROP_GRADIENT_START_Y, BorrowedValue::Number(v)) => set_f32(&mut g.start_y, v),
-            (PROP_GRADIENT_END_X, BorrowedValue::Number(v)) => set_f32(&mut g.end_x, v),
-            (PROP_GRADIENT_END_Y, BorrowedValue::Number(v)) => set_f32(&mut g.end_y, v),
-            (PROP_GRADIENT_OPACITY, BorrowedValue::Number(v)) => set_f32(&mut g.opacity, v),
-            (css_keys::GRADIENT_ANGLE, BorrowedValue::Number(v)) => {
-                g.css_angle = Some(v);
+        let changed = if let Some((first, count)) = css_keys::range(css_keys::BOX_GRADIENT)
+            && let Some(off) = property.checked_sub(first)
+            && usize::from(off) < count
+            && css_keys::owner(property).is_some_and(|(o, _)| o == css_keys::BOX_GRADIENT)
+        {
+            let numeric = match value {
+                BorrowedValue::Number(v) => v,
+                BorrowedValue::Unsigned(v) => v as f32,
+                BorrowedValue::Bool(v) => {
+                    if v {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => return false,
+            };
+            let vals = g.box_gradient_values.get_or_insert_with(|| {
+                (0..count)
+                    .map(|i| css_keys::default_value(first.saturating_add(i as u16)))
+                    .collect()
+            });
+            let slot = &mut vals[usize::from(off)];
+            if slot.to_bits() != numeric.to_bits() {
+                *slot = numeric;
                 true
+            } else {
+                false
             }
-            _ => false,
+        } else {
+            match (property, value) {
+                (PROP_GRADIENT_START_X, BorrowedValue::Number(v)) => set_f32(&mut g.start_x, v),
+                (PROP_GRADIENT_START_Y, BorrowedValue::Number(v)) => set_f32(&mut g.start_y, v),
+                (PROP_GRADIENT_END_X, BorrowedValue::Number(v)) => set_f32(&mut g.end_x, v),
+                (PROP_GRADIENT_END_Y, BorrowedValue::Number(v)) => set_f32(&mut g.end_y, v),
+                (PROP_GRADIENT_OPACITY, BorrowedValue::Number(v)) => set_f32(&mut g.opacity, v),
+                _ => false,
+            }
         };
         if changed {
             self.mark_paint_dirty(id);
@@ -1408,8 +1472,9 @@ impl ShapeTable {
         }
     }
 
-    /// Resolve CSS box-gradient endpoints from the box's solved `(width, height)`.
-    pub fn sync_box_gradient_size(&mut self, id: PaintId, width: f32, height: f32) {
+    /// Resolve CSS box-gradient geometry over the box's padding box using
+    /// `nux_kernels::css_layout::paint::gradient_geometry`.
+    pub fn sync_box_gradient_size(&mut self, id: PaintId, padding_box: Aabb) {
         let Some(p) = self.paints.get_mut(id.as_usize()) else {
             return;
         };
@@ -1417,23 +1482,29 @@ impl ShapeTable {
             return;
         }
         if let Some(g) = p.gradient.as_mut()
-            && let Some(angle) = g.css_angle
+            && let Some(vals) = g.box_gradient_values.as_deref()
+            && let Some((first, _)) = css_keys::range(css_keys::BOX_GRADIENT)
         {
-            let cx = width * 0.5;
-            let cy = height * 0.5;
-            let sin_a = angle.sin();
-            let cos_a = -angle.cos();
-            let half_len = (width * sin_a.abs() + height * cos_a.abs()) * 0.5;
-            let sx = cx - sin_a * half_len;
-            let sy = cy - cos_a * half_len;
-            let ex = cx + sin_a * half_len;
-            let ey = cy + cos_a * half_len;
-            if set_f32(&mut g.start_x, sx)
-                | set_f32(&mut g.start_y, sy)
-                | set_f32(&mut g.end_x, ex)
-                | set_f32(&mut g.end_y, ey)
-            {
-                p.last_rendered_opacity = f32::NAN;
+            let css_vals = nux_kernels::css_layout::style::CssValues {
+                first,
+                values: vals,
+            };
+            if let Some(geom) = nux_kernels::css_layout::paint::gradient_geometry(
+                css_vals,
+                padding_box,
+                g.is_radial,
+            ) {
+                let xf = (geom.transform != Mat2D::identity()).then_some(geom.transform);
+                let xf_changed = g.shader_transform != xf;
+                g.shader_transform = xf;
+                if set_f32(&mut g.start_x, geom.start.x)
+                    | set_f32(&mut g.start_y, geom.start.y)
+                    | set_f32(&mut g.end_x, geom.end.x)
+                    | set_f32(&mut g.end_y, geom.end.y)
+                    | xf_changed
+                {
+                    p.last_rendered_opacity = f32::NAN;
+                }
             }
         }
     }
@@ -1667,7 +1738,9 @@ impl ShapeTable {
                 NodeKind::Box | NodeKind::Root => {
                     return Some((PaintOwner::Box(BoxId(tree.payload(cursor))), cursor));
                 }
-                NodeKind::TextInputText => {
+                NodeKind::TextInputText
+                | NodeKind::TextInputCursor
+                | NodeKind::TextInputSelection => {
                     return Some((PaintOwner::Detached, cursor));
                 }
                 _ => cursor = tree.parent(cursor),
@@ -1782,6 +1855,11 @@ fn sync_render_paint(paint: &mut PaintEntry, opacity: f32, factory: &mut dyn Fac
             factory.make_linear_gradient(g.start_x, g.start_y, g.end_x, g.end_y, &colors, &stops)
         };
         rp.shader(Some(shader.as_ref()));
+        if let Some(xf) = g.shader_transform {
+            rp.shader_transform(nuxie_render_api::Mat2D(*xf.values()));
+        } else {
+            rp.shader_transform(nuxie_render_api::Mat2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        }
         paint.render_shader = Some(shader);
     } else {
         rp.shader(None);

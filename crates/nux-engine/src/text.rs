@@ -69,9 +69,79 @@ pub const PROP_TEXT_AXIS_TAG: u16 = 289;
 pub const PROP_TEXT_FEATURE_TAG: u16 = 356;
 pub const PROP_TEXT_FEATURE_VALUE: u16 = 357;
 
-/// Per-style GPU path buffer owned by a [`TextEntry`].
+/// Schema type/property keys for `TextStyleCssText` (61005).
+pub const TYPE_TEXT_CSS_TEXT: u16 = 61005;
+pub const PROP_TEXT_TRANSFORM: u16 = 61104;
+pub const PROP_WHITE_SPACE: u16 = 61105;
+
+/// Schema type/property keys for `TextModifierGroup` (159) and `TextModifierRange` (158).
+pub const TYPE_TEXT_MODIFIER_RANGE: u16 = 158;
+pub const TYPE_TEXT_MODIFIER_GROUP: u16 = 159;
+pub const PROP_MOD_GROUP_FLAGS: u16 = 335;
+pub const PROP_MOD_GROUP_ORIGIN_X: u16 = 328;
+pub const PROP_MOD_GROUP_ORIGIN_Y: u16 = 329;
+pub const PROP_MOD_GROUP_OPACITY: u16 = 324;
+pub const PROP_MOD_GROUP_X: u16 = 322;
+pub const PROP_MOD_GROUP_Y: u16 = 323;
+pub const PROP_MOD_GROUP_ROTATION: u16 = 332;
+pub const PROP_MOD_GROUP_SCALE_X: u16 = 330;
+pub const PROP_MOD_GROUP_SCALE_Y: u16 = 331;
+pub const PROP_MOD_RANGE_UNITS: u16 = 316;
+pub const PROP_MOD_RANGE_FALLOFF_FROM: u16 = 317;
+pub const PROP_MOD_RANGE_FALLOFF_TO: u16 = 318;
+pub const PROP_MOD_RANGE_OFFSET: u16 = 319;
+pub const PROP_MOD_RANGE_TYPE: u16 = 325;
+pub const PROP_MOD_RANGE_MODE: u16 = 326;
+pub const PROP_MOD_RANGE_MODIFY_FROM: u16 = 327;
+pub const PROP_MOD_RANGE_CLAMP: u16 = 333;
+pub const PROP_MOD_RANGE_STRENGTH: u16 = 334;
+pub const PROP_MOD_RANGE_MODIFY_TO: u16 = 336;
+
+const MOD_FLAG_ORIGIN: u32 = 1 << 0;
+const MOD_FLAG_TRANSLATION: u32 = 1 << 2;
+const MOD_FLAG_ROTATION: u32 = 1 << 3;
+const MOD_FLAG_SCALE: u32 = 1 << 4;
+const MOD_FLAG_OPACITY: u32 = 1 << 5;
+const MOD_FLAG_INVERT_OPACITY: u32 = 1 << 6;
+
+#[derive(Clone, Debug)]
+pub struct TextModifierRangeEntry {
+    pub alive: bool,
+    pub owner_group: u32,
+    pub node: NodeIdx,
+    pub units: u32,
+    pub range_type: u32,
+    pub mode: u32,
+    pub modify_from: f32,
+    pub modify_to: f32,
+    pub falloff_from: f32,
+    pub falloff_to: f32,
+    pub offset: f32,
+    pub strength: f32,
+    pub clamp: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextModifierGroupEntry {
+    pub alive: bool,
+    pub owner_text: TextId,
+    pub node: NodeIdx,
+    pub modifier_flags: u32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub x: f32,
+    pub y: f32,
+    pub rotation: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub opacity: f32,
+    pub ranges: Vec<u32>,
+}
+
+/// Per-style (and optional per-opacity-bucket) GPU path buffer owned by a [`TextEntry`].
 pub struct TextStylePath {
     pub style_id: TextStyleId,
+    pub opacity_mod: f32,
     pub raw: RawPath,
     pub render_path: Option<Box<dyn RenderPath>>,
     pub has_glyphs: bool,
@@ -103,6 +173,11 @@ pub struct TextStyleEntry {
     pub font_asset_id: u32,
     /// Decoration bitmask from `TextStyleDecoration::line` (bit 0 = underline, bit 1 = line-through).
     pub decoration_line: u32,
+    /// CSS `text-transform` (`0=none, 1=uppercase, 2=lowercase, 3=capitalize`).
+    pub text_transform: u32,
+    /// CSS `white-space` (`0=normal, 1=pre, 2=nowrap, 3=pre-line, 4=pre-wrap`).
+    pub white_space: u32,
+    pub has_css_text: bool,
     pub paints: Vec<PaintId>,
     pub axes: Vec<u32>,
     pub features: Vec<u32>,
@@ -137,11 +212,19 @@ pub struct TextEntry {
     /// Solved layout dimensions written back by `LayoutTable` (NaN when not in layout).
     pub layout_width: f32,
     pub layout_height: f32,
+    /// Whether this text is owned by a CSS layout box (uses CSS line-box metrics & `shape_at_size`).
+    pub css_owned: bool,
+    css_strut: Option<TextRun>,
     pub styles: Vec<TextStyleId>,
     pub runs: Vec<TextRunId>,
+    pub modifier_groups: Vec<u32>,
     /// HarfRust shaped paragraphs — invalidated ONLY when text/font/style/axes change.
     shape_dirty: bool,
     codepoints: Vec<Unichar>,
+    /// Display string after CSS `text-transform` and `white-space` processing.
+    display_text: String,
+    /// Whether any style on this text disables line wrapping via CSS `white-space: nowrap`.
+    css_nowrap: bool,
     paragraphs: Vec<Paragraph>,
     glyph_lookup: GlyphLookup,
     /// Cached line-breaking result for `last_wrap_width`.
@@ -172,6 +255,8 @@ pub struct TextTable {
     runs: Vec<TextRunEntry>,
     axes: Vec<TextAxisEntry>,
     features: Vec<TextFeatureEntry>,
+    modifier_groups: Vec<TextModifierGroupEntry>,
+    modifier_ranges: Vec<TextModifierRangeEntry>,
     dirty_texts: Vec<TextId>,
     free_texts: Vec<TextId>,
     free_styles: Vec<TextStyleId>,
@@ -191,6 +276,8 @@ impl TextTable {
             runs: Vec::new(),
             axes: Vec::new(),
             features: Vec::new(),
+            modifier_groups: Vec::new(),
+            modifier_ranges: Vec::new(),
             dirty_texts: Vec::new(),
             free_texts: Vec::new(),
             free_styles: Vec::new(),
@@ -280,10 +367,15 @@ impl TextTable {
                 entry.paragraph_spacing = 0.0;
                 entry.layout_width = f32::NAN;
                 entry.layout_height = f32::NAN;
+                entry.css_owned = false;
+                entry.css_strut = None;
                 entry.styles.clear();
                 entry.runs.clear();
+                entry.modifier_groups.clear();
                 entry.shape_dirty = true;
                 entry.codepoints.clear();
+                entry.display_text.clear();
+                entry.css_nowrap = false;
                 entry.paragraphs.clear();
                 entry.last_wrap_width = f32::NAN;
                 entry.lines.clear();
@@ -314,10 +406,15 @@ impl TextTable {
                 paragraph_spacing: 0.0,
                 layout_width: f32::NAN,
                 layout_height: f32::NAN,
+                css_owned: false,
+                css_strut: None,
                 styles: Vec::new(),
                 runs: Vec::new(),
+                modifier_groups: Vec::new(),
                 shape_dirty: true,
                 codepoints: Vec::new(),
+                display_text: String::new(),
+                css_nowrap: false,
                 paragraphs: Vec::new(),
                 glyph_lookup: GlyphLookup::default(),
                 last_wrap_width: f32::NAN,
@@ -346,6 +443,9 @@ impl TextTable {
                 entry.letter_spacing = 0.0;
                 entry.font_asset_id = 0;
                 entry.decoration_line = 0;
+                entry.text_transform = 0;
+                entry.white_space = 0;
+                entry.has_css_text = false;
                 entry.paints.clear();
                 entry.axes.clear();
                 entry.features.clear();
@@ -364,6 +464,9 @@ impl TextTable {
                 letter_spacing: 0.0,
                 font_asset_id: 0,
                 decoration_line: 0,
+                text_transform: 0,
+                white_space: 0,
+                has_css_text: false,
                 paints: Vec::new(),
                 axes: Vec::new(),
                 features: Vec::new(),
@@ -993,6 +1096,17 @@ impl TextTable {
         Some(resolved)
     }
 
+    /// Mark whether `id` is owned by a CSS layout box (CSS line-box metrics & `shape_at_size`).
+    pub fn set_css_owned(&mut self, id: TextId, css_owned: bool) {
+        if let Some(entry) = self.texts.get_mut(id.as_usize())
+            && entry.alive
+            && entry.css_owned != css_owned
+        {
+            entry.css_owned = css_owned;
+            self.mark_shape_dirty(id);
+        }
+    }
+
     /// Ensure HarfRust shaping is up to date for `id`.
     ///
     /// Returns `true` if HarfRust ran during this call, `false` if already shaped.
@@ -1003,6 +1117,7 @@ impl TextTable {
         if !entry.alive || !entry.shape_dirty {
             return false;
         }
+        let css_owned = entry.css_owned;
         let run_ids = entry.runs.clone();
         let fallback_style = entry.styles.first().copied().unwrap_or(TextStyleId::NONE);
 
@@ -1011,12 +1126,13 @@ impl TextTable {
         let mut style_order: Vec<TextStyleId> = Vec::new();
         let mut pressable_ranges: Vec<(u32, u32, NodeIdx)> = Vec::new();
         let mut first_font: Option<FontRef> = None;
+        let mut css_strut: Option<TextRun> = None;
 
-        for run_id in run_ids {
+        for (run_idx, run_id) in run_ids.into_iter().enumerate() {
             let Some((style_id, text_str, run_node, is_pressable)) = self
                 .runs
                 .get(run_id.as_usize())
-                .filter(|r| r.alive && !r.text.is_empty())
+                .filter(|r| r.alive)
                 .map(|r| {
                     let sid = if r.style_id.is_some() {
                         r.style_id
@@ -1031,13 +1147,30 @@ impl TextTable {
             let Some(font) = self.resolve_style_font(style_id) else {
                 continue;
             };
-            let (font_size, line_height, letter_spacing) = self
+            let (font_size, line_height, letter_spacing, css_opts) = self
                 .styles
                 .get(style_id.as_usize())
                 .filter(|s| s.alive)
-                .map_or((12.0, -1.0, 0.0), |s| {
-                    (s.font_size, s.line_height, s.letter_spacing)
+                .map_or((12.0, -1.0, 0.0, None), |s| {
+                    let opts = s.has_css_text.then_some((s.text_transform, s.white_space));
+                    (s.font_size, s.line_height, s.letter_spacing, opts)
                 });
+            if css_owned && css_strut.is_none() {
+                css_strut = Some(TextRun {
+                    font: Some(font.clone()),
+                    size: font_size,
+                    line_height,
+                    letter_spacing: 0.0,
+                    unichar_count: 0,
+                    script: 0,
+                    style_id: run_idx as u16,
+                    level: 0,
+                    shape_at_size: true,
+                });
+            }
+            if text_str.is_empty() {
+                continue;
+            }
             let style_slot = match style_order.iter().position(|&s| s == style_id) {
                 Some(pos) => pos as u16,
                 None => {
@@ -1046,8 +1179,13 @@ impl TextTable {
                     pos
                 }
             };
+            let transformed = if let Some((tt, ws)) = css_opts {
+                apply_css_text_transform(&text_str, tt, ws)
+            } else {
+                text_str
+            };
             let before = codepoints.len();
-            codepoints.extend(text_str.chars().map(u32::from));
+            codepoints.extend(transformed.chars().map(u32::from));
             let count = (codepoints.len() - before) as u32;
             if count == 0 {
                 continue;
@@ -1067,9 +1205,21 @@ impl TextTable {
                 script: 0,
                 style_id: style_slot,
                 level: 0,
-                shape_at_size: false,
+                shape_at_size: css_owned,
             });
         }
+
+        let display_text: String = codepoints
+            .iter()
+            .filter_map(|&cp| char::from_u32(cp))
+            .collect();
+        let css_nowrap = self.texts.get(id.as_usize()).is_some_and(|t| {
+            t.styles.iter().any(|&sid| {
+                self.styles
+                    .get(sid.as_usize())
+                    .is_some_and(|s| s.alive && s.white_space == 2)
+            })
+        });
 
         let paragraphs = if let Some(font) = first_font
             && !codepoints.is_empty()
@@ -1083,7 +1233,10 @@ impl TextTable {
         if let Some(entry) = self.texts.get_mut(id.as_usize()) {
             entry.glyph_lookup.compute(&codepoints, &paragraphs);
             entry.codepoints = codepoints;
+            entry.display_text = display_text;
+            entry.css_nowrap = css_nowrap;
             entry.paragraphs = paragraphs;
+            entry.css_strut = css_strut;
             entry.pressable_run_ranges = pressable_ranges;
             entry.shape_dirty = false;
             entry.last_wrap_width = f32::NAN;
@@ -1091,11 +1244,15 @@ impl TextTable {
             // Sync `render_styles` slots to `style_order` while reusing existing GPU `RenderPath`s.
             let mut old = std::mem::take(&mut entry.render_styles);
             for sid in style_order {
-                if let Some(pos) = old.iter().position(|rs| rs.style_id == sid) {
+                if let Some(pos) = old
+                    .iter()
+                    .position(|rs| rs.style_id == sid && (rs.opacity_mod - 1.0).abs() < 1e-4)
+                {
                     entry.render_styles.push(old.swap_remove(pos));
                 } else {
                     entry.render_styles.push(TextStylePath {
                         style_id: sid,
+                        opacity_mod: 1.0,
                         raw: RawPath::default(),
                         render_path: None,
                         has_glyphs: false,
@@ -1126,7 +1283,7 @@ impl TextTable {
             return (0.0, 0.0);
         }
 
-        let effective_wrap = if entry.wrap == TextWrap::NoWrap {
+        let effective_wrap = if entry.wrap == TextWrap::NoWrap || entry.css_nowrap {
             -1.0
         } else {
             wrap_width
@@ -1158,13 +1315,23 @@ impl TextTable {
             if para_lines.is_empty() {
                 continue;
             }
-            GlyphLine::compute_line_spacing(
-                pidx == 0,
-                para_lines,
-                &paragraph.runs,
-                align_width,
-                entry.align,
-            );
+            if let Some(strut) = entry.css_strut.as_ref() {
+                GlyphLine::compute_css_line_spacing(
+                    para_lines,
+                    &paragraph.runs,
+                    align_width,
+                    entry.align,
+                    strut,
+                );
+            } else {
+                GlyphLine::compute_line_spacing(
+                    pidx == 0,
+                    para_lines,
+                    &paragraph.runs,
+                    align_width,
+                    entry.align,
+                );
+            }
             if let Some(last) = para_lines.last() {
                 y += last.bottom;
             }
@@ -1241,7 +1408,7 @@ impl TextTable {
             };
             self.layout_lines_for_width(text_id, wrap_width);
 
-            // Snapshot per-style decoration flags before borrowing `self.texts` mutably.
+            // Snapshot per-style decoration flags and active modifier groups before mutating `entry`.
             let style_decorations: Vec<u32> = self
                 .texts
                 .get(ti)
@@ -1257,12 +1424,30 @@ impl TextTable {
                         .collect()
                 })
                 .unwrap_or_default();
+            let glyph_mods: Option<Vec<GlyphModifierSample>> = self
+                .texts
+                .get(ti)
+                .filter(|t| !t.modifier_groups.is_empty() && !t.codepoints.is_empty())
+                .map(|t| {
+                    compute_glyph_modifiers(
+                        &t.codepoints,
+                        &t.modifier_groups,
+                        &self.modifier_groups,
+                        &self.modifier_ranges,
+                    )
+                });
 
             let Some(entry) = self.texts.get_mut(ti) else {
                 continue;
             };
             if !entry.paths_dirty {
                 continue;
+            }
+            // Drop any extra opacity buckets from prior modifier passes while keeping base slots.
+            if glyph_mods.is_none() {
+                entry
+                    .render_styles
+                    .retain(|rs| (rs.opacity_mod - 1.0).abs() < 1e-4);
             }
             for rs in &mut entry.render_styles {
                 rs.raw.rewind();
@@ -1340,20 +1525,58 @@ impl TextTable {
                                 let glyph_id = run.glyphs[gi];
                                 let offset = run.offsets.get(gi).copied().unwrap_or_default();
                                 let glyph_path = font.glyph_path(glyph_id);
-                                if !glyph_path.empty()
-                                    && let Some(rs) =
-                                        entry.render_styles.get_mut(run.style_id as usize)
-                                {
-                                    let mat = Mat2D::new(
-                                        run.size,
-                                        0.0,
-                                        0.0,
-                                        run.size,
-                                        x + offset.x,
-                                        baseline_y + offset.y,
-                                    );
-                                    rs.raw.add_path(&glyph_path, Some(&mat));
-                                    rs.has_glyphs = true;
+                                if !glyph_path.empty() {
+                                    let cp =
+                                        run.text_indices.get(gi).copied().unwrap_or(0) as usize;
+                                    let gm = glyph_mods
+                                        .as_ref()
+                                        .and_then(|v| v.get(cp))
+                                        .copied()
+                                        .unwrap_or_default();
+                                    let base_style_id = entry
+                                        .render_styles
+                                        .get(run.style_id as usize)
+                                        .map(|rs| rs.style_id);
+                                    if let Some(style_id) = base_style_id {
+                                        let target_idx = if (gm.opacity - 1.0).abs() < 1e-3 {
+                                            run.style_id as usize
+                                        } else {
+                                            let q = (gm.opacity.clamp(0.0, 1.0) * 255.0).round()
+                                                / 255.0;
+                                            if let Some(pos) =
+                                                entry.render_styles.iter().position(|rs| {
+                                                    rs.style_id == style_id
+                                                        && (rs.opacity_mod - q).abs() < 1e-3
+                                                })
+                                            {
+                                                pos
+                                            } else {
+                                                let pos = entry.render_styles.len();
+                                                entry.render_styles.push(TextStylePath {
+                                                    style_id,
+                                                    opacity_mod: q,
+                                                    raw: RawPath::default(),
+                                                    render_path: None,
+                                                    has_glyphs: false,
+                                                });
+                                                pos
+                                            }
+                                        };
+                                        if let Some(rs) = entry.render_styles.get_mut(target_idx) {
+                                            let sx = run.size * gm.scale_x;
+                                            let sy = run.size * gm.scale_y;
+                                            let mat = Mat2D::new(
+                                                sx,
+                                                0.0,
+                                                0.0,
+                                                sy,
+                                                x + offset.x + gm.dx,
+                                                baseline_y + offset.y + gm.dy,
+                                            );
+                                            rs.raw.add_path(&glyph_path, Some(&mat));
+                                            rs.has_glyphs = true;
+                                        }
+                                    }
                                 }
                             }
                             let deco = style_decorations
@@ -1450,6 +1673,217 @@ impl TextTable {
         let owner = entry.owner_text;
         self.mark_layout_dirty(owner);
         Some(owner)
+    }
+
+    /// Attach a `TextStyleCssText` record to `id`.
+    pub fn attach_style_css_text(&mut self, id: TextStyleId) -> Option<TextId> {
+        let entry = self.styles.get_mut(id.as_usize())?;
+        if !entry.alive {
+            return None;
+        }
+        entry.has_css_text = true;
+        let owner = entry.owner_text;
+        self.mark_shape_dirty(owner);
+        Some(owner)
+    }
+
+    /// Set a `TextStyleCssText` property (`61104 = text-transform`, `61105 = white-space`).
+    pub fn set_style_css_text_property(
+        &mut self,
+        id: TextStyleId,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> Option<TextId> {
+        let BorrowedValue::Unsigned(v) = value else {
+            return None;
+        };
+        let entry = self.styles.get_mut(id.as_usize())?;
+        if !entry.alive {
+            return None;
+        }
+        let next = (v as u8) as u32;
+        let changed = match property {
+            PROP_TEXT_TRANSFORM => {
+                if entry.text_transform != next {
+                    entry.text_transform = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            PROP_WHITE_SPACE => {
+                if entry.white_space != next {
+                    entry.white_space = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            entry.has_css_text = true;
+            let owner = entry.owner_text;
+            self.mark_shape_dirty(owner);
+            Some(owner)
+        } else {
+            None
+        }
+    }
+
+    /// Shaped display string after CSS `text-transform` and `white-space` processing.
+    pub fn display_text(&self, id: TextId) -> String {
+        let Some(entry) = self.text(id) else {
+            return String::new();
+        };
+        if !entry.shape_dirty {
+            return entry.display_text.clone();
+        }
+        self.settled_text(id)
+    }
+
+    /// Allocate a `TextModifierGroup` attached to `owner_text`.
+    pub fn alloc_modifier_group(&mut self, owner_text: TextId, node: NodeIdx) -> u32 {
+        let gid = self.modifier_groups.len() as u32;
+        self.modifier_groups.push(TextModifierGroupEntry {
+            alive: true,
+            owner_text,
+            node,
+            modifier_flags: 0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            x: 0.0,
+            y: 0.0,
+            rotation: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 1.0,
+            ranges: Vec::new(),
+        });
+        if let Some(t) = self.texts.get_mut(owner_text.as_usize())
+            && t.alive
+        {
+            t.modifier_groups.push(gid);
+        }
+        self.mark_layout_dirty(owner_text);
+        gid
+    }
+
+    /// Allocate a `TextModifierRange` attached to `owner_group`.
+    pub fn alloc_modifier_range(&mut self, owner_group: u32, node: NodeIdx) -> u32 {
+        let rid = self.modifier_ranges.len() as u32;
+        self.modifier_ranges.push(TextModifierRangeEntry {
+            alive: true,
+            owner_group,
+            node,
+            units: 0,
+            range_type: 0,
+            mode: 0,
+            modify_from: 0.0,
+            modify_to: 1.0,
+            falloff_from: 0.0,
+            falloff_to: 1.0,
+            offset: 0.0,
+            strength: 1.0,
+            clamp: false,
+        });
+        if let Some(g) = self.modifier_groups.get_mut(owner_group as usize)
+            && g.alive
+        {
+            g.ranges.push(rid);
+            let owner_text = g.owner_text;
+            self.mark_layout_dirty(owner_text);
+        }
+        rid
+    }
+
+    /// Update a property on a `TextModifierGroup`.
+    pub fn set_modifier_group_property(
+        &mut self,
+        gid: u32,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> Option<TextId> {
+        let g = self.modifier_groups.get_mut(gid as usize)?;
+        if !g.alive {
+            return None;
+        }
+        let changed = match (property, value) {
+            (PROP_MOD_GROUP_FLAGS, BorrowedValue::Unsigned(v)) => {
+                let c = g.modifier_flags != v;
+                g.modifier_flags = v;
+                c
+            }
+            (PROP_MOD_GROUP_ORIGIN_X, BorrowedValue::Number(v)) => set_f32(&mut g.origin_x, v),
+            (PROP_MOD_GROUP_ORIGIN_Y, BorrowedValue::Number(v)) => set_f32(&mut g.origin_y, v),
+            (PROP_MOD_GROUP_X, BorrowedValue::Number(v)) => set_f32(&mut g.x, v),
+            (PROP_MOD_GROUP_Y, BorrowedValue::Number(v)) => set_f32(&mut g.y, v),
+            (PROP_MOD_GROUP_ROTATION, BorrowedValue::Number(v)) => set_f32(&mut g.rotation, v),
+            (PROP_MOD_GROUP_SCALE_X, BorrowedValue::Number(v)) => set_f32(&mut g.scale_x, v),
+            (PROP_MOD_GROUP_SCALE_Y, BorrowedValue::Number(v)) => set_f32(&mut g.scale_y, v),
+            (PROP_MOD_GROUP_OPACITY, BorrowedValue::Number(v)) => set_f32(&mut g.opacity, v),
+            _ => false,
+        };
+        if changed {
+            let owner = g.owner_text;
+            self.mark_layout_dirty(owner);
+            Some(owner)
+        } else {
+            None
+        }
+    }
+
+    /// Update a property on a `TextModifierRange`.
+    pub fn set_modifier_range_property(
+        &mut self,
+        rid: u32,
+        property: u16,
+        value: BorrowedValue<'_>,
+    ) -> Option<TextId> {
+        let r = self.modifier_ranges.get_mut(rid as usize)?;
+        if !r.alive {
+            return None;
+        }
+        let owner_group = r.owner_group;
+        let changed = match (property, value) {
+            (PROP_MOD_RANGE_UNITS, BorrowedValue::Unsigned(v)) => {
+                let c = r.units != v;
+                r.units = v;
+                c
+            }
+            (PROP_MOD_RANGE_TYPE, BorrowedValue::Unsigned(v)) => {
+                let c = r.range_type != v;
+                r.range_type = v;
+                c
+            }
+            (PROP_MOD_RANGE_MODE, BorrowedValue::Unsigned(v)) => {
+                let c = r.mode != v;
+                r.mode = v;
+                c
+            }
+            (PROP_MOD_RANGE_MODIFY_FROM, BorrowedValue::Number(v)) => {
+                set_f32(&mut r.modify_from, v)
+            }
+            (PROP_MOD_RANGE_MODIFY_TO, BorrowedValue::Number(v)) => set_f32(&mut r.modify_to, v),
+            (PROP_MOD_RANGE_FALLOFF_FROM, BorrowedValue::Number(v)) => {
+                set_f32(&mut r.falloff_from, v)
+            }
+            (PROP_MOD_RANGE_FALLOFF_TO, BorrowedValue::Number(v)) => set_f32(&mut r.falloff_to, v),
+            (PROP_MOD_RANGE_OFFSET, BorrowedValue::Number(v)) => set_f32(&mut r.offset, v),
+            (PROP_MOD_RANGE_STRENGTH, BorrowedValue::Number(v)) => set_f32(&mut r.strength, v),
+            (PROP_MOD_RANGE_CLAMP, BorrowedValue::Bool(v)) => {
+                let c = r.clamp != v;
+                r.clamp = v;
+                c
+            }
+            _ => false,
+        };
+        if changed && let Some(g) = self.modifier_groups.get(owner_group as usize) {
+            let owner = g.owner_text;
+            self.mark_layout_dirty(owner);
+            return Some(owner);
+        }
+        None
     }
 
     /// Hit-test pressable `TextValueRun` glyph boxes in `Text` local coordinates.
@@ -1614,6 +2048,15 @@ impl TextTable {
         None
     }
 
+    /// Read a variable-font axis entry's current value by axis pool ID.
+    #[inline]
+    pub fn axis_value(&self, id: u32) -> Option<f32> {
+        self.axes
+            .get(id as usize)
+            .filter(|a| a.alive)
+            .map(|a| a.value)
+    }
+
     /// Read a variable-font axis value (e.g. `wght` = `u32::from_be_bytes(*b"wght")`) on `id`.
     pub fn style_axis_value(&self, id: TextStyleId, tag: u32) -> Option<f32> {
         let style = self.style(id)?;
@@ -1674,6 +2117,294 @@ impl TextTable {
             (run.style_id != TextStyleId::NONE).then_some(run.style_id)
         })
     }
+
+    /// Shape a single-line `TextInput` using its child `TextStyle` with CSS line-box metrics.
+    pub fn shape_text_input(
+        &mut self,
+        style_id: Option<TextStyleId>,
+        display_text: &str,
+    ) -> TextInputShaped {
+        let Some((font, font_size, line_height, letter_spacing)) = style_id
+            .and_then(|sid| {
+                let font = self.resolve_style_font(sid)?;
+                let style = self.styles.get(sid.as_usize()).filter(|s| s.alive)?;
+                Some((
+                    font,
+                    style.font_size,
+                    style.line_height,
+                    style.letter_spacing,
+                ))
+            })
+            .or_else(|| {
+                let font = self
+                    .default_font
+                    .clone()
+                    .or_else(|| self.fonts.values().next().cloned())?;
+                let (font_size, line_height, letter_spacing) = style_id
+                    .and_then(|sid| self.styles.get(sid.as_usize()).filter(|s| s.alive))
+                    .map_or((17.0, -1.0, 0.0), |s| {
+                        (s.font_size, s.line_height, s.letter_spacing)
+                    });
+                Some((font, font_size, line_height, letter_spacing))
+            })
+        else {
+            let font_size = style_id
+                .and_then(|sid| self.style(sid))
+                .map_or(17.0, |s| s.font_size);
+            return TextInputShaped {
+                paragraphs: Vec::new(),
+                lines: Vec::new(),
+                width: 0.0,
+                height: font_size,
+                baseline: font_size * 0.8,
+                char_xs: vec![0.0; display_text.chars().count() + 1],
+            };
+        };
+        let strut = TextRun {
+            font: Some(font.clone()),
+            size: font_size,
+            line_height,
+            letter_spacing: 0.0,
+            unichar_count: 0,
+            script: 0,
+            style_id: 0,
+            level: 0,
+            shape_at_size: true,
+        };
+        let css_metrics = font.css_line_metrics(font_size);
+        let strut_height = if line_height >= 0.0 {
+            line_height
+        } else {
+            (-css_metrics.ascent + css_metrics.descent).max(font_size)
+        };
+        let strut_baseline = if line_height >= 0.0 {
+            let half_leading = (line_height - (-css_metrics.ascent + css_metrics.descent)) * 0.5;
+            -css_metrics.ascent + half_leading
+        } else {
+            -css_metrics.ascent
+        };
+        if display_text.is_empty() {
+            return TextInputShaped {
+                paragraphs: Vec::new(),
+                lines: Vec::new(),
+                width: 0.0,
+                height: strut_height,
+                baseline: strut_baseline,
+                char_xs: vec![0.0],
+            };
+        }
+        let codepoints: Vec<Unichar> = display_text.chars().map(u32::from).collect();
+        let char_count = codepoints.len();
+        let runs = vec![TextRun {
+            font: Some(font.clone()),
+            size: font_size,
+            line_height,
+            letter_spacing,
+            unichar_count: char_count as u32,
+            script: 0,
+            style_id: 0,
+            level: 0,
+            shape_at_size: true,
+        }];
+        let paragraphs = font.shape_text(&codepoints, &runs, 0);
+        let mut lines = Vec::with_capacity(paragraphs.len());
+        let mut max_w = 0.0f32;
+        let mut total_h = 0.0f32;
+        let mut first_baseline = strut_baseline;
+        for (pidx, paragraph) in paragraphs.iter().enumerate() {
+            let mut para_lines = GlyphLine::break_lines_with_word_break(
+                &paragraph.runs,
+                -1.0,
+                TextWordBreak::BreakWord,
+            );
+            let para_w = GlyphLine::compute_max_width(&para_lines, &paragraph.runs);
+            max_w = max_w.max(para_w);
+            GlyphLine::compute_css_line_spacing(
+                &mut para_lines,
+                &paragraph.runs,
+                para_w,
+                TextAlign::Left,
+                &strut,
+            );
+            if pidx == 0
+                && let Some(first) = para_lines.first()
+            {
+                first_baseline = first.baseline;
+            }
+            if let Some(last) = para_lines.last() {
+                total_h += last.bottom;
+            }
+            lines.push(para_lines);
+        }
+        let height = if total_h > 0.0 { total_h } else { strut_height };
+        let mut char_xs = vec![0.0f32; char_count + 1];
+        let mut cursor_x = 0.0f32;
+        let mut filled = vec![false; char_count + 1];
+        filled[0] = true;
+        let mut ellipsis_run = GlyphRun::new(0);
+        if let (Some(paragraph), Some(line)) =
+            (paragraphs.first(), lines.first().and_then(|pl| pl.first()))
+        {
+            let ordered = OrderedLine::new(
+                paragraph,
+                line,
+                max_w,
+                TextAlign::Left,
+                false,
+                true,
+                &mut ellipsis_run,
+                line.baseline,
+            );
+            cursor_x = ordered.start_x();
+            let mut itr = ordered.begin();
+            let end = ordered.end();
+            while itr != end {
+                let run = itr.run();
+                let gi = itr.glyph_index() as usize;
+                let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                let cp_idx = run.text_indices.get(gi).copied().unwrap_or(0) as usize;
+                if cp_idx <= char_count && !filled[cp_idx] {
+                    char_xs[cp_idx] = cursor_x;
+                    filled[cp_idx] = true;
+                }
+                cursor_x += adv;
+                if cp_idx + 1 <= char_count {
+                    char_xs[cp_idx + 1] = cursor_x;
+                    filled[cp_idx + 1] = true;
+                }
+                itr.advance();
+            }
+        }
+        for i in 1..=char_count {
+            if !filled[i] {
+                char_xs[i] = char_xs[i - 1];
+            }
+        }
+        char_xs[char_count] = max_w.max(cursor_x);
+        TextInputShaped {
+            paragraphs,
+            lines,
+            width: max_w.max(cursor_x),
+            height,
+            baseline: first_baseline,
+            char_xs,
+        }
+    }
+
+    /// Taffy measure callback for a `TextInput` leaf.
+    pub fn measure_text_input_for_taffy(
+        &mut self,
+        style_id: Option<TextStyleId>,
+        display_text: &str,
+        known_dimensions: Size<Option<f32>>,
+    ) -> Size<f32> {
+        let shaped = self.shape_text_input(style_id, display_text);
+        Size {
+            width: known_dimensions.width.unwrap_or(shaped.width),
+            height: known_dimensions.height.unwrap_or(shaped.height),
+        }
+    }
+}
+
+/// Shaped single-line layout for a `TextInput` (used for Taffy measure, caret hit-testing, and draw).
+pub struct TextInputShaped {
+    pub paragraphs: Vec<Paragraph>,
+    pub lines: Vec<Vec<GlyphLine>>,
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+    /// X offset for each character boundary `0..=char_count`.
+    pub char_xs: Vec<f32>,
+}
+
+impl TextInputShaped {
+    /// X position for character index `char_idx` (clamped to `0..=len`).
+    #[inline]
+    pub fn x_for_char(&self, char_idx: usize) -> f32 {
+        self.char_xs
+            .get(char_idx)
+            .or_else(|| self.char_xs.last())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    /// Nearest character boundary to local coordinate `x`.
+    pub fn char_for_x(&self, x: f32) -> usize {
+        if self.char_xs.len() <= 1 || x <= self.char_xs[0] {
+            return 0;
+        }
+        let mut best = 0usize;
+        let mut best_dist = (x - self.char_xs[0]).abs();
+        for (i, &cx) in self.char_xs.iter().enumerate().skip(1) {
+            let d = (x - cx).abs();
+            if d < best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// Build glyph outline `RawPath` for the shaped text input.
+    pub fn build_glyph_path(&self, out: &mut RawPath) -> bool {
+        out.rewind();
+        let mut has_glyphs = false;
+        let mut ellipsis_run = GlyphRun::new(0);
+        let mut y = 0.0f32;
+        for (pidx, paragraph) in self.paragraphs.iter().enumerate() {
+            let Some(para_lines) = self.lines.get(pidx) else {
+                continue;
+            };
+            for line in para_lines {
+                let ordered = OrderedLine::new(
+                    paragraph,
+                    line,
+                    self.width,
+                    TextAlign::Left,
+                    false,
+                    true,
+                    &mut ellipsis_run,
+                    y + line.baseline,
+                );
+                let mut x = ordered.start_x();
+                let baseline_y = ordered.y();
+                let mut itr = ordered.begin();
+                let end = ordered.end();
+                while itr != end {
+                    let run = itr.run();
+                    let gi = itr.glyph_index() as usize;
+                    if let Some(font) = run.font.as_ref()
+                        && gi < run.glyphs.len()
+                    {
+                        let adv = run.advances.get(gi).copied().unwrap_or(0.0);
+                        if run.glyph_render_kind(gi) == GlyphRenderKind::Outline {
+                            let glyph_id = run.glyphs[gi];
+                            let offset = run.offsets.get(gi).copied().unwrap_or_default();
+                            let glyph_path = font.glyph_path(glyph_id);
+                            if !glyph_path.empty() {
+                                let mat = Mat2D::new(
+                                    run.size,
+                                    0.0,
+                                    0.0,
+                                    run.size,
+                                    x + offset.x,
+                                    baseline_y + offset.y,
+                                );
+                                out.add_path(&glyph_path, Some(&mat));
+                                has_glyphs = true;
+                            }
+                        }
+                        x += adv;
+                    }
+                    itr.advance();
+                }
+            }
+            if let Some(last) = para_lines.last() {
+                y += last.bottom;
+            }
+        }
+        has_glyphs
+    }
 }
 
 impl Default for TextTable {
@@ -1698,4 +2429,204 @@ fn add_rect_quad(out: &mut RawPath, x: f32, y: f32, w: f32, h: f32) {
     out.line_to(x + w, y + h);
     out.line_to(x, y + h);
     out.close();
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GlyphModifierSample {
+    dx: f32,
+    dy: f32,
+    scale_x: f32,
+    scale_y: f32,
+    opacity: f32,
+}
+
+impl Default for GlyphModifierSample {
+    fn default() -> Self {
+        Self {
+            dx: 0.0,
+            dy: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+fn compute_glyph_modifiers(
+    codepoints: &[Unichar],
+    group_ids: &[u32],
+    groups: &[TextModifierGroupEntry],
+    ranges: &[TextModifierRangeEntry],
+) -> Vec<GlyphModifierSample> {
+    let n = codepoints.len();
+    let mut out = vec![GlyphModifierSample::default(); n];
+    // Precompute whitespace-delimited word indices for `units == 2` (words).
+    let mut word_of_cp: Vec<Option<usize>> = vec![None; n];
+    let mut word_count = 0usize;
+    let mut in_word = false;
+    for (i, &cp) in codepoints.iter().enumerate() {
+        let is_ws = char::from_u32(cp).is_none_or(char::is_whitespace);
+        if is_ws {
+            in_word = false;
+        } else {
+            if !in_word {
+                in_word = true;
+                word_count += 1;
+            }
+            word_of_cp[i] = Some(word_count - 1);
+        }
+    }
+
+    for &gid in group_ids {
+        let Some(g) = groups.get(gid as usize).filter(|g| g.alive) else {
+            continue;
+        };
+        let mut coverage = vec![0.0f32; n];
+        for (ri, &rid) in g.ranges.iter().enumerate() {
+            let Some(r) = ranges.get(rid as usize).filter(|r| r.alive) else {
+                continue;
+            };
+            let from = r.modify_from + r.offset;
+            let to = r.modify_to + r.offset;
+            for i in 0..n {
+                let pos = match r.units {
+                    // Words (`units == 2`): normalized center `(word_idx + 0.5) / word_count`.
+                    2 => {
+                        let Some(w) = word_of_cp[i] else {
+                            continue;
+                        };
+                        if word_count == 0 {
+                            continue;
+                        }
+                        if r.range_type == 1 {
+                            w as f32 + 0.5
+                        } else {
+                            (w as f32 + 0.5) / word_count as f32
+                        }
+                    }
+                    // Characters (`units == 0 | 1`).
+                    _ => {
+                        if r.range_type == 1 {
+                            i as f32 + 0.5
+                        } else {
+                            (i as f32 + 0.5) / n.max(1) as f32
+                        }
+                    }
+                };
+                let raw = if pos >= from && pos <= to {
+                    r.strength
+                } else {
+                    0.0
+                };
+                let val = if r.clamp { raw.clamp(0.0, 1.0) } else { raw };
+                coverage[i] = if ri == 0 {
+                    val
+                } else {
+                    match r.mode {
+                        1 => coverage[i] - val,
+                        2 => coverage[i] * val,
+                        3 => coverage[i].min(val),
+                        4 => coverage[i].max(val),
+                        5 => (coverage[i] - val).abs(),
+                        _ => coverage[i] + val,
+                    }
+                };
+            }
+        }
+        let flags = g.modifier_flags;
+        for i in 0..n {
+            let cov = coverage[i].clamp(0.0, 1.0);
+            if (flags & MOD_FLAG_TRANSLATION) != 0 {
+                out[i].dx += g.x * cov;
+                out[i].dy += g.y * cov;
+            }
+            if (flags & MOD_FLAG_SCALE) != 0 {
+                out[i].scale_x *= 1.0 + (g.scale_x - 1.0) * cov;
+                out[i].scale_y *= 1.0 + (g.scale_y - 1.0) * cov;
+            }
+            if (flags & MOD_FLAG_OPACITY) != 0 {
+                let factor = if (flags & MOD_FLAG_INVERT_OPACITY) != 0 {
+                    1.0 + (g.opacity - 1.0) * cov
+                } else {
+                    1.0 + (g.opacity - 1.0) * (1.0 - cov)
+                };
+                out[i].opacity *= factor.clamp(0.0, 1.0);
+            }
+        }
+    }
+    out
+}
+
+/// Apply CSS Text 3 `text-transform` (`0=none, 1=uppercase, 2=lowercase, 3=capitalize`)
+/// and `white-space` (`0=normal, 1=pre, 2=nowrap, 3=pre-line, 4=pre-wrap`) to a run.
+fn apply_css_text_transform(source: &str, text_transform: u32, white_space: u32) -> String {
+    let collapse = matches!(white_space, 0 | 2 | 3 | 4);
+    let collapse_newlines = matches!(white_space, 0 | 2 | 4);
+
+    // Step 1: whitespace normalization (matching CSS Text 3 / `css_text.rs`).
+    let mut normalized = String::with_capacity(source.len());
+    let chars: Vec<char> = source.chars().collect();
+    let mut prev_collapsible_space = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let mut ch = chars[i];
+        if ch == '\r' {
+            if chars.get(i + 1) == Some(&'\n') {
+                i += 1;
+            }
+            ch = '\n';
+        } else if ch == '\u{c}' {
+            ch = '\n';
+        }
+        if collapse && (ch == ' ' || ch == '\t' || (ch == '\n' && collapse_newlines)) {
+            if !normalized.is_empty() && !prev_collapsible_space && !normalized.ends_with('\n') {
+                normalized.push(' ');
+                prev_collapsible_space = true;
+            }
+        } else if ch == '\n' {
+            if prev_collapsible_space {
+                normalized.pop();
+                prev_collapsible_space = false;
+            }
+            normalized.push('\n');
+        } else {
+            prev_collapsible_space = false;
+            normalized.push(ch);
+        }
+        i += 1;
+    }
+    if prev_collapsible_space {
+        normalized.pop();
+    }
+
+    // Step 2: `text-transform`.
+    match text_transform {
+        1 => normalized.to_uppercase(),
+        2 => normalized.to_lowercase(),
+        3 => {
+            let mut out = String::with_capacity(normalized.len());
+            let mut in_word = false;
+            let nchars: Vec<char> = normalized.chars().collect();
+            for (idx, &ch) in nchars.iter().enumerate() {
+                let first = !in_word && ch.is_alphabetic();
+                if first && ch.is_lowercase() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                } else {
+                    out.push(ch);
+                }
+                if ch.is_alphanumeric() {
+                    in_word = true;
+                } else if !(matches!(ch, '\'' | '\u{2019}')
+                    && in_word
+                    && nchars.get(idx + 1).is_some_and(|c| c.is_alphabetic()))
+                {
+                    in_word = false;
+                }
+            }
+            out
+        }
+        _ => normalized,
+    }
 }

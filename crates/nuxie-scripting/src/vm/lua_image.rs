@@ -56,6 +56,8 @@ enum ImageSource {
     /// Always the frame the video shows now, or its poster.
     #[cfg(feature = "legacy-runtime")]
     Video(CoreHandle),
+    /// Always the frame an engine-agnostic video controller shows now, or its poster.
+    VideoController(Rc<dyn nuxie_runtime::ScriptVideoController>),
 }
 
 impl ScriptedImage {
@@ -105,6 +107,19 @@ impl ScriptedImage {
         }
     }
 
+    /// A picture that always shows the video controller's current frame.
+    pub(crate) fn from_video_controller(
+        video: Rc<dyn nuxie_runtime::ScriptVideoController>,
+    ) -> Self {
+        Self {
+            source: ImageSource::VideoController(video),
+            source_canvas: None,
+            canvas_charge: None,
+            cached_gpu_view: RefCell::new(None),
+            cached_frame: Cell::new(None),
+        }
+    }
+
     fn current(&self) -> Option<Rc<dyn RenderImage>> {
         match &self.source {
             ImageSource::Fixed(image) => Some(Rc::clone(image)),
@@ -112,6 +127,7 @@ impl ScriptedImage {
             ImageSource::Video(video) => video
                 .with_downcast::<nuxie_runtime::video::Video, _>(|video| video.render_image())
                 .flatten(),
+            ImageSource::VideoController(video) => video.render_image(),
         }
     }
 
@@ -134,6 +150,7 @@ impl ScriptedImage {
             ImageSource::Fixed(_) => None,
             #[cfg(feature = "legacy-runtime")]
             ImageSource::Video(_) => self.current().map(|image| image.image_identity()),
+            ImageSource::VideoController(_) => self.current().map(|image| image.image_identity()),
         }
     }
 

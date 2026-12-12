@@ -9,6 +9,7 @@
 //!   `nuxie-video-host` with zero `CoreHandle` or `mechanical_port` dependency.
 //! - Zero per-frame cost when `videos.is_empty()`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -19,7 +20,9 @@ use taffy::LayoutInput;
 use taffy::prelude::{Size, Style};
 
 use crate::id::{NodeIdx, VideoId};
-use crate::media::{ImageFit, PROP_IMAGE_ASSET_ID, PROP_IMAGE_ORIGIN_X, PROP_IMAGE_ORIGIN_Y};
+use crate::media::{
+    ImageFit, PROP_IMAGE_ASSET_ID, PROP_IMAGE_FIT, PROP_IMAGE_ORIGIN_X, PROP_IMAGE_ORIGIN_Y,
+};
 use crate::nxcb::BorrowedValue;
 use crate::tree::{NodeFlags, TreeTable};
 
@@ -127,6 +130,50 @@ pub struct VideoAssetEntry {
     pub encoded_bytes: Option<Vec<u8>>,
 }
 
+/// Command queued by a Luau `Input<Video>` script onto its hidden [`VideoEntry`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScriptVideoCommand {
+    Play,
+    Pause,
+    Seek(f64),
+    SetRate(f32),
+    SetVolume(f32),
+    SetMuted(bool),
+    SetLooping(bool),
+    SetLoopRange { start: f64, end: f64 },
+}
+
+/// Shared state bridge backing a Luau `Input<Video>` userdata for a hidden [`VideoEntry`].
+pub struct ScriptVideoBridge {
+    pub alive: bool,
+    pub duration: f64,
+    pub position: f64,
+    pub state: VideoPlaybackState,
+    pub caption: String,
+    pub is_resource_limited: bool,
+    pub wants_play: bool,
+    pub events: VecDeque<EngineVideoEvent>,
+    pub frame_image: Option<Rc<dyn RenderImage>>,
+    pub pending_commands: Vec<ScriptVideoCommand>,
+}
+
+impl Default for ScriptVideoBridge {
+    fn default() -> Self {
+        Self {
+            alive: true,
+            duration: 0.0,
+            position: 0.0,
+            state: VideoPlaybackState::Opening,
+            caption: String::new(),
+            is_resource_limited: false,
+            wants_play: false,
+            events: VecDeque::new(),
+            frame_image: None,
+            pending_commands: Vec::new(),
+        }
+    }
+}
+
 /// One live `Video` node entry in [`VideoTable`].
 pub struct VideoEntry {
     pub alive: bool,
@@ -176,6 +223,7 @@ pub struct VideoEntry {
     pub last_timeupdate_sec: f64,
     pub caption_language: String,
     pub caption_cues: Vec<EngineCaptionCue>,
+    pub script_bridge: Option<Rc<RefCell<ScriptVideoBridge>>>,
 }
 
 impl VideoEntry {
@@ -226,6 +274,7 @@ impl VideoEntry {
             last_timeupdate_sec: f64::NEG_INFINITY,
             caption_language: String::new(),
             caption_cues: Vec::new(),
+            script_bridge: None,
         }
     }
 
@@ -400,7 +449,130 @@ impl VideoTable {
             v.frame_image = None;
             v.pending_actions.clear();
             v.pending_actions.push(VideoDecoderAction::Dispose);
+            if let Some(bridge) = v.script_bridge.take() {
+                let mut b = bridge.borrow_mut();
+                b.alive = false;
+                b.state = VideoPlaybackState::Disposed;
+                b.frame_image = None;
+                b.wants_play = false;
+            }
             self.free_videos.push(id);
+        }
+    }
+
+    /// Ensure `id` has a shared [`ScriptVideoBridge`] for Luau `Input<Video>` scripts.
+    pub fn ensure_script_bridge(&mut self, id: VideoId) -> Option<Rc<RefCell<ScriptVideoBridge>>> {
+        let poster = self.video(id).and_then(|v| {
+            if v.poster_asset_id != u32::MAX {
+                self.posters.get(&v.poster_asset_id).cloned()
+            } else {
+                None
+            }
+        });
+        let v = self.video_mut(id)?;
+        let bridge = v
+            .script_bridge
+            .get_or_insert_with(|| Rc::new(RefCell::new(ScriptVideoBridge::default())))
+            .clone();
+        Self::sync_entry_to_bridge(v, &bridge, poster);
+        Some(bridge)
+    }
+
+    fn sync_entry_to_bridge(
+        v: &VideoEntry,
+        bridge: &Rc<RefCell<ScriptVideoBridge>>,
+        poster: Option<Rc<dyn RenderImage>>,
+    ) {
+        let mut b = bridge.borrow_mut();
+        b.alive = v.alive;
+        b.duration = v.duration;
+        b.position = v.position;
+        b.state = v.state;
+        b.is_resource_limited = (v.suspension_mask & 8) != 0;
+        b.wants_play = v.wants_play();
+        b.frame_image = if v.holds_explicit_poster() && poster.is_some() {
+            poster
+        } else if let Some(frame) = v.frame_image.as_ref() {
+            Some(Rc::clone(frame))
+        } else {
+            poster
+        };
+    }
+
+    /// Apply any commands queued by Luau `Input<Video>` scripts onto their hidden [`VideoEntry`]s
+    /// and refresh each bridge's snapshot.
+    pub fn flush_script_video_commands(&mut self) {
+        let ids: Vec<VideoId> = self
+            .videos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                (v.alive && v.script_bridge.is_some()).then_some(VideoId(i as u32))
+            })
+            .collect();
+        for id in ids {
+            let Some(bridge) = self.video(id).and_then(|v| v.script_bridge.clone()) else {
+                continue;
+            };
+            let cmds: Vec<ScriptVideoCommand> = {
+                let mut b = bridge.borrow_mut();
+                std::mem::take(&mut b.pending_commands)
+            };
+            for cmd in cmds {
+                match cmd {
+                    ScriptVideoCommand::Play => {
+                        self.set_video_property(id, PROP_VIDEO_PAUSED, BorrowedValue::Bool(false));
+                    }
+                    ScriptVideoCommand::Pause => {
+                        self.set_video_property(id, PROP_VIDEO_PAUSED, BorrowedValue::Bool(true));
+                    }
+                    ScriptVideoCommand::Seek(sec) => {
+                        self.set_video_property(
+                            id,
+                            PROP_VIDEO_POSITION,
+                            BorrowedValue::Number(sec as f32),
+                        );
+                    }
+                    ScriptVideoCommand::SetRate(rate) => {
+                        self.set_video_property(
+                            id,
+                            PROP_VIDEO_PLAYBACK_RATE,
+                            BorrowedValue::Number(rate),
+                        );
+                    }
+                    ScriptVideoCommand::SetVolume(vol) => {
+                        self.set_video_property(id, PROP_VIDEO_VOLUME, BorrowedValue::Number(vol));
+                    }
+                    ScriptVideoCommand::SetMuted(muted) => {
+                        self.set_video_property(id, PROP_VIDEO_MUTED, BorrowedValue::Bool(muted));
+                    }
+                    ScriptVideoCommand::SetLooping(enabled) => {
+                        self.set_video_property(id, PROP_VIDEO_LOOP, BorrowedValue::Bool(enabled));
+                    }
+                    ScriptVideoCommand::SetLoopRange { start, end } => {
+                        self.set_video_property(
+                            id,
+                            PROP_VIDEO_LOOP_START,
+                            BorrowedValue::Number(start as f32),
+                        );
+                        self.set_video_property(
+                            id,
+                            PROP_VIDEO_LOOP_END,
+                            BorrowedValue::Number(end as f32),
+                        );
+                    }
+                }
+            }
+            let poster = self.video(id).and_then(|v| {
+                if v.poster_asset_id != u32::MAX {
+                    self.posters.get(&v.poster_asset_id).cloned()
+                } else {
+                    None
+                }
+            });
+            if let Some(v) = self.video(id) {
+                Self::sync_entry_to_bridge(v, &bridge, poster);
+            }
         }
     }
 
@@ -459,6 +631,9 @@ impl VideoTable {
             } else {
                 VideoPlaybackState::Playing
             };
+        }
+        if let Some(bridge) = v.script_bridge.clone() {
+            Self::sync_entry_to_bridge(v, &bridge, None);
         }
         true
     }
@@ -551,6 +726,12 @@ impl VideoTable {
             (PROP_IMAGE_ORIGIN_Y, BorrowedValue::Number(n)) => {
                 let c = v.origin_y.to_bits() != n.to_bits();
                 v.origin_y = n;
+                c
+            }
+            (PROP_IMAGE_FIT, BorrowedValue::Unsigned(f)) => {
+                let fit = ImageFit::from_u8(f as u8);
+                let c = v.fit != fit;
+                v.fit = fit;
                 c
             }
             (PROP_VIDEO_AUTOPLAY, BorrowedValue::Unsigned(a)) => {
@@ -902,6 +1083,7 @@ impl VideoTable {
         if observation > 6 || (observation == 1 && (!value.is_finite() || value < 0.0)) {
             return Err(());
         }
+        self.flush_script_video_commands();
         let Some(v) = self.video_mut(id) else {
             return Ok(None);
         };

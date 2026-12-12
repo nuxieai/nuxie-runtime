@@ -663,6 +663,12 @@ impl EngineFile {
         if let Some(backend) = script_backend {
             scene.scripts.set_external_backend(backend);
         }
+        let assets_for_subscenes = Rc::clone(&self.assets);
+        scene
+            .scripts
+            .set_scene_initializer(Rc::new(move |sub_scene| {
+                assets_for_subscenes.borrow().sync_into_scene(sub_scene);
+            }));
         let synced_asset_revision = {
             let store = self.assets.borrow();
             store.sync_into_scene(&mut scene);
@@ -680,7 +686,7 @@ impl EngineFile {
             synced_asset_revision,
             driver: None,
             undelivered_events: VecDeque::new(),
-            drag_start_distance: 4.0,
+            drag_start_distance: 10.0,
             artboard_index,
             artboard_name: def.name.clone(),
             animations: def.animations.clone(),
@@ -716,11 +722,22 @@ pub enum EnginePointerEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineFocusInput {
     SetFocus(Option<ObjectRef>),
-    AdvanceFocus { reverse: bool },
+    AdvanceFocus {
+        reverse: bool,
+    },
     InsertText(String),
     Backspace,
     DeleteForward,
     Submit,
+    SelectAll,
+    MoveCaret {
+        direction: i8,
+        to_boundary: bool,
+        extend_selection: bool,
+    },
+    Undo,
+    Redo,
+    PassThroughKey,
 }
 
 /// One event reported to [`EngineDriver::drive`] and returned in [`EngineStepOutput`].
@@ -729,6 +746,7 @@ pub enum EnginePlayerEvent {
     Press(PressReport),
     Swipe(SwipeReport),
     StateChange(StateChangeReport),
+    Reported(String),
     FocusChanged(Option<NodeIdx>),
 }
 
@@ -752,8 +770,10 @@ pub struct EngineStepOutput {
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
     pub state_changes: Vec<StateChangeReport>,
+    pub reported_events: Vec<String>,
     pub focus_changed: bool,
     pub focused_node: Option<NodeIdx>,
+    pub focus_handled: Vec<bool>,
     pub advance: AdvanceStats,
 }
 
@@ -1119,27 +1139,30 @@ impl EnginePlayer {
         }
 
         // 3. Focus / text-editing inputs.
+        let mut focus_handled = Vec::with_capacity(input.focus_inputs.len());
         for focus in &input.focus_inputs {
-            match focus {
-                EngineFocusInput::SetFocus(target) => {
-                    let _ = self.scene.set_focus(*target);
-                }
+            let handled = match focus {
+                EngineFocusInput::SetFocus(target) => self.scene.set_focus(*target).is_some(),
                 EngineFocusInput::AdvanceFocus { reverse } => {
-                    let _ = self.scene.advance_focus(*reverse);
+                    self.scene.advance_focus(*reverse).is_some()
                 }
-                EngineFocusInput::InsertText(text) => {
-                    let _ = self.scene.insert_text(text);
-                }
-                EngineFocusInput::Backspace => {
-                    let _ = self.scene.backspace();
-                }
-                EngineFocusInput::DeleteForward => {
-                    let _ = self.scene.delete_forward();
-                }
-                EngineFocusInput::Submit => {
-                    let _ = self.scene.submit_text_input();
-                }
-            }
+                EngineFocusInput::InsertText(text) => self.scene.insert_text(text),
+                EngineFocusInput::Backspace => self.scene.backspace(),
+                EngineFocusInput::DeleteForward => self.scene.delete_forward(),
+                EngineFocusInput::Submit => self.scene.submit_text_input(),
+                EngineFocusInput::SelectAll => self.scene.select_all_text_input(),
+                EngineFocusInput::MoveCaret {
+                    direction,
+                    to_boundary,
+                    extend_selection,
+                } => self
+                    .scene
+                    .move_caret_text_input(*direction, *to_boundary, *extend_selection),
+                EngineFocusInput::Undo => self.scene.undo_text_input(),
+                EngineFocusInput::Redo => self.scene.redo_text_input(),
+                EngineFocusInput::PassThroughKey => false,
+            };
+            focus_handled.push(handled);
         }
 
         // 4. Primary scene advance.
@@ -1147,6 +1170,7 @@ impl EnginePlayer {
         let mut all_presses = std::mem::take(&mut report.presses);
         let mut all_swipes = std::mem::take(&mut report.swipes);
         let mut all_state_changes = std::mem::take(&mut report.state_changes);
+        let mut all_reported_events = std::mem::take(&mut report.reported_events);
         let mut any_focus_changed = report.focus_changed;
         let mut last_advance = report.advance;
         let mut owes_time = report.owes_time;
@@ -1156,6 +1180,7 @@ impl EnginePlayer {
             &all_presses,
             &all_swipes,
             &all_state_changes,
+            &all_reported_events,
             report.focus_changed,
             report.focused_node,
             &mut round_events,
@@ -1201,6 +1226,7 @@ impl EnginePlayer {
                     &settle.presses,
                     &settle.swipes,
                     &settle.state_changes,
+                    &settle.reported_events,
                     settle.focus_changed,
                     settle.focused_node,
                     &mut round_events,
@@ -1208,6 +1234,7 @@ impl EnginePlayer {
                 all_presses.extend(settle.presses);
                 all_swipes.extend(settle.swipes);
                 all_state_changes.extend(settle.state_changes);
+                all_reported_events.extend(settle.reported_events);
 
                 if round_idx + 1 == MAX_DRIVER_ROUNDS {
                     settled = false;
@@ -1229,8 +1256,10 @@ impl EnginePlayer {
             presses: all_presses,
             swipes: all_swipes,
             state_changes: all_state_changes,
+            reported_events: all_reported_events,
             focus_changed: any_focus_changed,
             focused_node: self.scene.input.focused_node(),
+            focus_handled,
             advance: last_advance,
         })
     }
@@ -1255,6 +1284,7 @@ fn collect_events(
     presses: &[PressReport],
     swipes: &[SwipeReport],
     state_changes: &[StateChangeReport],
+    reported_events: &[String],
     focus_changed: bool,
     focused_node: Option<NodeIdx>,
     out: &mut Vec<EnginePlayerEvent>,
@@ -1267,6 +1297,9 @@ fn collect_events(
     }
     for sc in state_changes {
         out.push(EnginePlayerEvent::StateChange(*sc));
+    }
+    for ev in reported_events {
+        out.push(EnginePlayerEvent::Reported(ev.clone()));
     }
     if focus_changed {
         out.push(EnginePlayerEvent::FocusChanged(focused_node));

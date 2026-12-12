@@ -30,7 +30,8 @@ use crate::rig::{ConstraintKind, RigSolveStats, RigTable, TYPE_IK_CONSTRAINT, TY
 use crate::script::{
     ScriptAdvanceStats, ScriptArtboardTemplate, ScriptError, ScriptInputValue, ScriptProtocol,
     ScriptTable, TYPE_SCRIPT_INPUT_ARTBOARD, TYPE_SCRIPT_INPUT_BOOLEAN, TYPE_SCRIPT_INPUT_COLOR,
-    TYPE_SCRIPT_INPUT_IMAGE, TYPE_SCRIPT_INPUT_STRING, TYPE_SCRIPT_INPUT_VIDEO,
+    TYPE_SCRIPT_INPUT_IMAGE, TYPE_SCRIPT_INPUT_STRING, TYPE_SCRIPT_INPUT_TRIGGER,
+    TYPE_SCRIPT_INPUT_VIDEO,
 };
 use crate::scroll::{
     ScrollAdvanceStats, ScrollPhysicsKind, ScrollTable, SwipeReport, TYPE_DRAG_SOURCE,
@@ -144,6 +145,7 @@ pub struct StepReport {
     pub focus_changed: bool,
     pub focused_node: Option<NodeIdx>,
     pub state_changes: Vec<StateChangeReport>,
+    pub reported_events: Vec<String>,
     pub owes_time: bool,
 }
 
@@ -861,6 +863,11 @@ impl Scene {
         for idx in nodes {
             if self.tree.is_idx_alive(idx) {
                 self.layout.mark_leaf_dirty(idx);
+                let parent = self.tree.parent(idx);
+                if self.tree.is_idx_alive(parent) && self.tree.kind(parent) == NodeKind::Box {
+                    self.layout
+                        .mark_box_measure_dirty(BoxId(self.tree.payload(parent)));
+                }
             }
         }
     }
@@ -877,6 +884,11 @@ impl Scene {
         for idx in nodes {
             if self.tree.is_idx_alive(idx) {
                 self.layout.mark_leaf_dirty(idx);
+                let parent = self.tree.parent(idx);
+                if self.tree.is_idx_alive(parent) && self.tree.kind(parent) == NodeKind::Box {
+                    self.layout
+                        .mark_box_measure_dirty(BoxId(self.tree.payload(parent)));
+                }
             }
         }
     }
@@ -1108,6 +1120,12 @@ impl Scene {
         if self.tree.kind(idx) == NodeKind::CssStyle {
             let owner_box = BoxId(self.tree.payload(idx));
             if let Some(v) = self.layout.read_css_number(owner_box, property) {
+                return Some(v);
+            }
+        }
+        if self.tree.kind(idx) == NodeKind::LayoutStyle {
+            let owner_box = BoxId(self.tree.payload(idx));
+            if let Some(v) = self.layout.read_layout_style_number(owner_box, property) {
                 return Some(v);
             }
         }
@@ -1537,6 +1555,7 @@ impl Scene {
             &mut self.media,
             &mut self.videos,
             &mut self.scripts,
+            &self.input,
         );
         if layout.taffy_ran {
             let _ = self.scrolls.sync_and_advance(
@@ -1580,6 +1599,39 @@ impl Scene {
                             }
                             crate::text::PROP_TEXT_STYLE_LETTER_SPACING => {
                                 Some(OwnedPropertyValue::Number(s.letter_spacing))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::TextStyleAxis => {
+                        if property == crate::text::PROP_TEXT_AXIS_VALUE {
+                            self.texts
+                                .axis_value(self.tree.payload(idx))
+                                .map(OwnedPropertyValue::Number)
+                        } else {
+                            None
+                        }
+                    }
+                    NodeKind::BoxShadow => {
+                        let p = self.shapes.paint(PaintId(self.tree.payload(idx)))?;
+                        if property == css_keys::SHADOW_SPREAD {
+                            Some(OwnedPropertyValue::Number(p.shadow_spread))
+                        } else {
+                            None
+                        }
+                    }
+                    NodeKind::Feather => {
+                        let p = self.shapes.paint(PaintId(self.tree.payload(idx)))?;
+                        let f = p.feather.as_ref()?;
+                        match property {
+                            crate::shape::PROP_FEATHER_STRENGTH => {
+                                Some(OwnedPropertyValue::Number(f.strength))
+                            }
+                            crate::shape::PROP_FEATHER_OFFSET_X => {
+                                Some(OwnedPropertyValue::Number(f.offset_x))
+                            }
+                            crate::shape::PROP_FEATHER_OFFSET_Y => {
+                                Some(OwnedPropertyValue::Number(f.offset_y))
                             }
                             _ => None,
                         }
@@ -1653,6 +1705,30 @@ impl Scene {
                         .texts
                         .style(TextStyleId(self.tree.payload(idx)))
                         .map(|s| OwnedPropertyValue::Unsigned(s.decoration_line)),
+                    NodeKind::BoxBorder => {
+                        let p = self.shapes.paint(PaintId(self.tree.payload(idx)))?;
+                        match property {
+                            css_keys::BORDER_SIDES => {
+                                Some(OwnedPropertyValue::Unsigned(p.box_border_sides))
+                            }
+                            css_keys::BORDER_STYLE => {
+                                Some(OwnedPropertyValue::Unsigned(p.box_border_style))
+                            }
+                            _ => None,
+                        }
+                    }
+                    NodeKind::TextCssText => {
+                        let s = self.texts.style(TextStyleId(self.tree.payload(idx)))?;
+                        match property {
+                            crate::text::PROP_TEXT_TRANSFORM => {
+                                Some(OwnedPropertyValue::Unsigned(s.text_transform))
+                            }
+                            crate::text::PROP_WHITE_SPACE => {
+                                Some(OwnedPropertyValue::Unsigned(s.white_space))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -1673,6 +1749,19 @@ impl Scene {
                         .texts
                         .run(TextRunId(self.tree.payload(idx)))
                         .map(|r| OwnedPropertyValue::Bool(r.pressable)),
+                    NodeKind::Feather => {
+                        let p = self.shapes.paint(PaintId(self.tree.payload(idx)))?;
+                        let f = p.feather.as_ref()?;
+                        match property {
+                            crate::shape::PROP_FEATHER_INNER => {
+                                Some(OwnedPropertyValue::Bool(f.inner))
+                            }
+                            crate::shape::PROP_FEATHER_ENABLED => {
+                                Some(OwnedPropertyValue::Bool(f.enabled))
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -1704,12 +1793,16 @@ impl Scene {
             &self.transforms,
             &self.layout,
             &self.texts,
+            &self.semantics,
             &mut self.scrolls,
             x,
             y,
         );
         if outcome.focused_node != prev_focus {
             self.pending_focus_changed = true;
+        }
+        if let Some((ti_node, world_pos)) = outcome.tapped_text_input {
+            self.place_text_input_caret_at_world_pos(ti_node, world_pos);
         }
         outcome
     }
@@ -1739,13 +1832,33 @@ impl Scene {
             x,
             y,
         );
-        if let Some(node) = outcome.clicked_node {
+        if let Some(node) = outcome.clicked_node
+            && !self.semantics.nearest_disabled(&self.tree, node)
+        {
             self.pending_presses.push(PressReport {
                 node,
                 object: self.object_ref_for_node(node),
                 kind: EnginePressKind::Tap,
                 text: None,
             });
+            // CSS_LAYOUT §4.8 bubbling: a pressed TextValueRun reports itself
+            // first, then bubbles up to enclosing pressable ancestors.
+            if self.tree.kind(node) == NodeKind::TextRun {
+                let mut cursor = self.tree.parent(node);
+                while cursor.is_some() {
+                    if self.tree.flags(cursor).contains(NodeFlags::PRESSABLE)
+                        && !self.semantics.nearest_disabled(&self.tree, cursor)
+                    {
+                        self.pending_presses.push(PressReport {
+                            node: cursor,
+                            object: self.object_ref_for_node(cursor),
+                            kind: EnginePressKind::Tap,
+                            text: None,
+                        });
+                    }
+                    cursor = self.tree.parent(cursor);
+                }
+            }
         }
         if let Some(swipe) = outcome.swipe {
             self.pending_swipes.push(swipe);
@@ -1800,7 +1913,9 @@ impl Scene {
     /// Move keyboard focus to the next (or previous) focusable node.
     pub fn advance_focus(&mut self, reverse: bool) -> Option<NodeIdx> {
         let prev = self.input.focused_node();
-        let next = self.input.advance_focus(&self.tree, reverse);
+        let next = self
+            .input
+            .advance_focus(&self.tree, &self.semantics, reverse);
         if next != prev {
             self.pending_focus_changed = true;
         }
@@ -1814,6 +1929,8 @@ impl Scene {
         let advance = self.advance(dt);
         let mut state_changes = Vec::new();
         self.motions.drain_state_changes(&mut state_changes);
+        let mut reported_events = Vec::new();
+        self.motions.drain_reported_events(&mut reported_events);
         let focus_changed = self.pending_focus_changed;
         self.pending_focus_changed = false;
         StepReport {
@@ -1824,6 +1941,7 @@ impl Scene {
             focus_changed,
             focused_node: self.input.focused_node(),
             state_changes,
+            reported_events,
         }
     }
 
@@ -1832,6 +1950,128 @@ impl Scene {
             return Some(ObjectRef::Loaded(0));
         }
         self.tree.command_id(idx).map(ObjectRef::Id)
+    }
+
+    fn place_text_input_caret_at_world_pos(
+        &mut self,
+        ti_node: NodeIdx,
+        world_pos: nux_kernels::math::vec2d::Vec2D,
+    ) {
+        if self.tree.kind(ti_node) != NodeKind::TextInput {
+            return;
+        }
+        let mut inv = nux_kernels::math::mat2d::Mat2D::default();
+        if !self.transforms.world(ti_node).invert(&mut inv) {
+            return;
+        }
+        let local = inv * world_pos;
+        let ti_id = TextInputId(self.tree.payload(ti_node));
+        let style_id = self.tree.children(ti_node).find_map(|c| {
+            (self.tree.kind(c) == NodeKind::TextStyle).then(|| TextStyleId(self.tree.payload(c)))
+        });
+        let display_text = match self.input.text_input(ti_id) {
+            Some(ti) if ti.obscured => "•".repeat(ti.text.chars().count()),
+            Some(ti) => ti.text.clone(),
+            None => return,
+        };
+        let shaped = self.texts.shape_text_input(style_id, &display_text);
+        let char_idx = shaped.char_for_x(local.x);
+        if let Some(ti) = self.input.text_input_mut(ti_id) {
+            ti.set_caret_char_index(char_idx);
+        }
+    }
+
+    /// Scroll the horizontal `ScrollConstraint` wrapping the focused `TextInput`
+    /// (`input_box -> content_box (HAS_SCROLL) -> words_box -> TextInput`) so
+    /// the caret remains inside the visible field viewport.
+    fn keep_focused_text_input_caret_in_view(&mut self) {
+        let Some(ti_node) = self.input.focused_node() else {
+            return;
+        };
+        if !self.tree.is_idx_alive(ti_node) || self.tree.kind(ti_node) != NodeKind::TextInput {
+            return;
+        }
+        let ti_id = TextInputId(self.tree.payload(ti_node));
+        let Some((display_text, cursor_char)) = self.input.text_input(ti_id).map(|ti| {
+            let text = if ti.obscured {
+                "•".repeat(ti.text.chars().count())
+            } else {
+                ti.text.clone()
+            };
+            let cursor_char = ti.text[..ti.cursor_byte.min(ti.text.len())].chars().count();
+            (text, cursor_char)
+        }) else {
+            return;
+        };
+        let style_id = self.tree.children(ti_node).find_map(|c| {
+            (self.tree.kind(c) == NodeKind::TextStyle).then(|| TextStyleId(self.tree.payload(c)))
+        });
+        let shaped = self.texts.shape_text_input(style_id, &display_text);
+        let caret_x = shaped.x_for_char(cursor_char);
+        let mut cursor = self.tree.parent(ti_node);
+        let mut scroll_id = None;
+        for _ in 0..3 {
+            if !cursor.is_some() {
+                break;
+            }
+            if let Some(sid) = self.scrolls.scroll_for_node(cursor) {
+                scroll_id = Some((sid, cursor));
+                break;
+            }
+            cursor = self.tree.parent(cursor);
+        }
+        let Some((sid, content_node)) = scroll_id else {
+            return;
+        };
+        // Viewport width is the parent `<input>` box's inner content width (or padding box).
+        let vp_node = self.tree.parent(content_node);
+        let vp_w = if vp_node.is_some() && self.tree.kind(vp_node).is_layout_box() {
+            let vp_box = BoxId(self.tree.payload(vp_node));
+            let c_rect = self.layout.solved_content_rect(vp_box);
+            if c_rect.width > 0.0 {
+                c_rect.width
+            } else {
+                self.layout.solved_rect(vp_box).width
+            }
+        } else {
+            self.layout
+                .solved_rect(BoxId(self.tree.payload(content_node)))
+                .width
+        };
+        if vp_w <= 0.0 {
+            return;
+        }
+        let max_x = (shaped.width + 1.0 - vp_w).max(0.0);
+        if let Some(s) = self.scrolls.scroll_mut(sid) {
+            let mut next = s.offset_x.clamp(0.0, max_x);
+            if caret_x + 1.0 > next + vp_w {
+                next = (caret_x + 1.0 - vp_w).clamp(0.0, max_x);
+            } else if caret_x < next {
+                next = caret_x.clamp(0.0, max_x);
+            }
+            s.offset_x = next;
+            s.velocity_x = 0.0;
+        }
+    }
+
+    fn emit_text_input_change(&mut self, node: NodeIdx, id: TextInputId) {
+        self.layout.mark_leaf_dirty(node);
+        let value = self.input.text_input(id).map(|ti| ti.text.clone());
+        if let Some(existing) = self
+            .pending_presses
+            .iter_mut()
+            .rev()
+            .find(|p| p.node == node && p.kind == EnginePressKind::Change)
+        {
+            existing.text = value;
+            return;
+        }
+        self.pending_presses.push(PressReport {
+            node,
+            object: self.object_ref_for_node(node),
+            kind: EnginePressKind::Change,
+            text: value,
+        });
     }
 
     /// Insert UTF-8 text into the currently focused `TextInput`.
@@ -1849,15 +2089,9 @@ impl Scene {
             .text_input_mut(id)
             .is_some_and(|ti| ti.insert_str(text));
         if changed {
-            let value = self.input.text_input(id).map(|ti| ti.text.clone());
-            self.pending_presses.push(PressReport {
-                node,
-                object: self.object_ref_for_node(node),
-                kind: EnginePressKind::Change,
-                text: value,
-            });
+            self.emit_text_input_change(node, id);
         }
-        changed
+        true
     }
 
     /// Apply backspace to the currently focused `TextInput`.
@@ -1875,15 +2109,9 @@ impl Scene {
             .text_input_mut(id)
             .is_some_and(|ti| ti.backspace());
         if changed {
-            let value = self.input.text_input(id).map(|ti| ti.text.clone());
-            self.pending_presses.push(PressReport {
-                node,
-                object: self.object_ref_for_node(node),
-                kind: EnginePressKind::Change,
-                text: value,
-            });
+            self.emit_text_input_change(node, id);
         }
-        changed
+        true
     }
 
     /// Apply forward delete to the currently focused `TextInput`.
@@ -1901,15 +2129,78 @@ impl Scene {
             .text_input_mut(id)
             .is_some_and(|ti| ti.delete_forward());
         if changed {
-            let value = self.input.text_input(id).map(|ti| ti.text.clone());
-            self.pending_presses.push(PressReport {
-                node,
-                object: self.object_ref_for_node(node),
-                kind: EnginePressKind::Change,
-                text: value,
-            });
+            self.emit_text_input_change(node, id);
         }
-        changed
+        true
+    }
+
+    /// Select all text in the currently focused `TextInput`.
+    pub fn select_all_text_input(&mut self) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        if let Some(ti) = self.input.text_input_mut(id) {
+            ti.select_all();
+            return true;
+        }
+        false
+    }
+
+    /// Move the caret in the currently focused `TextInput`. Reports no edit.
+    pub fn move_caret_text_input(
+        &mut self,
+        direction: i8,
+        to_boundary: bool,
+        extend_selection: bool,
+    ) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        if let Some(ti) = self.input.text_input_mut(id) {
+            ti.move_caret(direction, to_boundary, extend_selection);
+            return true;
+        }
+        false
+    }
+
+    /// Undo the last edit in the currently focused `TextInput`.
+    pub fn undo_text_input(&mut self) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        let changed = self.input.text_input_mut(id).is_some_and(|ti| ti.undo());
+        if changed {
+            self.emit_text_input_change(node, id);
+        }
+        true
+    }
+
+    /// Redo the last undone edit in the currently focused `TextInput`.
+    pub fn redo_text_input(&mut self) -> bool {
+        let Some(node) = self.input.focused_node() else {
+            return false;
+        };
+        if self.tree.kind(node) != NodeKind::TextInput {
+            return false;
+        }
+        let id = TextInputId(self.tree.payload(node));
+        let changed = self.input.text_input_mut(id).is_some_and(|ti| ti.redo());
+        if changed {
+            self.emit_text_input_change(node, id);
+        }
+        true
     }
 
     /// Submit the currently focused `TextInput`, emitting an [`EnginePressKind::Submit`]
@@ -1946,8 +2237,13 @@ impl Scene {
 
     /// Build a flat preorder accessibility snapshot for platform bridges.
     pub fn semantic_snapshot(&self) -> Vec<SemanticNodeSnapshot> {
-        self.semantics
-            .build_snapshot(&self.tree, &self.transforms, &self.layout, &self.input)
+        self.semantics.build_snapshot(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            &self.input,
+            &self.texts,
+        )
     }
 
     /// Resolve an `ObjectRef`'s own semantic node ID (if a `SemanticData` child is attached).
@@ -2166,17 +2462,37 @@ impl Scene {
         }
         let owner = entry.owner_node;
         if !self.tree.is_idx_alive(owner)
+            || self.semantics.nearest_disabled(&self.tree, owner)
             || self.tree.any_in_ancestry_has_flag(
                 owner,
-                NodeFlags(
-                    NodeFlags::ASLEEP.0
-                        | NodeFlags::COLLAPSED.0
-                        | NodeFlags::HIDDEN_IN_PLACE.0
-                        | NodeFlags::LEAVING.0,
-                ),
+                NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0),
             )
+            || !self.tree.node_is_css_visible(owner)
             || self.transforms.render_opacity(owner) <= 0.0
         {
+            return Some(false);
+        }
+        let world = self.transforms.world(owner);
+        let rect = if self.tree.kind(owner).is_layout_box() {
+            self.layout.solved_rect(BoxId(self.tree.payload(owner)))
+        } else {
+            self.layout.leaf_solved_rect(owner)
+        };
+        let p0 = world * Vec2D::new(0.0, 0.0);
+        let p1 = world * Vec2D::new(rect.width, rect.height);
+        let bounds = Aabb::new(
+            p0.x.min(p1.x),
+            p0.y.min(p1.y),
+            p0.x.max(p1.x),
+            p0.y.max(p1.y),
+        );
+        if !crate::semantics::SemanticsTable::is_within_ancestor_clips(
+            &self.tree,
+            &self.transforms,
+            &self.layout,
+            owner,
+            bounds,
+        ) {
             return Some(false);
         }
         if action != 0 || !self.tree.flags(owner).contains(NodeFlags::PRESSABLE) {
@@ -2670,7 +2986,7 @@ impl Scene {
             &self.transforms,
             &mut self.layout,
             &mut self.shapes,
-            &self.texts,
+            &mut self.texts,
             &self.media,
             &self.videos,
             &mut self.scripts,
@@ -2696,6 +3012,7 @@ impl Scene {
         self.validate_stream(&stream)?;
         let receipt = self.apply_validated_stream(&stream);
         self.scripts.instantiate_pending();
+        self.videos.flush_script_video_commands();
         Ok(receipt)
     }
 
@@ -2707,6 +3024,21 @@ impl Scene {
     /// exits, spring flights), drops completed exits, re-solves layout if
     /// motions mutated styles, and updates only dirty transform subtrees.
     pub fn advance(&mut self, dt: f32) -> AdvanceStats {
+        // Drop focus if the focused node is no longer focusable, visible, awake, or enabled.
+        if let Some(focused) = self.input.focused_node() {
+            let valid = self.tree.is_idx_alive(focused)
+                && self.tree.flags(focused).contains(NodeFlags::HAS_FOCUS)
+                && !self.tree.any_in_ancestry_has_flag(
+                    focused,
+                    NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0),
+                )
+                && self.tree.node_is_css_visible(focused)
+                && !self.semantics.nearest_disabled(&self.tree, focused);
+            if !valid {
+                self.input.set_focus(&self.tree, None);
+                self.pending_focus_changed = true;
+            }
+        }
         let mut layout = self.layout.solve(
             &mut self.tree,
             &mut self.transforms,
@@ -2714,13 +3046,17 @@ impl Scene {
             &mut self.media,
             &mut self.videos,
             &mut self.scripts,
+            &self.input,
         );
+        self.keep_focused_text_input_caret_in_view();
         let mut scroll =
             self.scrolls
                 .sync_and_advance(dt, &mut self.tree, &self.layout, &mut self.transforms);
         let video = self.videos.advance(dt, &self.tree);
         let script = self.scripts.advance(dt, &self.tree);
+        self.videos.flush_script_video_commands();
 
+        self.motions.unbind_dead_follow_sources(&self.tree);
         let follow_sources = &self.follow_sources;
         let scrolls_ref = &self.scrolls;
         let tree_ref = &self.tree;
@@ -2784,6 +3120,7 @@ impl Scene {
             &mut self.media,
             &mut self.videos,
             &mut self.scripts,
+            &self.input,
         );
         if layout_after.taffy_ran {
             layout.styles_synced = layout
@@ -2796,6 +3133,7 @@ impl Scene {
                 .rects_changed
                 .saturating_add(layout_after.rects_changed);
             layout.taffy_ran = true;
+            self.keep_focused_text_input_caret_in_view();
             let scroll_after = self.scrolls.sync_and_advance(
                 0.0,
                 &mut self.tree,
@@ -2837,6 +3175,7 @@ impl Scene {
                 &mut self.media,
                 &mut self.videos,
                 &mut self.scripts,
+                &self.input,
             );
             if layout_takeoff.taffy_ran {
                 layout.styles_synced = layout
@@ -2882,6 +3221,9 @@ impl Scene {
             stats
         };
         rig.bones_synced = bones_synced;
+        let press_owes_time =
+            self.layout
+                .advance_press_looks(dt, &self.tree, &self.input, &self.semantics);
         self.presentation_tick = self.presentation_tick.saturating_add(1);
         AdvanceStats {
             motion,
@@ -2895,6 +3237,7 @@ impl Scene {
                 || scroll.owes_time
                 || video.owes_time
                 || script.owes_time
+                || press_owes_time
                 || self.flights.owes_time(),
         }
     }
@@ -3244,6 +3587,14 @@ impl Scene {
                         return Err(err(BatchProblem::NoSuchObject(definition)));
                     }
                     for target in targets.iter().flatten() {
+                        if let ObjectRef::Id(cid) = target
+                            && (batch_defs
+                                .get(&cid)
+                                .is_some_and(|&(_, p)| p == MotionPart::Event)
+                                || self.motions.is_event_definition(cid))
+                        {
+                            continue;
+                        }
                         let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
                             .map_err(err)?;
                     }
@@ -3279,6 +3630,14 @@ impl Scene {
                             .map_err(err)?;
                     }
                     for target in targets.iter().flatten() {
+                        if let ObjectRef::Id(cid) = target
+                            && (batch_defs
+                                .get(&cid)
+                                .is_some_and(|&(_, p)| p == MotionPart::Event)
+                                || self.motions.is_event_definition(cid))
+                        {
+                            continue;
+                        }
                         let _ = resolve_existing_or_new(target, &batch_created, &dropped_roots)
                             .map_err(err)?;
                     }
@@ -3323,6 +3682,11 @@ impl Scene {
                 }
                 CommandRecord::Sleep { ids, .. } => {
                     for target in ids.iter() {
+                        if let ObjectRef::Id(cid) = target
+                            && (batch_motions.contains(&cid) || self.motions.is_active_motion(cid))
+                        {
+                            continue;
+                        }
                         let (existing, _, kind, _) =
                             resolve_existing_or_new(target, &batch_created, &dropped_roots)
                                 .map_err(err)?;
@@ -3424,6 +3788,21 @@ impl Scene {
                             if self.tree.kind(parent_idx).is_layout_box() {
                                 let owner_box = BoxId(self.tree.payload(parent_idx));
                                 self.layout.attach_css_style(owner_box);
+                                self.tree.set_payload(node_id.idx, owner_box.0);
+                                let mut ch = self.tree.first_child(parent_idx);
+                                while ch.is_some() {
+                                    if self.tree.kind(ch) == NodeKind::Text {
+                                        self.texts
+                                            .set_css_owned(TextId(self.tree.payload(ch)), true);
+                                        self.layout.mark_leaf_dirty(ch);
+                                    }
+                                    ch = self.tree.next_sibling(ch);
+                                }
+                            }
+                        }
+                        NodeKind::LayoutStyle => {
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                let owner_box = BoxId(self.tree.payload(parent_idx));
                                 self.tree.set_payload(node_id.idx, owner_box.0);
                             }
                         }
@@ -3532,7 +3911,23 @@ impl Scene {
                                 self.tree.set_payload(node_id.idx, paint_id.0);
                             }
                         }
-                        NodeKind::BoxBorder | NodeKind::BoxShadow | NodeKind::BoxGradient => {
+                        NodeKind::BoxBorder => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.attach_box_border(paint_id);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::BoxGradient => {
+                            if let Some(paint_id) =
+                                ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
+                            {
+                                self.shapes.attach_box_gradient(paint_id);
+                                self.tree.set_payload(node_id.idx, paint_id.0);
+                            }
+                        }
+                        NodeKind::BoxShadow => {
                             if let Some(paint_id) =
                                 ShapeTable::find_enclosing_paint(&self.tree, parent_idx)
                             {
@@ -3550,13 +3945,51 @@ impl Scene {
                                 self.tree.set_payload(node_id.idx, owner_style.0);
                             }
                         }
+                        NodeKind::TextCssText => {
+                            if let Some(owner_style) =
+                                TextTable::find_enclosing_style(&self.tree, parent_idx)
+                            {
+                                self.tree.set_payload(node_id.idx, owner_style.0);
+                                if let Some(owner_text) =
+                                    self.texts.attach_style_css_text(owner_style)
+                                    && let Some(text_node) =
+                                        self.texts.text(owner_text).map(|t| t.node)
+                                {
+                                    self.layout.mark_leaf_dirty(text_node);
+                                }
+                            }
+                        }
+                        NodeKind::TextModifierGroup => {
+                            if let Some(owner_text) =
+                                TextTable::find_enclosing_text(&self.tree, parent_idx)
+                            {
+                                let gid = self.texts.alloc_modifier_group(owner_text, node_id.idx);
+                                self.tree.set_payload(node_id.idx, gid);
+                            }
+                        }
+                        NodeKind::TextModifierRange => {
+                            let mut cursor = parent_idx;
+                            while cursor.is_some()
+                                && self.tree.kind(cursor) != NodeKind::TextModifierGroup
+                            {
+                                cursor = self.tree.parent(cursor);
+                            }
+                            if cursor.is_some() {
+                                let owner_group = self.tree.payload(cursor);
+                                let rid = self.texts.alloc_modifier_range(owner_group, node_id.idx);
+                                self.tree.set_payload(node_id.idx, rid);
+                            }
+                        }
                         NodeKind::Text => {
                             let text_id = self.texts.alloc_text(node_id.idx);
                             self.tree.set_payload(node_id.idx, text_id.0);
                             self.layout.alloc_leaf(node_id.idx);
                             if self.tree.kind(parent_idx).is_layout_box() {
-                                self.layout
-                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
+                                let parent_box = BoxId(self.tree.payload(parent_idx));
+                                if self.layout.has_css_style(parent_box) {
+                                    self.texts.set_css_owned(text_id, true);
+                                }
+                                self.layout.mark_children_dirty(parent_box);
                             }
                         }
                         NodeKind::TextStyle => {
@@ -3668,6 +4101,7 @@ impl Scene {
                                     TYPE_SCRIPT_INPUT_ARTBOARD => ScriptInputValue::Artboard(None),
                                     TYPE_SCRIPT_INPUT_IMAGE => ScriptInputValue::Image(None),
                                     TYPE_SCRIPT_INPUT_VIDEO => ScriptInputValue::Video(None),
+                                    TYPE_SCRIPT_INPUT_TRIGGER => ScriptInputValue::Trigger(0),
                                     _ => ScriptInputValue::Number(0.0),
                                 };
                                 let slot_id = self.scripts.alloc_input_slot(owner_script, initial);
@@ -3687,6 +4121,13 @@ impl Scene {
                                 if let Some(flags) = self.tree.flags.get_mut(cursor.as_usize()) {
                                     flags.insert(NodeFlags::HAS_SCROLL);
                                 }
+                                self.layout.mark_style_dirty(owner_box);
+                                let vp_parent = self.tree.parent(cursor);
+                                if vp_parent.is_some() && self.tree.kind(vp_parent).is_layout_box()
+                                {
+                                    self.layout
+                                        .mark_style_dirty(BoxId(self.tree.payload(vp_parent)));
+                                }
                             }
                         }
                         NodeKind::ScrollPhysics => {
@@ -3703,17 +4144,18 @@ impl Scene {
                                 }
                                 cursor = self.tree.parent(cursor);
                             }
+                            let physics = if kind == TYPE_ELASTIC_SCROLL_PHYSICS {
+                                ScrollPhysicsKind::Elastic {
+                                    friction: 8.0,
+                                    speed_multiplier: 1.0,
+                                    elastic_factor: 0.66,
+                                }
+                            } else {
+                                ScrollPhysicsKind::Clamped
+                            };
+                            self.scrolls
+                                .register_physics_node(node_id.idx, physics, found_scroll);
                             if let Some(sid) = found_scroll {
-                                let physics = if kind == TYPE_ELASTIC_SCROLL_PHYSICS {
-                                    ScrollPhysicsKind::Elastic {
-                                        friction: 8.0,
-                                        speed_multiplier: 1.0,
-                                        elastic_factor: 0.66,
-                                    }
-                                } else {
-                                    ScrollPhysicsKind::Clamped
-                                };
-                                self.scrolls.set_scroll_physics(sid, physics);
                                 self.tree.set_payload(node_id.idx, sid.0);
                             }
                         }
@@ -3731,12 +4173,23 @@ impl Scene {
                         NodeKind::TextInput => {
                             let ti_id = self.input.alloc_text_input(node_id.idx);
                             self.tree.set_payload(node_id.idx, ti_id.0);
+                            self.layout.alloc_leaf(node_id.idx);
                             if let Some(flags) = self.tree.flags.get_mut(node_id.idx.as_usize()) {
                                 flags.insert(NodeFlags::HAS_FOCUS);
+                            }
+                            if self.tree.kind(parent_idx).is_layout_box() {
+                                self.layout
+                                    .mark_children_dirty(BoxId(self.tree.payload(parent_idx)));
                             }
                         }
                         NodeKind::ComponentOrigin => {
                             self.tree.set_payload(node_id.idx, parent_idx.0);
+                        }
+                        NodeKind::FocusData => {
+                            self.tree.set_payload(node_id.idx, parent_idx.0);
+                            if let Some(flags) = self.tree.flags.get_mut(parent_idx.as_usize()) {
+                                flags.insert(NodeFlags::HAS_FOCUS);
+                            }
                         }
                         NodeKind::SemanticData => {
                             let sem_id = self.semantics.alloc_semantic(node_id.idx, parent_idx);
@@ -3924,7 +4377,20 @@ impl Scene {
                             .iter()
                             .map(|t| t.and_then(|r| self.resolve_ref(r)))
                             .collect();
-                        if self.motions.play(motion, def_cid, resolved, None) {
+                        let event_targets: Vec<Option<usize>> = targets
+                            .iter()
+                            .map(|t| match t {
+                                Some(ObjectRef::Id(cid)) => self.motions.resolve_event_def(cid),
+                                _ => None,
+                            })
+                            .collect();
+                        if self.motions.play_with_events(
+                            motion,
+                            def_cid,
+                            resolved,
+                            event_targets,
+                            None,
+                        ) {
                             if motion > self.id_mark {
                                 self.id_mark = motion;
                             }
@@ -3982,6 +4448,11 @@ impl Scene {
                 }
                 CommandRecord::Sleep { asleep, ids } => {
                     for target in ids.iter() {
+                        if let ObjectRef::Id(cid) = target
+                            && self.motions.set_motion_sleep(cid, asleep)
+                        {
+                            continue;
+                        }
                         if let Some(idx) = self.resolve_ref(target) {
                             let ctx = self.tree.stacking_ctx(idx);
                             self.tree.set_sleep(idx, asleep);
@@ -4123,11 +4594,17 @@ impl Scene {
                         .retire_script(ScriptId(self.tree.payload(r_idx)));
                 }
                 NodeKind::ScriptInput => {
-                    self.scripts.retire_input_slot(self.tree.payload(r_idx));
+                    let old_video = self.scripts.retire_input_slot(self.tree.payload(r_idx));
+                    if old_video.is_some() {
+                        self.videos.retire_video(old_video);
+                    }
                 }
                 NodeKind::ScrollConstraint => {
                     self.scrolls
                         .retire_scroll(ScrollId(self.tree.payload(r_idx)));
+                }
+                NodeKind::ScrollPhysics => {
+                    self.scrolls.retire_physics_node(r_idx);
                 }
                 NodeKind::DraggableConstraint => {
                     self.scrolls.retire_drag(DragId(self.tree.payload(r_idx)));
@@ -4254,6 +4731,20 @@ impl Scene {
             NodeKind::CssStyle => {
                 let owner_box = BoxId(self.tree.payload(idx));
                 let changed = self.layout.set_css_property(owner_box, property, value);
+                if property == css_keys::DISPLAY {
+                    let owner_node = self.tree.parent(idx);
+                    let is_none = self
+                        .layout
+                        .read_css_number(owner_box, css_keys::DISPLAY)
+                        .is_some_and(|v| v as u32 == 3);
+                    if owner_node.is_some()
+                        && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
+                    {
+                        flags.set(NodeFlags::COLLAPSED, is_none);
+                    }
+                    let ctx = self.tree.stacking_ctx(idx);
+                    self.mark_stacking_ctx_dirty(ctx);
+                }
                 if property == css_keys::VISIBILITY {
                     let owner_node = self.tree.parent(idx);
                     let is_hidden = self.layout.is_css_hidden(owner_box);
@@ -4296,6 +4787,17 @@ impl Scene {
                             self.sync_box_stacking_ctx(owner_node, owner_box);
                         }
                     }
+                }
+                return changed;
+            }
+            NodeKind::LayoutStyle => {
+                let owner_box = BoxId(self.tree.payload(idx));
+                let changed = self
+                    .layout
+                    .set_layout_style_property(owner_box, property, value);
+                if changed {
+                    let ctx = self.tree.stacking_ctx(idx);
+                    self.mark_stacking_ctx_dirty(ctx);
                 }
                 return changed;
             }
@@ -4376,6 +4878,41 @@ impl Scene {
                 }
                 return false;
             }
+            NodeKind::TextCssText => {
+                let style_id = TextStyleId(self.tree.payload(idx));
+                if let Some(owner_text) = self
+                    .texts
+                    .set_style_css_text_property(style_id, property, value)
+                {
+                    if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
+                        self.layout.mark_leaf_dirty(text_node);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            NodeKind::TextModifierGroup => {
+                let gid = self.tree.payload(idx);
+                if self
+                    .texts
+                    .set_modifier_group_property(gid, property, value)
+                    .is_some()
+                {
+                    return true;
+                }
+                return false;
+            }
+            NodeKind::TextModifierRange => {
+                let rid = self.tree.payload(idx);
+                if self
+                    .texts
+                    .set_modifier_range_property(rid, property, value)
+                    .is_some()
+                {
+                    return true;
+                }
+                return false;
+            }
             NodeKind::Path => {
                 let path_id = PathId(self.tree.payload(idx));
                 if self.shapes.set_path_property(path_id, property, value) {
@@ -4394,6 +4931,13 @@ impl Scene {
                 if let Some(owner_text) = self.texts.set_style_property(style_id, property, value) {
                     if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
                         self.layout.mark_leaf_dirty(text_node);
+                    } else {
+                        let parent = self.tree.parent(idx);
+                        if self.tree.is_idx_alive(parent)
+                            && self.tree.kind(parent) == NodeKind::TextInput
+                        {
+                            self.layout.mark_leaf_dirty(parent);
+                        }
                     }
                     return true;
                 }
@@ -4428,6 +4972,14 @@ impl Scene {
                 if let Some(owner_text) = self.texts.set_axis_property(axis_id, property, value) {
                     if let Some(text_node) = self.texts.text(owner_text).map(|t| t.node) {
                         self.layout.mark_leaf_dirty(text_node);
+                    } else {
+                        let style_node = self.tree.parent(idx);
+                        let ti_node = self.tree.parent(style_node);
+                        if self.tree.is_idx_alive(ti_node)
+                            && self.tree.kind(ti_node) == NodeKind::TextInput
+                        {
+                            self.layout.mark_leaf_dirty(ti_node);
+                        }
                     }
                     return true;
                 }
@@ -4446,6 +4998,11 @@ impl Scene {
                 let image_id = ImageId(self.tree.payload(idx));
                 if self.media.set_image_property(image_id, property, value) {
                     self.layout.mark_leaf_dirty(idx);
+                    let parent = self.tree.parent(idx);
+                    if self.tree.is_idx_alive(parent) && self.tree.kind(parent) == NodeKind::Box {
+                        self.layout
+                            .mark_box_measure_dirty(BoxId(self.tree.payload(parent)));
+                    }
                     return true;
                 }
             }
@@ -4453,6 +5010,11 @@ impl Scene {
                 let video_id = VideoId(self.tree.payload(idx));
                 if self.videos.set_video_property(video_id, property, value) {
                     self.layout.mark_leaf_dirty(idx);
+                    let parent = self.tree.parent(idx);
+                    if self.tree.is_idx_alive(parent) && self.tree.kind(parent) == NodeKind::Box {
+                        self.layout
+                            .mark_box_measure_dirty(BoxId(self.tree.payload(parent)));
+                    }
                     return true;
                 }
             }
@@ -4471,17 +5033,56 @@ impl Scene {
             }
             NodeKind::ScriptInput => {
                 let slot_id = self.tree.payload(idx);
+                if property == crate::script::PROP_SCRIPT_INPUT_VIDEO_ASSET_ID
+                    && let BorrowedValue::Asset(name) = value
+                {
+                    let prev_vid = self.scripts.slot_hidden_video(slot_id);
+                    if name.is_empty() {
+                        self.scripts
+                            .set_slot_hidden_video(slot_id, VideoId::NONE, None);
+                        if prev_vid.is_some() {
+                            self.videos.retire_video(prev_vid);
+                        }
+                    } else {
+                        let vid = if prev_vid.is_some() {
+                            prev_vid
+                        } else {
+                            let v = self.videos.alloc_video(idx);
+                            if let Some(entry) = self.videos.video_mut(v) {
+                                entry.drawn_by_script = true;
+                            }
+                            v
+                        };
+                        self.videos.set_video_property(
+                            vid,
+                            crate::media::PROP_IMAGE_ASSET_ID,
+                            BorrowedValue::Asset(name),
+                        );
+                        let bridge = self.videos.ensure_script_bridge(vid);
+                        self.scripts.set_slot_hidden_video(slot_id, vid, bridge);
+                    }
+                }
                 if self.scripts.set_input_property(slot_id, property, value) {
                     return true;
                 }
             }
             NodeKind::ScrollConstraint => {
                 let scroll_id = ScrollId(self.tree.payload(idx));
+                if property == crate::scroll::PROP_SCROLL_PHYSICS_ID
+                    && let BorrowedValue::Id(obj_ref) = value
+                    && let Some(phys_idx) = self.resolve_ref(obj_ref)
+                    && self.scrolls.link_physics_node(scroll_id, phys_idx)
+                {
+                    return true;
+                }
                 if self.scrolls.set_scroll_property(scroll_id, property, value) {
                     return true;
                 }
             }
             NodeKind::ScrollPhysics => {
+                if self.scrolls.set_physics_node_property(idx, property, value) {
+                    return true;
+                }
                 let scroll_id = ScrollId(self.tree.payload(idx));
                 if self
                     .scrolls
@@ -4499,16 +5100,61 @@ impl Scene {
             NodeKind::TextInput => {
                 let ti_id = TextInputId(self.tree.payload(idx));
                 if self.input.set_text_input_property(ti_id, property, value) {
+                    self.layout.mark_leaf_dirty(idx);
+                    return true;
+                }
+            }
+            NodeKind::FocusData => {
+                if matches!(property, 953 | 1033) {
+                    let can_focus = match value {
+                        BorrowedValue::Unsigned(flags) => (flags & 1) != 0,
+                        BorrowedValue::Bool(b) => b,
+                        _ => return false,
+                    };
+                    let owner = NodeIdx(self.tree.payload(idx));
+                    if self.tree.is_idx_alive(owner) {
+                        if let Some(flags) = self.tree.flags.get_mut(owner.as_usize()) {
+                            flags.set(NodeFlags::HAS_FOCUS, can_focus);
+                        }
+                        if !can_focus {
+                            let blur = self.input.focused_node().is_some_and(|f| {
+                                f == owner || self.tree.is_ancestor_or_self(owner, f)
+                            });
+                            if blur {
+                                self.input.set_focus(&self.tree, None);
+                                self.pending_focus_changed = true;
+                            }
+                        }
+                    }
                     return true;
                 }
             }
             NodeKind::SemanticData => {
                 let sem_id = SemanticId(self.tree.payload(idx));
                 if self.semantics.set_property(sem_id, property, value) {
-                    if let Some(owner) = self.semantics.owner_node(sem_id)
-                        && let Some(flags) = self.tree.flags.get_mut(owner.as_usize())
-                    {
-                        flags.set(NodeFlags::HAS_FOCUS, self.semantics.is_focusable(sem_id));
+                    if let Some(owner) = self.semantics.owner_node(sem_id) {
+                        if self.semantics.is_focusable(sem_id)
+                            && let Some(flags) = self.tree.flags.get_mut(owner.as_usize())
+                        {
+                            flags.insert(NodeFlags::HAS_FOCUS);
+                        }
+                        if self.semantics.nearest_disabled(&self.tree, owner) {
+                            if self
+                                .input
+                                .focused_node()
+                                .is_some_and(|f| self.tree.is_ancestor_or_self(owner, f))
+                            {
+                                self.input.set_focus(&self.tree, None);
+                                self.pending_focus_changed = true;
+                            }
+                            if self
+                                .input
+                                .pressed_node()
+                                .is_some_and(|p| self.tree.is_ancestor_or_self(owner, p))
+                            {
+                                self.input.clear_press();
+                            }
+                        }
                     }
                     return true;
                 }
@@ -5412,10 +6058,9 @@ mod tests {
         scene.apply_command_buffer(&b.finish()).expect("box+img");
         scene.advance(1.0 / 60.0);
 
-        // Flex Row (`align-items: stretch` default) stretches height to 120px and
-        // `resolve_replaced_size` transfers the 2:1 natural aspect ratio -> 240x120.
+        // Box 1 is an explicit 200x120 replaced-picture host; its image fills its 200x120 content box.
         let img_rect = scene.layout_rect(ObjectRef::Id(5)).expect("img rect");
-        assert_eq!(img_rect.width, 240.0);
+        assert_eq!(img_rect.width, 200.0);
         assert_eq!(img_rect.height, 120.0);
 
         let mut factory = RecordingFactory::new();
@@ -5818,9 +6463,10 @@ mod tests {
         // Inside circle but outside front box hits back box 3.
         assert_eq!(scene.hit_test(25.0, 50.0), Some(idx3));
 
-        // Press down on back box -> pressed_node is Some(idx3), draws pressed overlay.
+        // Press down on back box -> pressed_node is Some(idx3), eases pressed look over 120ms.
         let down = scene.pointer_down(25.0, 50.0);
         assert_eq!(down.pressed_node, Some(idx3));
+        scene.advance(0.15);
 
         let mut factory = RecordingFactory::new();
         let mut renderer = factory.make_renderer();
@@ -5960,11 +6606,11 @@ mod tests {
             "AnimationFollow must sample live ScrollConstraint directly"
         );
 
-        // Release -> inertia glides forward and reports owes_time = true.
+        // Release -> inertia glides forward (0.25x Rive flick velocity scale) and reports owes_time = true.
         scene.pointer_up(50.0, 20.0);
         let glide = scene.advance(0.05);
         assert!(glide.owes_time);
-        assert!(scene.scrolls.scroll(sid).unwrap().offset_y > offset_after_drag + 20.0);
+        assert!(scene.scrolls.scroll(sid).unwrap().offset_y > offset_after_drag + 10.0);
 
         // Wheel scroll clamps cleanly to max_scroll_y = 300.
         assert!(scene.scroll_wheel(50.0, 50.0, 0.0, 500.0));

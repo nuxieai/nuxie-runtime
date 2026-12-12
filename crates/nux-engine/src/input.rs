@@ -9,6 +9,7 @@ use crate::id::{BoxId, DragId, NodeIdx, ScrollId, TextId, TextInputId};
 use crate::layout::LayoutTable;
 use crate::nxcb::BorrowedValue;
 use crate::scroll::{ScrollTable, SwipeReport, held_displacement};
+use crate::semantics::SemanticsTable;
 use crate::text::TextTable;
 use crate::transform::TransformTable;
 use crate::tree::{NodeFlags, NodeKind, TreeTable};
@@ -40,6 +41,7 @@ pub struct PointerOutcome {
     pub pressed_node: Option<NodeIdx>,
     pub clicked_node: Option<NodeIdx>,
     pub focused_node: Option<NodeIdx>,
+    pub tapped_text_input: Option<(NodeIdx, Vec2D)>,
     pub scroll_active: Option<ScrollId>,
     pub drag_active: Option<DragId>,
     pub swipe: Option<SwipeReport>,
@@ -57,14 +59,35 @@ pub struct TextInputEntry {
     pub multiline: bool,
     pub obscured: bool,
     pub select_all_on_focus: bool,
+    undo_stack: Vec<(String, usize, usize)>,
+    redo_stack: Vec<(String, usize, usize)>,
 }
 
 impl TextInputEntry {
+    /// Returns the ordered `(lo, hi)` byte range of the current selection.
+    #[inline]
+    pub fn selection_byte_range(&self) -> (usize, usize) {
+        let a = self.cursor_byte.min(self.text.len());
+        let b = self.selection_anchor_byte.min(self.text.len());
+        (a.min(b), a.max(b))
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push((
+            self.text.clone(),
+            self.cursor_byte,
+            self.selection_anchor_byte,
+        ));
+        if self.undo_stack.len() > 64 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
     pub fn insert_str(&mut self, s: &str) -> bool {
         if s.is_empty() {
             return false;
         }
-        self.delete_selection();
         let filtered: String = if self.multiline {
             s.to_string()
         } else {
@@ -73,16 +96,37 @@ impl TextInputEntry {
         if filtered.is_empty() {
             return false;
         }
+        let (sel_lo, sel_hi) = self.selection_byte_range();
+        let has_selection = sel_lo < sel_hi;
         let to_insert: String = if self.max_characters > 0 {
-            let cur_chars = self.text.chars().count();
-            let room = (self.max_characters as usize).saturating_sub(cur_chars);
-            if room == 0 {
-                return false;
+            // HTML / web `maxlength` counts UTF-16 code units, keeping whole
+            // scalar values while they fit (matching `lengths.tsv`).
+            let before_utf16: usize = self.text[..sel_lo].encode_utf16().count();
+            let after_utf16: usize = self.text[sel_hi..].encode_utf16().count();
+            let mut room =
+                (self.max_characters as usize).saturating_sub(before_utf16 + after_utf16);
+            let mut kept = String::new();
+            for ch in filtered.chars() {
+                let u16_len = ch.len_utf16();
+                if u16_len > room {
+                    break;
+                }
+                room -= u16_len;
+                kept.push(ch);
             }
-            filtered.chars().take(room).collect()
+            kept
         } else {
             filtered
         };
+        if to_insert.is_empty() && !has_selection {
+            return false;
+        }
+        self.push_undo();
+        if has_selection {
+            self.text.drain(sel_lo..sel_hi);
+            self.cursor_byte = sel_lo;
+            self.selection_anchor_byte = sel_lo;
+        }
         self.text.insert_str(self.cursor_byte, &to_insert);
         self.cursor_byte += to_insert.len();
         self.selection_anchor_byte = self.cursor_byte;
@@ -90,12 +134,14 @@ impl TextInputEntry {
     }
 
     pub fn backspace(&mut self) -> bool {
-        if self.delete_selection() {
-            return true;
+        if self.cursor_byte != self.selection_anchor_byte {
+            self.push_undo();
+            return self.delete_selection();
         }
         if self.cursor_byte == 0 {
             return false;
         }
+        self.push_undo();
         let prev = prev_char_boundary(&self.text, self.cursor_byte);
         self.text.drain(prev..self.cursor_byte);
         self.cursor_byte = prev;
@@ -104,12 +150,14 @@ impl TextInputEntry {
     }
 
     pub fn delete_forward(&mut self) -> bool {
-        if self.delete_selection() {
-            return true;
+        if self.cursor_byte != self.selection_anchor_byte {
+            self.push_undo();
+            return self.delete_selection();
         }
         if self.cursor_byte >= self.text.len() {
             return false;
         }
+        self.push_undo();
         let next = next_char_boundary(&self.text, self.cursor_byte);
         self.text.drain(self.cursor_byte..next);
         true
@@ -120,18 +168,72 @@ impl TextInputEntry {
         self.cursor_byte = self.text.len();
     }
 
-    pub fn move_cursor_left(&mut self, extend_selection: bool) {
-        self.cursor_byte = prev_char_boundary(&self.text, self.cursor_byte);
+    pub fn move_caret(&mut self, direction: i8, to_boundary: bool, extend_selection: bool) {
+        let next = if to_boundary {
+            if direction < 0 { 0 } else { self.text.len() }
+        } else if direction < 0 {
+            if !extend_selection && self.cursor_byte != self.selection_anchor_byte {
+                self.cursor_byte.min(self.selection_anchor_byte)
+            } else {
+                prev_char_boundary(&self.text, self.cursor_byte)
+            }
+        } else if !extend_selection && self.cursor_byte != self.selection_anchor_byte {
+            self.cursor_byte.max(self.selection_anchor_byte)
+        } else {
+            next_char_boundary(&self.text, self.cursor_byte)
+        };
+        self.cursor_byte = next;
         if !extend_selection {
-            self.selection_anchor_byte = self.cursor_byte;
+            self.selection_anchor_byte = next;
         }
     }
 
+    pub fn set_caret_char_index(&mut self, char_index: usize) {
+        let byte = self
+            .text
+            .char_indices()
+            .nth(char_index)
+            .map_or(self.text.len(), |(b, _)| b);
+        self.cursor_byte = byte;
+        self.selection_anchor_byte = byte;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor, prev_anchor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let changed = prev_text != self.text;
+        self.redo_stack.push((
+            std::mem::replace(&mut self.text, prev_text),
+            self.cursor_byte,
+            self.selection_anchor_byte,
+        ));
+        self.cursor_byte = prev_cursor.min(self.text.len());
+        self.selection_anchor_byte = prev_anchor.min(self.text.len());
+        changed
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some((next_text, next_cursor, next_anchor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let changed = next_text != self.text;
+        self.undo_stack.push((
+            std::mem::replace(&mut self.text, next_text),
+            self.cursor_byte,
+            self.selection_anchor_byte,
+        ));
+        self.cursor_byte = next_cursor.min(self.text.len());
+        self.selection_anchor_byte = next_anchor.min(self.text.len());
+        changed
+    }
+
+    pub fn move_cursor_left(&mut self, extend_selection: bool) {
+        self.move_caret(-1, false, extend_selection);
+    }
+
     pub fn move_cursor_right(&mut self, extend_selection: bool) {
-        self.cursor_byte = next_char_boundary(&self.text, self.cursor_byte);
-        if !extend_selection {
-            self.selection_anchor_byte = self.cursor_byte;
-        }
+        self.move_caret(1, false, extend_selection);
     }
 
     fn delete_selection(&mut self) -> bool {
@@ -193,6 +295,12 @@ impl InputTable {
     }
 
     #[inline]
+    pub fn clear_press(&mut self) {
+        self.pressed_node = None;
+        self.press_origin = None;
+    }
+
+    #[inline]
     pub fn focused_node(&self) -> Option<NodeIdx> {
         self.focused_node
     }
@@ -231,6 +339,8 @@ impl InputTable {
                     multiline: true,
                     obscured: false,
                     select_all_on_focus: false,
+                    undo_stack: Vec::new(),
+                    redo_stack: Vec::new(),
                 };
             }
             reused
@@ -248,6 +358,8 @@ impl InputTable {
                 multiline: true,
                 obscured: false,
                 select_all_on_focus: false,
+                undo_stack: Vec::new(),
+                redo_stack: Vec::new(),
             });
             id
         }
@@ -352,9 +464,14 @@ impl InputTable {
     }
 
     /// Move focus to the next (or previous) focusable node (`HAS_FOCUS` or `TextInput`).
-    pub fn advance_focus(&mut self, tree: &TreeTable, reverse: bool) -> Option<NodeIdx> {
+    pub fn advance_focus(
+        &mut self,
+        tree: &TreeTable,
+        semantics: &SemanticsTable,
+        reverse: bool,
+    ) -> Option<NodeIdx> {
         let mut focusables = Vec::new();
-        collect_focusables(tree, NodeIdx::ROOT, &mut focusables);
+        collect_focusables(tree, semantics, NodeIdx::ROOT, &mut focusables);
         if focusables.is_empty() {
             self.focused_node = None;
             return None;
@@ -438,6 +555,7 @@ impl InputTable {
         transforms: &TransformTable,
         layout: &LayoutTable,
         texts: &TextTable,
+        semantics: &SemanticsTable,
         scrolls: &mut ScrollTable,
         x: f32,
         y: f32,
@@ -451,7 +569,9 @@ impl InputTable {
         self.active_drag = None;
 
         let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
-        let pressable = hit.and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE));
+        let pressable = hit
+            .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
+            .filter(|&p| !semantics.nearest_disabled(tree, p));
         self.press_origin = pressable;
         self.pressed_node = pressable;
 
@@ -482,11 +602,21 @@ impl InputTable {
         }
 
         // Update focus if a focusable node (`TextInput` or `HAS_FOCUS`) was tapped.
+        // An `<input>` box wraps `TextInput` as `input_box -> content_box (HAS_SCROLL) -> words_box -> TextInput`,
+        // so tapping anywhere inside the input box (including its placeholder or content box) focuses its `TextInput`.
         let focus_target = hit.and_then(|n| {
             let mut cursor = n;
-            while cursor.is_some() {
-                if tree.kind(cursor) == NodeKind::TextInput
-                    || tree.flags(cursor).contains(NodeFlags::HAS_FOCUS)
+            while cursor.is_some() && cursor != NodeIdx::ROOT {
+                if let Some(ti) = find_input_box_text_input(tree, cursor) {
+                    if tree.flags(ti).contains(NodeFlags::HAS_FOCUS)
+                        && !semantics.nearest_disabled(tree, ti)
+                    {
+                        return Some(ti);
+                    }
+                    return None;
+                }
+                if tree.flags(cursor).contains(NodeFlags::HAS_FOCUS)
+                    && !semantics.nearest_disabled(tree, cursor)
                 {
                     return Some(cursor);
                 }
@@ -494,15 +624,21 @@ impl InputTable {
             }
             None
         });
-        if focus_target.is_some() {
-            self.set_focus(tree, focus_target);
-        }
+        let tapped_text_input = if let Some(target) = focus_target {
+            let focused = self.set_focus(tree, Some(target));
+            focused
+                .filter(|&f| tree.kind(f) == NodeKind::TextInput)
+                .map(|f| (f, pos))
+        } else {
+            None
+        };
 
         PointerOutcome {
             hit,
             pressed_node: self.pressed_node,
             clicked_node: None,
             focused_node: self.focused_node,
+            tapped_text_input,
             scroll_active: self.active_scroll,
             drag_active: self.active_drag,
             swipe: None,
@@ -528,102 +664,104 @@ impl InputTable {
         self.last_pointer_pos = pos;
 
         if !self.scroll_chain.is_empty() {
-            let total_dx = (pos.x - self.pointer_down_pos.x).abs();
-            let total_dy = (pos.y - self.pointer_down_pos.y).abs();
+            let total_dx = pos.x - self.pointer_down_pos.x;
+            let total_dy = pos.y - self.pointer_down_pos.y;
+            let abs_dx = total_dx.abs();
+            let abs_dy = total_dy.abs();
+            let mut just_started = false;
             if !self.scroll_drag_started {
-                // Find the innermost scroll ancestor whose allowed axis exceeded its threshold.
-                let mut picked: Option<ScrollId> = None;
+                // Find whether any scroll ancestor exceeded its drag threshold, then latch
+                // ONE scroll owner for the whole gesture (matching FindNodeToLatch / UIKit):
+                // innermost scroller that has scroll room in the drag direction, or if none
+                // can move in that direction, the outermost scroller allowing that axis.
+                let mut axis_hint: Option<u8> = None;
                 for &sid in &self.scroll_chain {
-                    if let Some(s) = scrolls.scroll(sid)
-                        && ((s.direction.allows_x()
-                            && total_dx >= s.threshold
-                            && total_dx >= total_dy)
-                            || (s.direction.allows_y()
-                                && total_dy >= s.threshold
-                                && total_dy >= total_dx)
-                            || (s.direction.allows_x()
-                                && !s.direction.allows_y()
-                                && total_dx >= s.threshold)
-                            || (s.direction.allows_y()
-                                && !s.direction.allows_x()
-                                && total_dy >= s.threshold))
-                    {
-                        picked = Some(sid);
-                        break;
+                    if let Some(s) = scrolls.scroll(sid) {
+                        if s.direction.allows_x()
+                            && abs_dx >= s.threshold
+                            && (!s.direction.allows_y() || abs_dx >= abs_dy)
+                        {
+                            axis_hint = Some(1);
+                            break;
+                        }
+                        if s.direction.allows_y()
+                            && abs_dy >= s.threshold
+                            && (!s.direction.allows_x() || abs_dy >= abs_dx)
+                        {
+                            axis_hint = Some(0);
+                            break;
+                        }
                     }
                 }
-                if let Some(sid) = picked {
-                    self.scroll_drag_started = true;
-                    self.active_scroll = Some(sid);
-                    if let Some(s) = scrolls.scroll_mut(sid) {
-                        s.active_drag = true;
+                if let Some(axis) = axis_hint {
+                    let delta_offset = if axis == 1 { -total_dx } else { -total_dy };
+                    let mut picked: Option<ScrollId> = None;
+                    for &sid in &self.scroll_chain {
+                        if scrolls
+                            .scroll(sid)
+                            .is_some_and(|s| s.has_scroll_room(axis, delta_offset))
+                        {
+                            picked = Some(sid);
+                            break;
+                        }
                     }
-                    // Scrolling cancels any pending press.
-                    self.pressed_node = None;
-                    self.press_origin = None;
-                }
-            }
-            if self.scroll_drag_started {
-                // Nested scroll arbitration: distribute scroll delta innermost -> outermost,
-                // handing off overflow delta when an inner container hits its boundary!
-                let mut rem_x = -dx;
-                let mut rem_y = -dy;
-                let mut last_consumer = self.active_scroll;
-                for i in 0..self.scroll_chain.len() {
-                    let sid = self.scroll_chain[i];
-                    let has_outer_x = self.scroll_chain[i + 1..].iter().any(|&outer| {
-                        scrolls
-                            .scroll(outer)
-                            .is_some_and(|os| os.has_scroll_room(1, rem_x))
-                    });
-                    let has_outer_y = self.scroll_chain[i + 1..].iter().any(|&outer| {
-                        scrolls
-                            .scroll(outer)
-                            .is_some_and(|os| os.has_scroll_room(0, rem_y))
-                    });
-                    let allow_overscroll = !(has_outer_x || has_outer_y);
-                    if let Some(s) = scrolls.scroll_mut(sid) {
-                        let mult = s.drag_multiplier;
-                        let step_x = if s.direction.allows_x() {
-                            rem_x * mult
-                        } else {
-                            0.0
-                        };
-                        let step_y = if s.direction.allows_y() {
-                            rem_y * mult
-                        } else {
-                            0.0
-                        };
-                        if step_x.abs() > 0.0 || step_y.abs() > 0.0 {
-                            s.active_drag = true;
-                            let (unconsumed_x, unconsumed_y) =
-                                s.apply_scroll_delta(step_x, step_y, dt, allow_overscroll);
-                            let consumed = (step_x - unconsumed_x).abs() > 1e-4
-                                || (step_y - unconsumed_y).abs() > 1e-4;
-                            if consumed {
-                                last_consumer = Some(sid);
-                            }
-                            if s.direction.allows_x() {
-                                rem_x = if mult.abs() > 1e-4 {
-                                    unconsumed_x / mult
-                                } else {
-                                    0.0
-                                };
-                            }
-                            if s.direction.allows_y() {
-                                rem_y = if mult.abs() > 1e-4 {
-                                    unconsumed_y / mult
-                                } else {
-                                    0.0
-                                };
+                    if picked.is_none() {
+                        for &sid in self.scroll_chain.iter().rev() {
+                            if let Some(s) = scrolls.scroll(sid)
+                                && ((axis == 1 && s.direction.allows_x())
+                                    || (axis == 0 && s.direction.allows_y()))
+                            {
+                                picked = Some(sid);
+                                break;
                             }
                         }
                     }
-                    if rem_x.abs() <= 1e-4 && rem_y.abs() <= 1e-4 {
-                        break;
+                    if let Some(sid) = picked {
+                        self.scroll_drag_started = true;
+                        self.active_scroll = Some(sid);
+                        just_started = true;
+                        if let Some(s) = scrolls.scroll_mut(sid) {
+                            s.active_drag = true;
+                        }
+                        // Scrolling cancels any pending press.
+                        self.pressed_node = None;
+                        self.press_origin = None;
                     }
                 }
-                self.active_scroll = last_consumer;
+            }
+            if self.scroll_drag_started
+                && let Some(sid) = self.active_scroll
+                && let Some(s) = scrolls.scroll_mut(sid)
+            {
+                // On the threshold-crossing frame, apply the full displacement from
+                // `pointer_down_pos` so content moves 1:1 with the finger from press.
+                let move_x = if just_started { -total_dx } else { -dx };
+                let move_y = if just_started { -total_dy } else { -dy };
+                let mult = s.drag_multiplier;
+                let step_x = if s.direction.allows_x() {
+                    move_x * mult
+                } else {
+                    0.0
+                };
+                let step_y = if s.direction.allows_y() {
+                    move_y * mult
+                } else {
+                    0.0
+                };
+                s.active_drag = true;
+                // Velocity on the threshold-crossing frame uses only the incremental frame delta
+                // `(-dx, -dy)` rather than the accumulated threshold jump.
+                let vel_dx = if s.direction.allows_x() {
+                    -dx * mult
+                } else {
+                    0.0
+                };
+                let vel_dy = if s.direction.allows_y() {
+                    -dy * mult
+                } else {
+                    0.0
+                };
+                let _ = s.apply_scroll_delta_with_vel(step_x, step_y, vel_dx, vel_dy, dt, true);
             }
         }
 
@@ -666,6 +804,7 @@ impl InputTable {
             pressed_node: self.pressed_node,
             clicked_node: None,
             focused_node: self.focused_node,
+            tapped_text_input: None,
             scroll_active: self
                 .scroll_drag_started
                 .then_some(self.active_scroll)
@@ -716,6 +855,8 @@ impl InputTable {
             if d.is_drag_source {
                 d.raw_delta = 0.0;
                 d.presented = 0.0;
+                d.offset_x = 0.0;
+                d.offset_y = 0.0;
             }
         }
         self.pressed_node = None;
@@ -727,6 +868,7 @@ impl InputTable {
             pressed_node: None,
             clicked_node: clicked,
             focused_node: self.focused_node,
+            tapped_text_input: None,
             scroll_active: None,
             drag_active: None,
             swipe,
@@ -750,6 +892,8 @@ impl InputTable {
             d.active = false;
             d.raw_delta = 0.0;
             d.presented = 0.0;
+            d.offset_x = 0.0;
+            d.offset_y = 0.0;
         }
         self.pressed_node = None;
         self.press_origin = None;
@@ -781,6 +925,54 @@ fn find_ancestor_with_flag(
     None
 }
 
+/// Locate the `TextInput` owned by `node` when `node` is a `TextInput`, its
+/// `words_box` parent, its `content_box` scroll parent, or its outer `<input>`
+/// box (`input_box -> content_box (HAS_SCROLL) -> words_box -> TextInput`).
+pub(crate) fn find_input_box_text_input(tree: &TreeTable, node: NodeIdx) -> Option<NodeIdx> {
+    let skip = NodeFlags(NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0);
+    if tree.flags(node).intersects(skip) {
+        return None;
+    }
+    if tree.kind(node) == NodeKind::TextInput {
+        return Some(node);
+    }
+    for c in tree.children(node) {
+        if !tree.flags(c).intersects(skip) && tree.kind(c) == NodeKind::TextInput {
+            return Some(c);
+        }
+    }
+    if tree.flags(node).contains(NodeFlags::HAS_SCROLL) {
+        for c in tree.children(node) {
+            if !tree.flags(c).intersects(skip) && tree.kind(c) == NodeKind::Box {
+                for gc in tree.children(c) {
+                    if !tree.flags(gc).intersects(skip) && tree.kind(gc) == NodeKind::TextInput {
+                        return Some(gc);
+                    }
+                }
+            }
+        }
+    }
+    for c in tree.children(node) {
+        if !tree.flags(c).intersects(skip)
+            && tree.kind(c) == NodeKind::Box
+            && tree.flags(c).contains(NodeFlags::HAS_SCROLL)
+        {
+            for gc in tree.children(c) {
+                if !tree.flags(gc).intersects(skip) && tree.kind(gc) == NodeKind::Box {
+                    for ggc in tree.children(gc) {
+                        if !tree.flags(ggc).intersects(skip)
+                            && tree.kind(ggc) == NodeKind::TextInput
+                        {
+                            return Some(ggc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn hit_test_subtree(
     tree: &TreeTable,
     transforms: &TransformTable,
@@ -800,7 +992,9 @@ fn hit_test_subtree(
     // Clip test for clipping boxes before descending into children.
     if kind == NodeKind::Box {
         let box_id = BoxId(tree.payload(node));
-        if flags.contains(NodeFlags::CLIPS) || layout.box_clips_overflow(box_id) {
+        if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0))
+            || layout.box_clips_overflow(box_id)
+        {
             let local = world_to_local(transforms.world(node), point)?;
             let rect = layout.solved_rect(box_id);
             let bounds = Aabb::new(0.0, 0.0, rect.width, rect.height);
@@ -913,7 +1107,9 @@ fn collect_hits_subtree(
     let kind = tree.kind(node);
     if kind == NodeKind::Box {
         let box_id = BoxId(tree.payload(node));
-        if flags.contains(NodeFlags::CLIPS) || layout.box_clips_overflow(box_id) {
+        if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::HAS_SCROLL.0))
+            || layout.box_clips_overflow(box_id)
+        {
             let Some(local) = world_to_local(transforms.world(node), point) else {
                 return;
             };
@@ -1013,21 +1209,27 @@ fn world_to_local(world: Mat2D, point: Vec2D) -> Option<Vec2D> {
     Some(inv * point)
 }
 
-fn collect_focusables(tree: &TreeTable, node: NodeIdx, out: &mut Vec<NodeIdx>) {
+fn collect_focusables(
+    tree: &TreeTable,
+    semantics: &SemanticsTable,
+    node: NodeIdx,
+    out: &mut Vec<NodeIdx>,
+) {
     let flags = tree.flags(node);
     if flags.intersects(NodeFlags(
         NodeFlags::ASLEEP.0 | NodeFlags::COLLAPSED.0 | NodeFlags::LEAVING.0,
     )) {
         return;
     }
-    if (tree.kind(node) == NodeKind::TextInput || flags.contains(NodeFlags::HAS_FOCUS))
+    if flags.contains(NodeFlags::HAS_FOCUS)
         && tree.node_is_css_visible(node)
+        && !semantics.nearest_disabled(tree, node)
     {
         out.push(node);
     }
     let mut child = tree.first_child(node);
     while child.is_some() {
-        collect_focusables(tree, child, out);
+        collect_focusables(tree, semantics, child, out);
         child = tree.next_sibling(child);
     }
 }

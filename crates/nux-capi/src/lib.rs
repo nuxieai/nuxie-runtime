@@ -1535,11 +1535,70 @@ impl Default for NuxPlayerFocusState {
     }
 }
 
+/// Targeted UTF-16 text-input edit kinds for `NuxPlayerTextEdit::kind`.
+pub const NUX_PLAYER_TEXT_EDIT_FOCUS: u32 = 1;
+pub const NUX_PLAYER_TEXT_EDIT_BLUR: u32 = 2;
+pub const NUX_PLAYER_TEXT_EDIT_SELECT: u32 = 3;
+pub const NUX_PLAYER_TEXT_EDIT_REPLACE: u32 = 4;
+pub const NUX_PLAYER_TEXT_EDIT_MARK: u32 = 5;
+pub const NUX_PLAYER_TEXT_EDIT_COMMIT: u32 = 6;
+pub const NUX_PLAYER_TEXT_EDIT_CANCEL: u32 = 7;
+
+/// One targeted UTF-16 text-input edit submitted in `NuxPlayerStep::text_edits`.
+/// Initialize `struct_size` to `sizeof(NuxPlayerTextEdit)` and
+/// `target.struct_size` to `sizeof(NuxSceneObject)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NuxPlayerTextEdit {
+    pub struct_size: u32,
+    pub target: NuxSceneObject,
+    /// One of the `NUX_PLAYER_TEXT_EDIT_*` constants.
+    pub kind: u32,
+    /// UTF-16 start offset for `REPLACE`.
+    pub range_start: u32,
+    /// UTF-16 end offset for `REPLACE`.
+    pub range_end: u32,
+    /// UTF-16 selection start for `SELECT` (field-relative) or `MARK` (marked-text-relative).
+    pub sel_start: u32,
+    /// UTF-16 selection end for `SELECT` (field-relative) or `MARK` (marked-text-relative).
+    pub sel_end: u32,
+    /// Borrowed UTF-8 text for `REPLACE` and `MARK`.
+    pub text: NuxStringView,
+}
+
+pub const NUX_PLAYER_TEXT_EDIT_MIN_SIZE: usize =
+    std::mem::offset_of!(NuxPlayerTextEdit, text) + std::mem::size_of::<NuxStringView>();
+
+impl Default for NuxPlayerTextEdit {
+    fn default() -> Self {
+        Self {
+            struct_size: u32::try_from(std::mem::size_of::<Self>()).unwrap_or(u32::MAX),
+            target: NuxSceneObject {
+                struct_size: u32::try_from(std::mem::size_of::<NuxSceneObject>())
+                    .unwrap_or(u32::MAX),
+                local_id: 0,
+                path: ptr::null(),
+                path_len: 0,
+                row_keys: ptr::null(),
+                row_key_count: 0,
+                created_id: 0,
+                object_kind: 0,
+            },
+            kind: 0,
+            range_start: 0,
+            range_end: 0,
+            sel_start: 0,
+            sel_end: 0,
+            text: NuxStringView::default(),
+        }
+    }
+}
+
 /// One atomic, product-neutral player operation. Input and pointer arrays use
 /// ABI-v3 fixed element strides; future element layouts require a new entry
 /// point rather than appending fields and silently changing array stride.
 /// Named inputs run first, then pointers, then focus inputs in array order,
-/// then advance. Focus listener events and value changes return in this step.
+/// then text edits in array order, then advance.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NuxPlayerStep {
@@ -1553,6 +1612,8 @@ pub struct NuxPlayerStep {
     pub correlation_id: u64,
     pub focus_inputs: *const NuxPlayerFocusInput,
     pub focus_input_count: usize,
+    pub text_edits: *const NuxPlayerTextEdit,
+    pub text_edit_count: usize,
 }
 
 pub const NUX_PLAYER_STEP_V3_MIN_SIZE: usize =
@@ -1570,6 +1631,8 @@ impl Default for NuxPlayerStep {
             correlation_id: 0,
             focus_inputs: ptr::null(),
             focus_input_count: 0,
+            text_edits: ptr::null(),
+            text_edit_count: 0,
         }
     }
 }
@@ -2017,24 +2080,44 @@ impl OwnedPlayerSwipe {
 
 #[derive(Debug)]
 struct OwnedPlayerPress {
-    kind: PressKind,
+    kind: u32,
     object: nuxie::page_player::ObjectRef,
     text: Option<nuxie::page_player::FieldText>,
     path: Box<[NuxScenePathSegment]>,
     row_keys: Box<[NuxSceneRowKey]>,
     _row_key_bytes: Box<[Box<[u8]>]>,
+    value: f32,
 }
 
 impl OwnedPlayerPress {
+    #[cfg(feature = "legacy-runtime")]
     fn from_report(report: PressReport) -> Self {
         let (path, row_keys, row_key_bytes) = own_scene_location(report.path, report.rows);
         Self {
-            kind: report.kind,
+            kind: report.kind as u32,
             object: report.object,
             text: report.text,
             path,
             row_keys,
             _row_key_bytes: row_key_bytes,
+            value: 0.0,
+        }
+    }
+
+    fn from_engine(
+        kind: u32,
+        object: nuxie::page_player::ObjectRef,
+        text: Option<nuxie::page_player::FieldText>,
+        value: f32,
+    ) -> Self {
+        Self {
+            kind,
+            object,
+            text,
+            path: Box::default(),
+            row_keys: Box::default(),
+            _row_key_bytes: Box::default(),
+            value,
         }
     }
 }
@@ -5012,6 +5095,7 @@ pub unsafe extern "C" fn nux_player_info(
 pub const NUX_PLAYER_STEP_MAX_INPUTS: usize = 4 * 1024;
 pub const NUX_PLAYER_STEP_MAX_POINTERS: usize = 4 * 1024;
 pub const NUX_PLAYER_STEP_MAX_FOCUS_INPUTS: usize = 4 * 1024;
+pub const NUX_PLAYER_STEP_MAX_TEXT_EDITS: usize = 4 * 1024;
 pub const NUX_PLAYER_STEP_MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL: usize = 4 * 1024 * 1024;
 pub const NUX_PLAYER_STEP_MAX_INPUT_NAME_BYTES: usize = 4 * 1024;
@@ -5606,6 +5690,7 @@ fn player_operation_body(
     if step.input_count > NUX_PLAYER_STEP_MAX_INPUTS
         || step.pointer_count > NUX_PLAYER_STEP_MAX_POINTERS
         || step.focus_input_count > NUX_PLAYER_STEP_MAX_FOCUS_INPUTS
+        || step.text_edit_count > NUX_PLAYER_STEP_MAX_TEXT_EDITS
     {
         return publish_player_step_failure(
             out_result,
@@ -5616,6 +5701,7 @@ fn player_operation_body(
     if (step.inputs.is_null() && step.input_count != 0)
         || (step.pointers.is_null() && step.pointer_count != 0)
         || (step.focus_inputs.is_null() && step.focus_input_count != 0)
+        || (step.text_edits.is_null() && step.text_edit_count != 0)
     {
         return publish_player_step_failure(
             out_result,
@@ -6695,11 +6781,12 @@ pub unsafe extern "C" fn nux_player_step_result_swipe(
 }
 
 /// Press kinds, in `NuxPlayerPress::kind`: a press that ended as a tap (or
-/// a screen reader's tap), a pressable field's edit, and Return in a
-/// pressable single-line field.
+/// a screen reader's tap), a pressable field's edit, Return in a pressable
+/// single-line field, and a slider track drag/tap.
 pub const NUX_PLAYER_PRESS_TAP: u32 = 0;
 pub const NUX_PLAYER_PRESS_CHANGE: u32 = 1;
 pub const NUX_PLAYER_PRESS_SUBMIT: u32 = 2;
+pub const NUX_PLAYER_PRESS_SLIDE: u32 = 4;
 
 const _: () = {
     assert!(NUX_PLAYER_PRESS_TAP == PressKind::Tap as u32);
@@ -6717,8 +6804,10 @@ const _: () = {
 /// player's artboard to the instance holding `object` (NULL and 0 for the
 /// player's own artboard), matching `NuxSceneObject` and
 /// `NuxPlayerDriverReport`. Both arrays and each row key's bytes borrow the
-/// owning step result and remain valid until it is freed. Fields may be
-/// appended; initialize `struct_size` to `sizeof(NuxPlayerPress)`.
+/// owning step result and remain valid until it is freed. `value` holds the
+/// normalized slider position in `[0, 1]` for `NUX_PLAYER_PRESS_SLIDE` (and
+/// `0.0` for other kinds). Fields may be appended; initialize `struct_size`
+/// to `sizeof(NuxPlayerPress)`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NuxPlayerPress {
@@ -6732,6 +6821,7 @@ pub struct NuxPlayerPress {
     pub path_len: usize,
     pub row_keys: *const NuxSceneRowKey,
     pub row_key_count: usize,
+    pub value: f32,
 }
 
 pub const NUX_PLAYER_PRESS_MIN_SIZE: usize =
@@ -6760,7 +6850,7 @@ pub unsafe extern "C" fn nux_player_step_result_press(
         };
         let value = NuxPlayerPress {
             struct_size: u32::try_from(std::mem::size_of::<NuxPlayerPress>()).unwrap_or(u32::MAX),
-            kind: press.kind as u32,
+            kind: press.kind,
             object: player_driver::command_object(&press.object),
             has_text: press.text.is_some(),
             text: optional_byte_view(press.text.as_ref().map(|text| text.as_bytes())),
@@ -6776,6 +6866,7 @@ pub unsafe extern "C" fn nux_player_step_result_press(
                 press.row_keys.as_ptr()
             },
             row_key_count: press.row_keys.len(),
+            value: press.value,
         };
         unsafe { write_caller_struct(out_press, &value, NUX_PLAYER_PRESS_MIN_SIZE) }
             .map_or_else(|status| status, |()| NuxStatus::Ok)
@@ -8552,3 +8643,5 @@ mod firewall_tests {
 
 #[cfg(test)]
 mod live_move_tests;
+#[cfg(test)]
+mod native_islands_tests;

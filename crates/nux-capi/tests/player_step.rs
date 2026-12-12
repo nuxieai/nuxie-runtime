@@ -91,6 +91,8 @@ fn step(
         elapsed_seconds,
         focus_inputs: std::ptr::null(),
         focus_input_count: 0,
+        text_edits: std::ptr::null(),
+        text_edit_count: 0,
     };
     let mut result = std::ptr::null_mut();
     let status = unsafe { nux_player_step(player, &operation, &mut result) };

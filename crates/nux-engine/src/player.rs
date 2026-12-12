@@ -25,7 +25,9 @@ use crate::draw_order::{DrawOp, InterleavedDrawOp};
 use crate::id::{NodeIdx, ObjectRef};
 use crate::motion::StateChangeReport;
 use crate::nxcb::BorrowedValue;
-use crate::scene::{AdvanceStats, ApplyError, BatchReceipt, FrameDrawStats, PressReport, Scene};
+use crate::scene::{
+    AdvanceStats, ApplyError, BatchReceipt, EngineTextEdit, FrameDrawStats, PressReport, Scene,
+};
 use crate::script::ScriptArtboardTemplate;
 use crate::scroll::SwipeReport;
 use crate::semantics::SemanticNodeSnapshot;
@@ -712,11 +714,31 @@ pub enum EngineInputChange {
 /// Pointer event delivered in [`EngineStepInput`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EnginePointerEvent {
-    Down { x: f32, y: f32 },
-    Move { x: f32, y: f32, dt: f32 },
-    Up { x: f32, y: f32 },
-    Cancel,
-    Wheel { x: f32, y: f32, dx: f32, dy: f32 },
+    Down {
+        x: f32,
+        y: f32,
+        pointer_id: i32,
+    },
+    Move {
+        x: f32,
+        y: f32,
+        dt: f32,
+        pointer_id: i32,
+    },
+    Up {
+        x: f32,
+        y: f32,
+        pointer_id: i32,
+    },
+    Cancel {
+        pointer_id: i32,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
 }
 
 /// Keyboard/focus input delivered in [`EngineStepInput`].
@@ -758,6 +780,7 @@ pub struct EngineStepInput {
     pub input_changes: Vec<EngineInputChange>,
     pub pointer_events: Vec<EnginePointerEvent>,
     pub focus_inputs: Vec<EngineFocusInput>,
+    pub text_edits: Vec<EngineTextEdit>,
 }
 
 /// Output packet returned by [`EnginePlayer::step`].
@@ -767,6 +790,7 @@ pub struct EngineStepOutput {
     pub settled: bool,
     pub pointer_hit: bool,
     pub taken_pointer: bool,
+    pub taken_pointer_ids: Vec<i32>,
     pub rounds_run: usize,
     pub presses: Vec<PressReport>,
     pub swipes: Vec<SwipeReport>,
@@ -1108,27 +1132,53 @@ impl EnginePlayer {
         // 2. Pointer events.
         let mut pointer_hit = false;
         let mut taken_pointer = false;
+        let mut taken_pointer_ids: Vec<i32> = Vec::new();
         for ev in &input.pointer_events {
             match *ev {
-                EnginePointerEvent::Down { x, y } => {
-                    let out = self.scene.pointer_down(x, y);
-                    pointer_hit |= out.hit.is_some();
-                    taken_pointer |= out.scroll_active.is_some()
+                EnginePointerEvent::Down { x, y, pointer_id } => {
+                    let out = self.scene.pointer_down_with_id(x, y, pointer_id);
+                    pointer_hit |= out.hit.is_some() || out.slide.is_some();
+                    if out.scroll_active.is_some()
                         || out.drag_active.is_some()
-                        || out.pressed_node.is_some();
+                        || out.pressed_node.is_some()
+                        || out.slide.is_some()
+                    {
+                        taken_pointer = true;
+                        if !taken_pointer_ids.contains(&pointer_id) {
+                            taken_pointer_ids.push(pointer_id);
+                        }
+                    }
                 }
-                EnginePointerEvent::Move { x, y, dt } => {
-                    let out = self.scene.pointer_move(x, y, dt);
-                    pointer_hit |= out.hit.is_some();
-                    taken_pointer |= out.scroll_active.is_some() || out.drag_active.is_some();
+                EnginePointerEvent::Move {
+                    x,
+                    y,
+                    dt,
+                    pointer_id,
+                } => {
+                    let out = self.scene.pointer_move_with_id(x, y, dt, pointer_id);
+                    pointer_hit |= out.hit.is_some() || out.slide.is_some();
+                    if out.scroll_active.is_some()
+                        || out.drag_active.is_some()
+                        || out.slide.is_some()
+                    {
+                        taken_pointer = true;
+                        if !taken_pointer_ids.contains(&pointer_id) {
+                            taken_pointer_ids.push(pointer_id);
+                        }
+                    }
                 }
-                EnginePointerEvent::Up { x, y } => {
-                    let out = self.scene.pointer_up(x, y);
-                    pointer_hit |= out.hit.is_some();
-                    taken_pointer |= out.clicked_node.is_some() || out.swipe.is_some();
+                EnginePointerEvent::Up { x, y, pointer_id } => {
+                    let out = self.scene.pointer_up_with_id(x, y, pointer_id);
+                    pointer_hit |= out.hit.is_some() || out.slide.is_some();
+                    if out.clicked_node.is_some() || out.swipe.is_some() || out.slide.is_some() {
+                        taken_pointer = true;
+                        if !taken_pointer_ids.contains(&pointer_id) {
+                            taken_pointer_ids.push(pointer_id);
+                        }
+                    }
                 }
-                EnginePointerEvent::Cancel => {
-                    let _ = self.scene.pointer_cancel();
+                EnginePointerEvent::Cancel { pointer_id } => {
+                    let _ = self.scene.pointer_cancel_with_id(pointer_id);
                 }
                 EnginePointerEvent::Wheel { x, y, dx, dy } => {
                     if self.scene.scroll_wheel(x, y, dx, dy) {
@@ -1143,7 +1193,15 @@ impl EnginePlayer {
         let mut focus_handled = Vec::with_capacity(input.focus_inputs.len());
         for focus in &input.focus_inputs {
             let handled = match focus {
-                EngineFocusInput::SetFocus(target) => self.scene.set_focus(*target).is_some(),
+                EngineFocusInput::SetFocus(target) => {
+                    let prev = self.scene.input.focused_node();
+                    let next = self.scene.set_focus(*target);
+                    if target.is_none() {
+                        prev.is_some()
+                    } else {
+                        next.is_some()
+                    }
+                }
                 EngineFocusInput::AdvanceFocus { reverse } => {
                     self.scene.advance_focus(*reverse).is_some()
                 }
@@ -1164,6 +1222,11 @@ impl EnginePlayer {
                 EngineFocusInput::PassThroughKey => false,
             };
             focus_handled.push(handled);
+        }
+
+        // 3b. Targeted UTF-16 text-input edits (applied after focus inputs).
+        for edit in &input.text_edits {
+            let _ = self.scene.apply_text_edit(edit);
         }
 
         // 4. Primary scene advance.
@@ -1253,6 +1316,7 @@ impl EnginePlayer {
             settled,
             pointer_hit,
             taken_pointer,
+            taken_pointer_ids,
             rounds_run,
             presses: all_presses,
             swipes: all_swipes,

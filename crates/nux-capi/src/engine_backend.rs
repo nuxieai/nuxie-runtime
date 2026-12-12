@@ -13,11 +13,11 @@ use nuxie::Factory;
 use nuxie::engine::{
     ApplyError, BatchReceipt, DecodeProblem, EngineDriver, EngineDriverRound, EngineFile,
     EngineFocusInput, EngineInputChange, EnginePlayer, EnginePointerEvent, EnginePressKind,
-    EngineStepInput, EngineStepOutput, EngineWriter, HbFont, ObjectRef as EngineObjectRef,
-    SwipeDirection as EngineSwipe, VideoAssetEntry,
+    EngineStepInput, EngineStepOutput, EngineTextEdit, EngineTextEditKind, EngineWriter, HbFont,
+    ObjectRef as EngineObjectRef, SwipeDirection as EngineSwipe, VideoAssetEntry,
 };
 use nuxie::page_player::{
-    CommandRefusal, FieldText, ObjectRef as LegacyObjectRef, PressKind, PressReport, SceneObject,
+    CommandRefusal, FieldText, ObjectRef as LegacyObjectRef, SceneObject,
     SwipeDirection as LegacySwipe, SwipeReport,
 };
 
@@ -718,20 +718,31 @@ pub(crate) fn run_engine_step(
             pointer_ids.push(ev.pointer_id);
             match ev.kind {
                 NUX_PLAYER_POINTER_KIND_DOWN => {
-                    pointer_events.push(EnginePointerEvent::Down { x: ev.x, y: ev.y });
+                    pointer_events.push(EnginePointerEvent::Down {
+                        x: ev.x,
+                        y: ev.y,
+                        pointer_id: ev.pointer_id,
+                    });
                 }
                 NUX_PLAYER_POINTER_KIND_MOVE => {
                     pointer_events.push(EnginePointerEvent::Move {
                         x: ev.x,
                         y: ev.y,
                         dt,
+                        pointer_id: ev.pointer_id,
                     });
                 }
                 NUX_PLAYER_POINTER_KIND_UP => {
-                    pointer_events.push(EnginePointerEvent::Up { x: ev.x, y: ev.y });
+                    pointer_events.push(EnginePointerEvent::Up {
+                        x: ev.x,
+                        y: ev.y,
+                        pointer_id: ev.pointer_id,
+                    });
                 }
                 NUX_PLAYER_POINTER_KIND_EXIT => {
-                    pointer_events.push(EnginePointerEvent::Cancel);
+                    pointer_events.push(EnginePointerEvent::Cancel {
+                        pointer_id: ev.pointer_id,
+                    });
                 }
                 _ => return Err(NuxStatus::InvalidArgument),
             }
@@ -739,7 +750,6 @@ pub(crate) fn run_engine_step(
     }
 
     let mut focus_inputs = Vec::new();
-    let mut focus_input_results = Vec::new();
     if step.focus_input_count > 0 {
         if step.focus_input_count > super::NUX_PLAYER_STEP_MAX_FOCUS_INPUTS {
             return Err(NuxStatus::LimitExceeded);
@@ -765,7 +775,6 @@ pub(crate) fn run_engine_step(
                         .map_err(|_| NuxStatus::InvalidArgument)?
                         .to_owned();
                     focus_inputs.push(EngineFocusInput::InsertText(text));
-                    focus_input_results.push(1);
                 }
                 super::NUX_PLAYER_FOCUS_KIND_KEY => {
                     if fi.key_code > u32::from(u16::MAX)
@@ -775,15 +784,95 @@ pub(crate) fn run_engine_step(
                     {
                         return Err(NuxStatus::InvalidArgument);
                     }
-                    focus_input_results.push(0);
+                    focus_inputs.push(map_focus_key(fi.key_code, fi.modifiers, fi.pressed != 0));
                 }
-                super::NUX_PLAYER_FOCUS_KIND_NEXT
-                | super::NUX_PLAYER_FOCUS_KIND_PREVIOUS
-                | super::NUX_PLAYER_FOCUS_KIND_CLEAR => {
-                    focus_input_results.push(0);
+                super::NUX_PLAYER_FOCUS_KIND_NEXT => {
+                    focus_inputs.push(EngineFocusInput::AdvanceFocus { reverse: false });
+                }
+                super::NUX_PLAYER_FOCUS_KIND_PREVIOUS => {
+                    focus_inputs.push(EngineFocusInput::AdvanceFocus { reverse: true });
+                }
+                super::NUX_PLAYER_FOCUS_KIND_CLEAR => {
+                    focus_inputs.push(EngineFocusInput::SetFocus(None));
                 }
                 _ => return Err(NuxStatus::InvalidArgument),
             }
+        }
+    }
+
+    let mut text_edits = Vec::new();
+    if step.text_edit_count > 0 {
+        if step.text_edit_count > super::NUX_PLAYER_STEP_MAX_TEXT_EDITS {
+            return Err(NuxStatus::LimitExceeded);
+        }
+        if step.text_edits.is_null() {
+            return Err(NuxStatus::NullArgument);
+        }
+        let stride = unsafe {
+            super::sized_array_stride(
+                step.text_edits,
+                step.text_edit_count,
+                super::NUX_PLAYER_TEXT_EDIT_MIN_SIZE,
+            )
+        }?;
+        let mut total_edit_bytes = 0usize;
+        for index in 0..step.text_edit_count {
+            let edit_ptr = unsafe { super::sized_array_element(step.text_edits, stride, index) };
+            let edit = unsafe { &*edit_ptr };
+            let scene_obj = unsafe { super::player_driver::read_scene_object(&edit.target) }?;
+            let Some(target) = scene_object_to_engine_ref(&scene_obj) else {
+                return Err(NuxStatus::NotFound);
+            };
+            let kind = match edit.kind {
+                super::NUX_PLAYER_TEXT_EDIT_FOCUS => EngineTextEditKind::Focus,
+                super::NUX_PLAYER_TEXT_EDIT_BLUR => EngineTextEditKind::Blur,
+                super::NUX_PLAYER_TEXT_EDIT_SELECT => EngineTextEditKind::Select {
+                    start: edit.sel_start as usize,
+                    end: edit.sel_end as usize,
+                },
+                super::NUX_PLAYER_TEXT_EDIT_REPLACE => {
+                    if edit.text.len > super::NUX_PLAYER_STEP_MAX_TEXT_BYTES {
+                        return Err(NuxStatus::LimitExceeded);
+                    }
+                    total_edit_bytes = total_edit_bytes
+                        .checked_add(edit.text.len)
+                        .filter(|total| *total <= super::NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL)
+                        .ok_or(NuxStatus::LimitExceeded)?;
+                    let bytes =
+                        unsafe { borrowed_byte_slice(edit.text.data.cast(), edit.text.len) }?;
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| NuxStatus::InvalidArgument)?
+                        .to_owned();
+                    EngineTextEditKind::Replace {
+                        start: edit.range_start as usize,
+                        end: edit.range_end as usize,
+                        text,
+                    }
+                }
+                super::NUX_PLAYER_TEXT_EDIT_MARK => {
+                    if edit.text.len > super::NUX_PLAYER_STEP_MAX_TEXT_BYTES {
+                        return Err(NuxStatus::LimitExceeded);
+                    }
+                    total_edit_bytes = total_edit_bytes
+                        .checked_add(edit.text.len)
+                        .filter(|total| *total <= super::NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL)
+                        .ok_or(NuxStatus::LimitExceeded)?;
+                    let bytes =
+                        unsafe { borrowed_byte_slice(edit.text.data.cast(), edit.text.len) }?;
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|_| NuxStatus::InvalidArgument)?
+                        .to_owned();
+                    EngineTextEditKind::Mark {
+                        text,
+                        sel_start: edit.sel_start as usize,
+                        sel_end: edit.sel_end as usize,
+                    }
+                }
+                super::NUX_PLAYER_TEXT_EDIT_COMMIT => EngineTextEditKind::Commit,
+                super::NUX_PLAYER_TEXT_EDIT_CANCEL => EngineTextEditKind::Cancel,
+                _ => return Err(NuxStatus::InvalidArgument),
+            };
+            text_edits.push(EngineTextEdit { target, kind });
         }
     }
 
@@ -826,8 +915,11 @@ pub(crate) fn run_engine_step(
             input_changes,
             pointer_events,
             focus_inputs,
+            text_edits,
         })
         .map_err(|_| NuxStatus::RuntimeError)?;
+
+    let focus_input_results: Vec<u32> = out.focus_handled.iter().map(|&h| u32::from(h)).collect();
 
     let pointer_results: Vec<NuxPlayerPointerHit> = pointer_ids
         .iter()
@@ -839,17 +931,7 @@ pub(crate) fn run_engine_step(
             }
         })
         .collect();
-    let taken_pointers: Vec<i32> = if out.taken_pointer {
-        let mut seen = Vec::new();
-        for pid in pointer_ids {
-            if !seen.contains(&pid) {
-                seen.push(pid);
-            }
-        }
-        seen
-    } else {
-        Vec::new()
-    };
+    let taken_pointers: Vec<i32> = out.taken_pointer_ids.clone();
 
     let presses: Vec<OwnedPlayerPress> = out
         .presses
@@ -860,17 +942,17 @@ pub(crate) fn run_engine_step(
                 EngineObjectRef::Id(id) => LegacyObjectRef::Id(id),
             };
             let kind = match p.kind {
-                EnginePressKind::Tap => PressKind::Tap,
-                EnginePressKind::Change => PressKind::Change,
-                EnginePressKind::Submit => PressKind::Submit,
+                EnginePressKind::Tap => super::NUX_PLAYER_PRESS_TAP,
+                EnginePressKind::Change => super::NUX_PLAYER_PRESS_CHANGE,
+                EnginePressKind::Submit => super::NUX_PLAYER_PRESS_SUBMIT,
+                EnginePressKind::Slide => super::NUX_PLAYER_PRESS_SLIDE,
             };
-            Some(OwnedPlayerPress::from_report(PressReport {
+            Some(OwnedPlayerPress::from_engine(
                 kind,
-                object: obj,
-                text: p.text.as_deref().map(FieldText::new),
-                path: Vec::new(),
-                rows: Vec::new(),
-            }))
+                obj,
+                p.text.as_deref().map(FieldText::new),
+                p.value,
+            ))
         })
         .collect();
 
@@ -915,4 +997,51 @@ pub(crate) fn run_engine_step(
         focus_input_results,
         runtime_dirty,
     })
+}
+
+/// Map a GLFW-numbered key code + modifier bitmask (`Shift=1, Ctrl=2, Alt=4, Meta=8`)
+/// into an [`EngineFocusInput`]. Key releases always pass through.
+fn map_focus_key(key_code: u32, modifiers: u32, pressed: bool) -> EngineFocusInput {
+    if !pressed {
+        return EngineFocusInput::PassThroughKey;
+    }
+    let shift = (modifiers & 1) != 0;
+    let cmd_or_ctrl = (modifiers & (2 | 8)) != 0;
+    let no_alt = (modifiers & 4) == 0;
+    match key_code {
+        // GLFW Enter (257) / Keypad Enter (335) -> Submit
+        257 | 335 if !cmd_or_ctrl && no_alt => EngineFocusInput::Submit,
+        // GLFW Backspace (259)
+        259 => EngineFocusInput::Backspace,
+        // GLFW Delete (261)
+        261 => EngineFocusInput::DeleteForward,
+        // GLFW Right (262) / Left (263) + Shift / Cmd/Ctrl
+        262 => EngineFocusInput::MoveCaret {
+            direction: 1,
+            to_boundary: cmd_or_ctrl,
+            extend_selection: shift,
+        },
+        263 => EngineFocusInput::MoveCaret {
+            direction: -1,
+            to_boundary: cmd_or_ctrl,
+            extend_selection: shift,
+        },
+        // GLFW Home (268) / End (269) + Shift
+        268 => EngineFocusInput::MoveCaret {
+            direction: -1,
+            to_boundary: true,
+            extend_selection: shift,
+        },
+        269 => EngineFocusInput::MoveCaret {
+            direction: 1,
+            to_boundary: true,
+            extend_selection: shift,
+        },
+        // Cmd/Ctrl + A -> SelectAll
+        65 if cmd_or_ctrl && !shift && no_alt => EngineFocusInput::SelectAll,
+        // Cmd/Ctrl + Z -> Undo; Cmd/Ctrl + Shift + Z -> Redo
+        90 if cmd_or_ctrl && !shift && no_alt => EngineFocusInput::Undo,
+        90 if cmd_or_ctrl && shift && no_alt => EngineFocusInput::Redo,
+        _ => EngineFocusInput::PassThroughKey,
+    }
 }

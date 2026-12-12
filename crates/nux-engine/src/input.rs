@@ -45,11 +45,12 @@ pub struct PointerOutcome {
     pub scroll_active: Option<ScrollId>,
     pub drag_active: Option<DragId>,
     pub swipe: Option<SwipeReport>,
+    pub slide: Option<(NodeIdx, f32)>,
 }
 
 impl PointerOutcome {
     /// Returns `true` when the pointer event landed on or engaged an interactive
-    /// target (pressable, text input, scroll container, drag source, or swipe)
+    /// target (pressable, text input, scroll container, drag source, slider, or swipe)
     /// rather than an inert background node.
     #[inline]
     pub fn is_interactive_hit(&self) -> bool {
@@ -59,6 +60,7 @@ impl PointerOutcome {
             || self.scroll_active.is_some()
             || self.drag_active.is_some()
             || self.swipe.is_some()
+            || self.slide.is_some()
     }
 }
 
@@ -74,16 +76,61 @@ pub struct TextInputEntry {
     pub multiline: bool,
     pub obscured: bool,
     pub select_all_on_focus: bool,
+    pub marked_range: Option<(usize, usize)>,
+    pub pre_mark_text: Option<String>,
+    pre_mark_selection: (usize, usize),
+    pub held_outside_text: Option<String>,
+    pub caret_blink_elapsed: f32,
     undo_stack: Vec<(String, usize, usize)>,
     redo_stack: Vec<(String, usize, usize)>,
 }
 
 impl TextInputEntry {
+    pub const CARET_BLINK_PERIOD_SECONDS: f32 = 0.5;
+
+    #[inline]
+    pub fn caret_visible(&self) -> bool {
+        let phase = (self.caret_blink_elapsed / Self::CARET_BLINK_PERIOD_SECONDS).floor() as u64;
+        phase.is_multiple_of(2)
+    }
+
+    #[inline]
+    pub fn reset_caret_blink(&mut self) {
+        self.caret_blink_elapsed = 0.0;
+    }
+
+    /// Length of `self.text` in UTF-16 code units.
+    #[inline]
+    pub fn utf16_len(&self) -> usize {
+        self.text.encode_utf16().count()
+    }
+
+    /// Convert a byte offset in `self.text` to a UTF-16 code-unit offset.
+    #[inline]
+    pub fn byte_to_utf16(&self, byte_offset: usize) -> usize {
+        let clamped = clamp_char_boundary(&self.text, byte_offset);
+        self.text[..clamped].encode_utf16().count()
+    }
+
+    /// Ordered `(start, end)` selection range in UTF-16 code units.
+    #[inline]
+    pub fn selection_utf16_range(&self) -> (usize, usize) {
+        let (lo, hi) = self.selection_byte_range();
+        (self.byte_to_utf16(lo), self.byte_to_utf16(hi))
+    }
+
+    /// Ordered `(start, end)` marked composition range in UTF-16 code units, if composing.
+    #[inline]
+    pub fn marked_utf16_range(&self) -> Option<(usize, usize)> {
+        self.marked_range
+            .map(|(lo, hi)| (self.byte_to_utf16(lo), self.byte_to_utf16(hi)))
+    }
+
     /// Returns the ordered `(lo, hi)` byte range of the current selection.
     #[inline]
     pub fn selection_byte_range(&self) -> (usize, usize) {
-        let a = self.cursor_byte.min(self.text.len());
-        let b = self.selection_anchor_byte.min(self.text.len());
+        let a = clamp_char_boundary(&self.text, self.cursor_byte);
+        let b = clamp_char_boundary(&self.text, self.selection_anchor_byte);
         (a.min(b), a.max(b))
     }
 
@@ -103,15 +150,20 @@ impl TextInputEntry {
         if s.is_empty() {
             return false;
         }
-        let filtered: String = if self.multiline {
-            s.to_string()
-        } else {
-            s.chars().filter(|&c| c != '\n' && c != '\r').collect()
-        };
+        let filtered = normalize_text_for_field(s, self.multiline);
         if filtered.is_empty() {
             return false;
         }
-        let (sel_lo, sel_hi) = self.selection_byte_range();
+        let (sel_lo, sel_hi) = if let Some((m_lo, m_hi)) = self.marked_range.take() {
+            self.pre_mark_text = None;
+            self.held_outside_text = None;
+            (
+                clamp_char_boundary(&self.text, m_lo),
+                clamp_char_boundary(&self.text, m_hi),
+            )
+        } else {
+            self.selection_byte_range()
+        };
         let has_selection = sel_lo < sel_hi;
         let to_insert: String = if self.max_characters > 0 {
             // HTML / web `maxlength` counts UTF-16 code units, keeping whole
@@ -145,12 +197,17 @@ impl TextInputEntry {
         self.text.insert_str(self.cursor_byte, &to_insert);
         self.cursor_byte += to_insert.len();
         self.selection_anchor_byte = self.cursor_byte;
+        self.reset_caret_blink();
         true
     }
 
     pub fn backspace(&mut self) -> bool {
+        self.marked_range = None;
+        self.pre_mark_text = None;
+        self.held_outside_text = None;
         if self.cursor_byte != self.selection_anchor_byte {
             self.push_undo();
+            self.reset_caret_blink();
             return self.delete_selection();
         }
         if self.cursor_byte == 0 {
@@ -161,12 +218,17 @@ impl TextInputEntry {
         self.text.drain(prev..self.cursor_byte);
         self.cursor_byte = prev;
         self.selection_anchor_byte = prev;
+        self.reset_caret_blink();
         true
     }
 
     pub fn delete_forward(&mut self) -> bool {
+        self.marked_range = None;
+        self.pre_mark_text = None;
+        self.held_outside_text = None;
         if self.cursor_byte != self.selection_anchor_byte {
             self.push_undo();
+            self.reset_caret_blink();
             return self.delete_selection();
         }
         if self.cursor_byte >= self.text.len() {
@@ -175,12 +237,236 @@ impl TextInputEntry {
         self.push_undo();
         let next = next_char_boundary(&self.text, self.cursor_byte);
         self.text.drain(self.cursor_byte..next);
+        self.reset_caret_blink();
         true
     }
 
     pub fn select_all(&mut self) {
         self.selection_anchor_byte = 0;
         self.cursor_byte = self.text.len();
+        self.reset_caret_blink();
+    }
+
+    /// Select a UTF-16 range `(start, end)`, clamping to valid scalar boundaries.
+    pub fn select_utf16(&mut self, start_utf16: usize, end_utf16: usize) {
+        if start_utf16 == end_utf16 {
+            let b = utf16_to_byte_floor(&self.text, start_utf16);
+            self.selection_anchor_byte = b;
+            self.cursor_byte = b;
+        } else if start_utf16 < end_utf16 {
+            self.selection_anchor_byte = utf16_to_byte_floor(&self.text, start_utf16);
+            self.cursor_byte = utf16_to_byte_ceil(&self.text, end_utf16);
+        } else {
+            self.selection_anchor_byte = utf16_to_byte_ceil(&self.text, start_utf16);
+            self.cursor_byte = utf16_to_byte_floor(&self.text, end_utf16);
+        }
+        self.reset_caret_blink();
+    }
+
+    /// Replace a UTF-16 range `(start, end)` with `replacement` (applying one-line
+    /// normalization and UTF-16 `max_characters`). Returns `true` when text changed.
+    pub fn replace_utf16(
+        &mut self,
+        start_utf16: usize,
+        end_utf16: usize,
+        replacement: &str,
+    ) -> bool {
+        self.marked_range = None;
+        self.pre_mark_text = None;
+        self.held_outside_text = None;
+        let normalized = normalize_text_for_field(replacement, self.multiline);
+        let (lo_u16, hi_u16) = (start_utf16.min(end_utf16), start_utf16.max(end_utf16));
+        let lo = utf16_to_byte_floor(&self.text, lo_u16);
+        let hi = if lo_u16 == hi_u16 {
+            lo
+        } else {
+            utf16_to_byte_ceil(&self.text, hi_u16)
+        };
+        let to_insert: String = if self.max_characters > 0 {
+            let before_utf16 = self.text[..lo].encode_utf16().count();
+            let after_utf16 = self.text[hi..].encode_utf16().count();
+            let mut room =
+                (self.max_characters as usize).saturating_sub(before_utf16 + after_utf16);
+            let mut kept = String::new();
+            for ch in normalized.chars() {
+                let u16_len = ch.len_utf16();
+                if u16_len > room {
+                    break;
+                }
+                room -= u16_len;
+                kept.push(ch);
+            }
+            kept
+        } else {
+            normalized
+        };
+        let changed = self.text[lo..hi] != to_insert;
+        if changed {
+            self.push_undo();
+            self.text.replace_range(lo..hi, &to_insert);
+        }
+        let next_caret = lo + to_insert.len();
+        self.cursor_byte = next_caret;
+        self.selection_anchor_byte = next_caret;
+        self.reset_caret_blink();
+        changed
+    }
+
+    /// Begin or update IME marked composition text without applying `max_characters`
+    /// while composing. `sel_start_utf16..sel_end_utf16` is relative to `marked_text`.
+    /// Returns `(dirty, ended_with_change)` where `dirty` indicates text/layout
+    /// changed (including flushing held outside text) and `ended_with_change` is
+    /// `true` when ending composition with empty text left the field value
+    /// different from before composition began.
+    pub fn set_marked_text(
+        &mut self,
+        marked_text: &str,
+        sel_start_utf16: usize,
+        sel_end_utf16: usize,
+    ) -> (bool, bool) {
+        let normalized = normalize_text_for_field(marked_text, self.multiline);
+        let (rep_lo, rep_hi) = if let Some((m_lo, m_hi)) = self.marked_range {
+            (
+                clamp_char_boundary(&self.text, m_lo),
+                clamp_char_boundary(&self.text, m_hi),
+            )
+        } else {
+            self.pre_mark_text = Some(self.text.clone());
+            self.pre_mark_selection = (self.selection_anchor_byte, self.cursor_byte);
+            self.selection_byte_range()
+        };
+        let text_changed = self.text[rep_lo..rep_hi] != normalized;
+        if text_changed {
+            self.text.replace_range(rep_lo..rep_hi, &normalized);
+        }
+        let mut flushed = false;
+        let mut ended_with_change = false;
+        if normalized.is_empty() {
+            self.marked_range = None;
+            let prev_before_mark = self.pre_mark_text.take();
+            self.cursor_byte = rep_lo;
+            self.selection_anchor_byte = rep_lo;
+            if let Some(held) = self.held_outside_text.take() {
+                flushed = self.apply_outside_text(&held);
+            }
+            if prev_before_mark.is_some_and(|p| p != self.text) {
+                ended_with_change = true;
+            }
+        } else {
+            let new_hi = rep_lo + normalized.len();
+            self.marked_range = Some((rep_lo, new_hi));
+            let sub = &self.text[rep_lo..new_hi];
+            let (s_byte, e_byte) = if sel_start_utf16 == sel_end_utf16 {
+                let b = utf16_to_byte_floor(sub, sel_start_utf16);
+                (b, b)
+            } else if sel_start_utf16 < sel_end_utf16 {
+                (
+                    utf16_to_byte_floor(sub, sel_start_utf16),
+                    utf16_to_byte_ceil(sub, sel_end_utf16),
+                )
+            } else {
+                (
+                    utf16_to_byte_ceil(sub, sel_start_utf16),
+                    utf16_to_byte_floor(sub, sel_end_utf16),
+                )
+            };
+            self.selection_anchor_byte = rep_lo + s_byte;
+            self.cursor_byte = rep_lo + e_byte;
+        }
+        self.reset_caret_blink();
+        (text_changed || flushed, ended_with_change)
+    }
+
+    /// Commit active IME composition: apply UTF-16 `max_characters` cut to the
+    /// committed run only, then flush any `held_outside_text` received while composing.
+    /// Returns `true` if composition was active or held text changed the field.
+    pub fn commit_marked_text(&mut self) -> bool {
+        let Some((raw_lo, raw_hi)) = self.marked_range.take() else {
+            if let Some(held) = self.held_outside_text.take() {
+                return self.apply_outside_text(&held);
+            }
+            return false;
+        };
+        if let Some(prev) = self.pre_mark_text.take() {
+            let (prev_anchor, prev_cursor) = self.pre_mark_selection;
+            self.undo_stack.push((prev, prev_cursor, prev_anchor));
+            if self.undo_stack.len() > 64 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+        let m_lo = clamp_char_boundary(&self.text, raw_lo);
+        let mut m_hi = clamp_char_boundary(&self.text, raw_hi).max(m_lo);
+        if self.max_characters > 0 {
+            let before_utf16 = self.text[..m_lo].encode_utf16().count();
+            let after_utf16 = self.text[m_hi..].encode_utf16().count();
+            let room = (self.max_characters as usize).saturating_sub(before_utf16 + after_utf16);
+            let mut kept_bytes = 0usize;
+            let mut used_utf16 = 0usize;
+            for (bidx, ch) in self.text[m_lo..m_hi].char_indices() {
+                let u16_len = ch.len_utf16();
+                if used_utf16 + u16_len > room {
+                    break;
+                }
+                used_utf16 += u16_len;
+                kept_bytes = bidx + ch.len_utf8();
+            }
+            if kept_bytes < m_hi - m_lo {
+                self.text.drain((m_lo + kept_bytes)..m_hi);
+                m_hi = m_lo + kept_bytes;
+            }
+        }
+        self.cursor_byte = m_hi;
+        self.selection_anchor_byte = m_hi;
+        if let Some(held) = self.held_outside_text.take() {
+            self.apply_outside_text(&held);
+        }
+        self.reset_caret_blink();
+        true
+    }
+
+    /// Cancel active IME composition, restoring `pre_mark_text` and flushing any
+    /// `held_outside_text` received during composition.
+    pub fn cancel_marked_text(&mut self) -> bool {
+        let was_marked = self.marked_range.take().is_some();
+        if let Some(prev) = self.pre_mark_text.take() {
+            self.text = prev;
+            let (anchor, cursor) = self.pre_mark_selection;
+            self.selection_anchor_byte = clamp_char_boundary(&self.text, anchor);
+            self.cursor_byte = clamp_char_boundary(&self.text, cursor);
+        }
+        let flushed = if let Some(held) = self.held_outside_text.take() {
+            self.apply_outside_text(&held)
+        } else {
+            false
+        };
+        if was_marked || flushed {
+            self.reset_caret_blink();
+        }
+        was_marked || flushed
+    }
+
+    /// Apply an external `PROP_TEXT_INPUT_TEXT` write while not composing,
+    /// preserving or clamping caret and selection cleanly.
+    pub fn apply_outside_text(&mut self, s: &str) -> bool {
+        let normalized = normalize_text_for_field(s, self.multiline);
+        if self.text == normalized {
+            return false;
+        }
+        let was_at_end = self.text.is_empty()
+            || (self.cursor_byte == self.text.len()
+                && self.selection_anchor_byte == self.text.len());
+        self.text = normalized;
+        if was_at_end {
+            self.cursor_byte = self.text.len();
+            self.selection_anchor_byte = self.text.len();
+        } else {
+            self.cursor_byte = clamp_char_boundary(&self.text, self.cursor_byte);
+            self.selection_anchor_byte =
+                clamp_char_boundary(&self.text, self.selection_anchor_byte);
+        }
+        self.reset_caret_blink();
+        true
     }
 
     pub fn move_caret(&mut self, direction: i8, to_boundary: bool, extend_selection: bool) {
@@ -201,6 +487,7 @@ impl TextInputEntry {
         if !extend_selection {
             self.selection_anchor_byte = next;
         }
+        self.reset_caret_blink();
     }
 
     pub fn set_caret_char_index(&mut self, char_index: usize) {
@@ -211,9 +498,13 @@ impl TextInputEntry {
             .map_or(self.text.len(), |(b, _)| b);
         self.cursor_byte = byte;
         self.selection_anchor_byte = byte;
+        self.reset_caret_blink();
     }
 
     pub fn undo(&mut self) -> bool {
+        self.marked_range = None;
+        self.pre_mark_text = None;
+        self.held_outside_text = None;
         let Some((prev_text, prev_cursor, prev_anchor)) = self.undo_stack.pop() else {
             return false;
         };
@@ -223,12 +514,16 @@ impl TextInputEntry {
             self.cursor_byte,
             self.selection_anchor_byte,
         ));
-        self.cursor_byte = prev_cursor.min(self.text.len());
-        self.selection_anchor_byte = prev_anchor.min(self.text.len());
+        self.cursor_byte = clamp_char_boundary(&self.text, prev_cursor);
+        self.selection_anchor_byte = clamp_char_boundary(&self.text, prev_anchor);
+        self.reset_caret_blink();
         changed
     }
 
     pub fn redo(&mut self) -> bool {
+        self.marked_range = None;
+        self.pre_mark_text = None;
+        self.held_outside_text = None;
         let Some((next_text, next_cursor, next_anchor)) = self.redo_stack.pop() else {
             return false;
         };
@@ -238,8 +533,9 @@ impl TextInputEntry {
             self.cursor_byte,
             self.selection_anchor_byte,
         ));
-        self.cursor_byte = next_cursor.min(self.text.len());
-        self.selection_anchor_byte = next_anchor.min(self.text.len());
+        self.cursor_byte = clamp_char_boundary(&self.text, next_cursor);
+        self.selection_anchor_byte = clamp_char_boundary(&self.text, next_anchor);
+        self.reset_caret_blink();
         changed
     }
 
@@ -283,8 +579,13 @@ pub struct InputTable {
     last_pointer_pos: Vec2D,
     scroll_drag_started: bool,
 
+    /// Active slider box captured on `pointer_down` (`(box_node, pointer_id)`).
+    active_slider: Option<(NodeIdx, i32)>,
+
     /// Currently focused node (`TextInput` or focusable box).
     focused_node: Option<NodeIdx>,
+    /// `TextInput` nodes whose active composition was committed on focus loss.
+    blur_committed_text_inputs: Vec<(NodeIdx, TextInputId)>,
 }
 
 impl InputTable {
@@ -300,7 +601,9 @@ impl InputTable {
             pointer_down_pos: Vec2D::default(),
             last_pointer_pos: Vec2D::default(),
             scroll_drag_started: false,
+            active_slider: None,
             focused_node: None,
+            blur_committed_text_inputs: Vec::new(),
         }
     }
 
@@ -313,6 +616,41 @@ impl InputTable {
     pub fn clear_press(&mut self) {
         self.pressed_node = None;
         self.press_origin = None;
+        self.active_slider = None;
+    }
+
+    /// Drain any `TextInput` nodes whose active composition was committed when
+    /// focus moved away from them.
+    pub fn drain_blur_committed_text_inputs(
+        &mut self,
+    ) -> std::vec::Drain<'_, (NodeIdx, TextInputId)> {
+        self.blur_committed_text_inputs.drain(..)
+    }
+
+    /// Advance the focused `TextInput`'s caret blink timer by `dt`.
+    /// Returns `(owes_time, visibility_toggled)`.
+    pub fn advance_caret_blink(&mut self, tree: &TreeTable, dt: f32) -> (bool, bool) {
+        let Some(node) = self.focused_node else {
+            return (false, false);
+        };
+        if !tree.is_idx_alive(node) || tree.kind(node) != NodeKind::TextInput {
+            return (false, false);
+        }
+        let id = TextInputId(tree.payload(node));
+        let Some(ti) = self.text_input_mut(id) else {
+            return (false, false);
+        };
+        let (sel_lo, sel_hi) = ti.selection_byte_range();
+        if sel_lo != sel_hi {
+            return (false, false);
+        }
+        let was_visible = ti.caret_visible();
+        if dt.is_finite() && dt > 0.0 {
+            let full_cycle = 2.0 * TextInputEntry::CARET_BLINK_PERIOD_SECONDS;
+            ti.caret_blink_elapsed = (ti.caret_blink_elapsed + dt) % full_cycle;
+        }
+        let now_visible = ti.caret_visible();
+        (true, was_visible != now_visible)
     }
 
     #[inline]
@@ -354,6 +692,11 @@ impl InputTable {
                     multiline: true,
                     obscured: false,
                     select_all_on_focus: false,
+                    marked_range: None,
+                    pre_mark_text: None,
+                    pre_mark_selection: (0, 0),
+                    held_outside_text: None,
+                    caret_blink_elapsed: 0.0,
                     undo_stack: Vec::new(),
                     redo_stack: Vec::new(),
                 };
@@ -373,6 +716,11 @@ impl InputTable {
                 multiline: true,
                 obscured: false,
                 select_all_on_focus: false,
+                marked_range: None,
+                pre_mark_text: None,
+                pre_mark_selection: (0, 0),
+                held_outside_text: None,
+                caret_blink_elapsed: 0.0,
                 undo_stack: Vec::new(),
                 redo_stack: Vec::new(),
             });
@@ -400,6 +748,9 @@ impl InputTable {
         if self.press_origin == Some(node) {
             self.press_origin = None;
         }
+        if self.active_slider.is_some_and(|(n, _)| n == node) {
+            self.active_slider = None;
+        }
         if self.focused_node == Some(node) {
             self.focused_node = None;
         }
@@ -419,14 +770,11 @@ impl InputTable {
         }
         match (property, value) {
             (PROP_TEXT_INPUT_TEXT, BorrowedValue::Text(s)) => {
-                if entry.text != s {
-                    entry.text.clear();
-                    entry.text.push_str(s);
-                    entry.cursor_byte = entry.text.len();
-                    entry.selection_anchor_byte = entry.cursor_byte;
-                    true
-                } else {
+                if entry.marked_range.is_some() {
+                    entry.held_outside_text = Some(s.to_owned());
                     false
+                } else {
+                    entry.apply_outside_text(s)
                 }
             }
             (PROP_TEXT_INPUT_MAX_CHARS, BorrowedValue::Unsigned(v)) => {
@@ -443,6 +791,21 @@ impl InputTable {
             }
             (PROP_TEXT_INPUT_MULTILINE, BorrowedValue::Bool(b)) => {
                 entry.multiline = b;
+                if !b {
+                    if entry.text.contains('\n') || entry.text.contains('\r') {
+                        entry.text = normalize_text_for_field(&entry.text, false);
+                        entry.marked_range = None;
+                        entry.pre_mark_text = None;
+                        entry.held_outside_text = None;
+                        entry.cursor_byte = clamp_char_boundary(&entry.text, entry.cursor_byte);
+                        entry.selection_anchor_byte =
+                            clamp_char_boundary(&entry.text, entry.selection_anchor_byte);
+                    } else if let Some(prev) = entry.pre_mark_text.as_mut()
+                        && (prev.contains('\n') || prev.contains('\r'))
+                    {
+                        *prev = normalize_text_for_field(prev, false);
+                    }
+                }
                 true
             }
             (PROP_TEXT_INPUT_OBSCURED, BorrowedValue::Bool(b)) => {
@@ -458,6 +821,8 @@ impl InputTable {
     }
 
     /// Set keyboard focus to `node` (or clear with `None`).
+    /// If focus leaves a composing `TextInput`, commits its active composition
+    /// cleanly and records it in `blur_committed_text_inputs`.
     pub fn set_focus(&mut self, tree: &TreeTable, node: Option<NodeIdx>) -> Option<NodeIdx> {
         let valid = node.filter(|&n| {
             tree.is_idx_alive(n)
@@ -467,13 +832,29 @@ impl InputTable {
                 )
                 && tree.node_is_css_visible(n)
         });
+        let prev = self.focused_node;
+        if let Some(prev_node) = prev
+            && prev != valid
+            && tree.is_idx_alive(prev_node)
+            && tree.kind(prev_node) == NodeKind::TextInput
+        {
+            let prev_id = TextInputId(tree.payload(prev_node));
+            let committed = self
+                .text_input_mut(prev_id)
+                .is_some_and(|ti| ti.commit_marked_text());
+            if committed {
+                self.blur_committed_text_inputs.push((prev_node, prev_id));
+            }
+        }
         self.focused_node = valid;
         if let Some(n) = valid
             && tree.kind(n) == NodeKind::TextInput
             && let Some(ti) = self.text_input_mut(TextInputId(tree.payload(n)))
-            && ti.select_all_on_focus
         {
-            ti.select_all();
+            ti.reset_caret_blink();
+            if ti.select_all_on_focus {
+                ti.select_all();
+            }
         }
         self.focused_node
     }
@@ -488,8 +869,7 @@ impl InputTable {
         let mut focusables = Vec::new();
         collect_focusables(tree, semantics, NodeIdx::ROOT, &mut focusables);
         if focusables.is_empty() {
-            self.focused_node = None;
-            return None;
+            return self.set_focus(tree, None);
         }
         let next = match self
             .focused_node
@@ -562,7 +942,7 @@ impl InputTable {
         out
     }
 
-    /// Handle pointer down at `(x, y)`.
+    /// Handle pointer down at `(x, y)` (default pointer ID `0`).
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_down(
         &mut self,
@@ -574,6 +954,23 @@ impl InputTable {
         scrolls: &mut ScrollTable,
         x: f32,
         y: f32,
+    ) -> PointerOutcome {
+        self.pointer_down_with_id(tree, transforms, layout, texts, semantics, scrolls, x, y, 0)
+    }
+
+    /// Handle pointer down at `(x, y)` for `pointer_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_down_with_id(
+        &mut self,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        texts: &TextTable,
+        semantics: &SemanticsTable,
+        scrolls: &mut ScrollTable,
+        x: f32,
+        y: f32,
+        pointer_id: i32,
     ) -> PointerOutcome {
         let pos = Vec2D::new(x, y);
         self.pointer_down_pos = pos;
@@ -587,6 +984,32 @@ impl InputTable {
         let pressable = hit
             .and_then(|n| find_ancestor_with_flag(tree, n, NodeFlags::PRESSABLE))
             .filter(|&p| !semantics.nearest_disabled(tree, p));
+
+        // Slider track (`pressable == 2`): capture pointer exclusively so parent
+        // scroll regions cannot hijack horizontal drags, and emit initial value.
+        if let Some(slider) = pressable
+            .filter(|&p| tree.kind(p).is_layout_box() && layout.is_slider(BoxId(tree.payload(p))))
+        {
+            self.active_slider = Some((slider, pointer_id));
+            self.press_origin = None;
+            self.pressed_node = Some(slider);
+            let value = slider_normalized_value(tree, transforms, layout, slider, pos);
+            return PointerOutcome {
+                hit,
+                pressed_node: Some(slider),
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                drag_active: None,
+                swipe: None,
+                slide: Some((slider, value)),
+            };
+        }
+
+        if self.active_slider.is_some_and(|(_, id)| id == pointer_id) {
+            self.active_slider = None;
+        }
         self.press_origin = pressable;
         self.pressed_node = pressable;
 
@@ -657,10 +1080,11 @@ impl InputTable {
             scroll_active: self.active_scroll,
             drag_active: self.active_drag,
             swipe: None,
+            slide: None,
         }
     }
 
-    /// Handle pointer move at `(x, y)` with frame step `dt` (for scroll velocity).
+    /// Handle pointer move at `(x, y)` with frame step `dt` (default pointer ID `0`).
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_move(
         &mut self,
@@ -673,7 +1097,49 @@ impl InputTable {
         y: f32,
         dt: f32,
     ) -> PointerOutcome {
+        self.pointer_move_with_id(tree, transforms, layout, texts, scrolls, x, y, dt, 0)
+    }
+
+    /// Handle pointer move at `(x, y)` with frame step `dt` for `pointer_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_move_with_id(
+        &mut self,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        texts: &TextTable,
+        scrolls: &mut ScrollTable,
+        x: f32,
+        y: f32,
+        dt: f32,
+        pointer_id: i32,
+    ) -> PointerOutcome {
         let pos = Vec2D::new(x, y);
+        if let Some((slider, cap_id)) = self.active_slider
+            && cap_id == pointer_id
+        {
+            if tree.is_idx_alive(slider)
+                && tree.kind(slider).is_layout_box()
+                && layout.is_slider(BoxId(tree.payload(slider)))
+            {
+                self.last_pointer_pos = pos;
+                self.pressed_node = Some(slider);
+                let value = slider_normalized_value(tree, transforms, layout, slider, pos);
+                return PointerOutcome {
+                    hit: Some(slider),
+                    pressed_node: Some(slider),
+                    clicked_node: None,
+                    focused_node: self.focused_node,
+                    tapped_text_input: None,
+                    scroll_active: None,
+                    drag_active: None,
+                    swipe: None,
+                    slide: Some((slider, value)),
+                };
+            }
+            self.active_slider = None;
+            self.pressed_node = None;
+        }
         let dx = pos.x - self.last_pointer_pos.x;
         let dy = pos.y - self.last_pointer_pos.y;
         self.last_pointer_pos = pos;
@@ -826,11 +1292,11 @@ impl InputTable {
                 .flatten(),
             drag_active: self.active_drag,
             swipe: None,
+            slide: None,
         }
     }
 
-    /// Handle pointer up at `(x, y)`. Emits `clicked_node` if released over the pressed origin,
-    /// triggers snap-to-child on snapped scroll containers, and emits `swipe` for armed 64pt `DragSource`s.
+    /// Handle pointer up at `(x, y)` (default pointer ID `0`).
     #[allow(clippy::too_many_arguments)]
     pub fn pointer_up(
         &mut self,
@@ -842,6 +1308,53 @@ impl InputTable {
         x: f32,
         y: f32,
     ) -> PointerOutcome {
+        self.pointer_up_with_id(tree, transforms, layout, texts, scrolls, x, y, 0)
+    }
+
+    /// Handle pointer up at `(x, y)` for `pointer_id`. Emits `slide` when releasing a
+    /// captured slider, `clicked_node` if released over a pressed origin, triggers
+    /// snap-to-child on snapped scroll containers, and emits `swipe` for armed 64pt `DragSource`s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pointer_up_with_id(
+        &mut self,
+        tree: &TreeTable,
+        transforms: &TransformTable,
+        layout: &LayoutTable,
+        texts: &TextTable,
+        scrolls: &mut ScrollTable,
+        x: f32,
+        y: f32,
+        pointer_id: i32,
+    ) -> PointerOutcome {
+        if let Some((slider, cap_id)) = self.active_slider
+            && cap_id == pointer_id
+        {
+            self.active_slider = None;
+            self.pressed_node = None;
+            self.press_origin = None;
+            self.scroll_drag_started = false;
+            let slide = (tree.is_idx_alive(slider)
+                && tree.kind(slider).is_layout_box()
+                && layout.is_slider(BoxId(tree.payload(slider))))
+            .then(|| {
+                (
+                    slider,
+                    slider_normalized_value(tree, transforms, layout, slider, Vec2D::new(x, y)),
+                )
+            });
+            return PointerOutcome {
+                hit: slide.map(|(n, _)| n),
+                pressed_node: None,
+                clicked_node: None,
+                focused_node: self.focused_node,
+                tapped_text_input: None,
+                scroll_active: None,
+                drag_active: None,
+                swipe: None,
+                slide,
+            };
+        }
+
         let hit = Self::hit_test(tree, transforms, layout, texts, x, y);
         let clicked = self.press_origin.filter(|&origin| {
             !self.scroll_drag_started
@@ -887,11 +1400,33 @@ impl InputTable {
             scroll_active: None,
             drag_active: None,
             swipe,
+            slide: None,
         }
     }
 
     /// Cancel any active pointer gesture without firing click or swipe.
     pub fn pointer_cancel(&mut self, scrolls: &mut ScrollTable) -> PointerOutcome {
+        self.pointer_cancel_with_id(scrolls, None)
+    }
+
+    /// Cancel active pointer gesture (for `pointer_id`, or unconditionally when `None`).
+    pub fn pointer_cancel_with_id(
+        &mut self,
+        scrolls: &mut ScrollTable,
+        pointer_id: Option<i32>,
+    ) -> PointerOutcome {
+        if let Some(pid) = pointer_id {
+            if self.active_slider.is_some_and(|(_, cap)| cap == pid) {
+                self.active_slider = None;
+                self.pressed_node = None;
+                return PointerOutcome {
+                    focused_node: self.focused_node,
+                    ..PointerOutcome::default()
+                };
+            }
+        } else {
+            self.active_slider = None;
+        }
         for &sid in &self.scroll_chain {
             if let Some(s) = scrolls.scroll_mut(sid) {
                 s.active_drag = false;
@@ -1269,4 +1804,86 @@ fn next_char_boundary(s: &str, mut byte_idx: usize) -> usize {
         byte_idx += 1;
     }
     byte_idx
+}
+
+#[inline]
+fn slider_normalized_value(
+    tree: &TreeTable,
+    transforms: &TransformTable,
+    layout: &LayoutTable,
+    slider_node: NodeIdx,
+    world_pos: Vec2D,
+) -> f32 {
+    let Some(local) = world_to_local(transforms.world(slider_node), world_pos) else {
+        return 0.0;
+    };
+    let box_id = BoxId(tree.payload(slider_node));
+    let content = layout.solved_content_rect(box_id);
+    if !content.width.is_finite() || content.width <= 0.0 {
+        return 0.0;
+    }
+    ((local.x - content.x) / content.width).clamp(0.0, 1.0)
+}
+
+/// Normalize text for single-line fields (`\r\n`, `\n`, `\r` -> single `' '`).
+pub(crate) fn normalize_text_for_field(s: &str, multiline: bool) -> String {
+    if multiline {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else if c == '\n' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Clamp `byte_idx` down to the nearest valid UTF-8 character boundary `<= s.len()`.
+#[inline]
+pub(crate) fn clamp_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut b = byte_idx.min(s.len());
+    while b > 0 && !s.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
+/// Convert a UTF-16 code-unit offset to a valid UTF-8 byte offset in `s`,
+/// snapping mid-surrogate offsets down to the start of the scalar value.
+pub(crate) fn utf16_to_byte_floor(s: &str, utf16_offset: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        let next_u16 = u16_pos + ch.len_utf16();
+        if utf16_offset < next_u16 {
+            return byte_idx;
+        }
+        u16_pos = next_u16;
+    }
+    s.len()
+}
+
+/// Convert a UTF-16 code-unit offset to a valid UTF-8 byte offset in `s`,
+/// snapping mid-surrogate offsets up to the end of the scalar value.
+pub(crate) fn utf16_to_byte_ceil(s: &str, utf16_offset: usize) -> usize {
+    let mut u16_pos = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if utf16_offset <= u16_pos {
+            return byte_idx;
+        }
+        let next_u16 = u16_pos + ch.len_utf16();
+        if utf16_offset <= next_u16 {
+            return byte_idx + ch.len_utf8();
+        }
+        u16_pos = next_u16;
+    }
+    s.len()
 }

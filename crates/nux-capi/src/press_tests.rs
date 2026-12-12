@@ -52,6 +52,7 @@ fn tap_step(played: &Played, x: f32, y: f32) -> (Vec<NuxPlayerPress>, NuxPlayerS
         path_len: usize::MAX,
         row_keys: ptr::null(),
         row_key_count: usize::MAX,
+        value: f32::NAN,
     };
     unsafe {
         let mut info = NuxPlayerStepInfo::default();
@@ -244,6 +245,7 @@ fn a_pressable_field_on_a_static_page_takes_focus_inputs_and_reports_change_and_
                 path_len: 0,
                 row_keys: ptr::null(),
                 row_key_count: 0,
+                value: 0.0,
             };
             assert_eq!(
                 nux_player_step_result_press(result.0, index, &mut press),
@@ -507,6 +509,7 @@ fn a_keyed_list_row_press_reports_path_and_row_keys_through_capi() {
             path_len: 0,
             row_keys: ptr::null(),
             row_key_count: 0,
+            value: 0.0,
         };
         assert_eq!(
             nux_player_step_result_press(res.0, 0, &mut press),

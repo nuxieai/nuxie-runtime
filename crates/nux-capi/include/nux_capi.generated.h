@@ -121,12 +121,14 @@
 
 #define NUX_PLAYER_PRESS_CHANGE 1
 
+#define NUX_PLAYER_PRESS_SLIDE 4
+
 #define NUX_PLAYER_PRESS_SUBMIT 2
 
 /**
  * Press kinds, in `NuxPlayerPress::kind`: a press that ended as a tap (or
- * a screen reader's tap), a pressable field's edit, and Return in a
- * pressable single-line field.
+ * a screen reader's tap), a pressable field's edit, Return in a pressable
+ * single-line field, and a slider track drag/tap.
  */
 #define NUX_PLAYER_PRESS_TAP 0
 
@@ -142,6 +144,8 @@
 
 #define NUX_PLAYER_STEP_MAX_TEXT_BYTES_TOTAL ((4 * 1024) * 1024)
 
+#define NUX_PLAYER_STEP_MAX_TEXT_EDITS (4 * 1024)
+
 #define NUX_PLAYER_SWIPE_DIRECTION_DOWN 2
 
 #define NUX_PLAYER_SWIPE_DIRECTION_LEFT 1
@@ -153,6 +157,23 @@
 #define NUX_PLAYER_SWIPE_DIRECTION_RIGHT 0
 
 #define NUX_PLAYER_SWIPE_DIRECTION_UP 3
+
+#define NUX_PLAYER_TEXT_EDIT_BLUR 2
+
+#define NUX_PLAYER_TEXT_EDIT_CANCEL 7
+
+#define NUX_PLAYER_TEXT_EDIT_COMMIT 6
+
+/**
+ * Targeted UTF-16 text-input edit kinds for `NuxPlayerTextEdit::kind`.
+ */
+#define NUX_PLAYER_TEXT_EDIT_FOCUS 1
+
+#define NUX_PLAYER_TEXT_EDIT_MARK 5
+
+#define NUX_PLAYER_TEXT_EDIT_REPLACE 4
+
+#define NUX_PLAYER_TEXT_EDIT_SELECT 3
 
 /**
  * The command buffer header's size in bytes.
@@ -1668,11 +1689,45 @@ typedef struct NuxPlayerFocusInput {
 } NuxPlayerFocusInput;
 
 /**
+ * One targeted UTF-16 text-input edit submitted in `NuxPlayerStep::text_edits`.
+ * Initialize `struct_size` to `sizeof(NuxPlayerTextEdit)` and
+ * `target.struct_size` to `sizeof(NuxSceneObject)`.
+ */
+typedef struct NuxPlayerTextEdit {
+  uint32_t struct_size;
+  struct NuxSceneObject target;
+  /**
+   * One of the `NUX_PLAYER_TEXT_EDIT_*` constants.
+   */
+  uint32_t kind;
+  /**
+   * UTF-16 start offset for `REPLACE`.
+   */
+  uint32_t range_start;
+  /**
+   * UTF-16 end offset for `REPLACE`.
+   */
+  uint32_t range_end;
+  /**
+   * UTF-16 selection start for `SELECT` (field-relative) or `MARK` (marked-text-relative).
+   */
+  uint32_t sel_start;
+  /**
+   * UTF-16 selection end for `SELECT` (field-relative) or `MARK` (marked-text-relative).
+   */
+  uint32_t sel_end;
+  /**
+   * Borrowed UTF-8 text for `REPLACE` and `MARK`.
+   */
+  struct NuxStringView text;
+} NuxPlayerTextEdit;
+
+/**
  * One atomic, product-neutral player operation. Input and pointer arrays use
  * ABI-v3 fixed element strides; future element layouts require a new entry
  * point rather than appending fields and silently changing array stride.
  * Named inputs run first, then pointers, then focus inputs in array order,
- * then advance. Focus listener events and value changes return in this step.
+ * then text edits in array order, then advance.
  */
 typedef struct NuxPlayerStep {
   uint32_t struct_size;
@@ -1687,6 +1742,8 @@ typedef struct NuxPlayerStep {
   uint64_t correlation_id;
   const struct NuxPlayerFocusInput *focus_inputs;
   size_t focus_input_count;
+  const struct NuxPlayerTextEdit *text_edits;
+  size_t text_edit_count;
 } NuxPlayerStep;
 
 /**
@@ -1808,8 +1865,10 @@ typedef struct NuxSceneCommandObject {
  * player's artboard to the instance holding `object` (NULL and 0 for the
  * player's own artboard), matching `NuxSceneObject` and
  * `NuxPlayerDriverReport`. Both arrays and each row key's bytes borrow the
- * owning step result and remain valid until it is freed. Fields may be
- * appended; initialize `struct_size` to `sizeof(NuxPlayerPress)`.
+ * owning step result and remain valid until it is freed. `value` holds the
+ * normalized slider position in `[0, 1]` for `NUX_PLAYER_PRESS_SLIDE` (and
+ * `0.0` for other kinds). Fields may be appended; initialize `struct_size`
+ * to `sizeof(NuxPlayerPress)`.
  */
 typedef struct NuxPlayerPress {
   uint32_t struct_size;
@@ -1824,6 +1883,7 @@ typedef struct NuxPlayerPress {
   size_t path_len;
   const struct NuxSceneRowKey *row_keys;
   size_t row_key_count;
+  float value;
 } NuxPlayerPress;
 
 /**
@@ -1999,6 +2059,23 @@ typedef struct NuxTextFieldLook {
 } NuxTextFieldLook;
 
 /**
+ * World-space rectangle for a `TextInput` caret or selection run, read from a step.
+ * `writing_direction` is 0 for left-to-right and 1 for right-to-left.
+ * `contains_start` and `contains_end` are canonical 0/1 flags.
+ * Initialize `struct_size` to `sizeof(NuxTextInputRect)`.
+ */
+typedef struct NuxTextInputRect {
+  uint32_t struct_size;
+  float min_x;
+  float min_y;
+  float max_x;
+  float max_y;
+  uint32_t writing_direction;
+  uint32_t contains_start;
+  uint32_t contains_end;
+} NuxTextInputRect;
+
+/**
  * Native TextInput geometry for an exact presented semantic occurrence.
  * The transform maps input-local coordinates into the root artboard, including
  * nested placement. Bounds describe shaped text, NOT the field container;
@@ -2033,6 +2110,24 @@ typedef struct NuxTextInputGeometry {
   float layout_ancestor_max_x;
   float layout_ancestor_max_y;
 } NuxTextInputGeometry;
+
+/**
+ * Step-named UTF-16 editing and composition state for one `TextInput`.
+ * Canonical 0/1 flags for `focused`, `obscured`, and `has_marked`.
+ * Initialize `struct_size` to `sizeof(NuxTextInputState)`.
+ */
+typedef struct NuxTextInputState {
+  uint32_t struct_size;
+  uint64_t render_revision;
+  uint32_t focused;
+  uint32_t obscured;
+  uint32_t utf16_length;
+  uint32_t selection_start;
+  uint32_t selection_end;
+  uint32_t has_marked;
+  uint32_t marked_start;
+  uint32_t marked_end;
+} NuxTextInputState;
 
 /**
  * Copied geometry; never contains text, glyphs, or pointers into the scene.
@@ -3706,6 +3801,20 @@ NuxStatus nux_player_island_frames(const struct NuxPlayer *player,
                                    size_t *out_clip_total);
 
 /**
+ * Set or clear a host-reported intrinsic natural size (`width`, `height`) in
+ * points for a `LayoutBox` island. When `has_size` is `1`, `width` and
+ * `height` must be finite and non-negative; when `has_size` is `0`, any
+ * previously set natural size is cleared and `width`/`height` are ignored.
+ * Layout settles on the next `nux_player_step`. A changed natural size
+ * invalidates the rendered frame.
+ */
+NuxStatus nux_player_island_natural_size_set(struct NuxPlayer *player,
+                                             const struct NuxSceneObject *object,
+                                             uint32_t has_size,
+                                             float width,
+                                             float height);
+
+/**
  * Read the laid-out root width and height in points into a caller-sized struct.
  * After changing the layout size, step by zero before reading the settled size.
  */
@@ -4217,6 +4326,16 @@ NuxStatus nux_player_text_fields(const struct NuxPlayer *player,
                                  struct NuxTextFieldLook *out);
 
 /**
+ * Read the world-space caret rectangle at `utf16_offset` inside `object` from
+ * the state named by `step`. Stale or foreign steps return `HANDLE_MISMATCH`.
+ */
+NuxStatus nux_player_text_input_caret_rect(const struct NuxPlayer *player,
+                                           const struct NuxPlayerStepResult *step,
+                                           const struct NuxSceneObject *object,
+                                           uint32_t utf16_offset,
+                                           struct NuxTextInputRect *out);
+
+/**
  * Synchronize a native editor's content displacement with the input's existing
  * ScrollConstraint. Positive offsets move content left/up, in artboard-local
  * content units (not device pixels). The field viewport remains fixed.
@@ -4242,6 +4361,41 @@ NuxStatus nux_player_text_input_geometry(const struct NuxPlayer *player,
                                          uint32_t node_id,
                                          struct NuxStringView name,
                                          struct NuxTextInputGeometry *out_geometry);
+
+/**
+ * Hit-test a world-space point `(x, y)` inside `object` from the state named by
+ * `step`, writing the closest UTF-16 code-unit offset into `*out_utf16_offset`.
+ */
+NuxStatus nux_player_text_input_offset_at(const struct NuxPlayer *player,
+                                          const struct NuxPlayerStepResult *step,
+                                          const struct NuxSceneObject *object,
+                                          float x,
+                                          float y,
+                                          uint32_t *out_utf16_offset);
+
+/**
+ * Read world-space selection rectangles for UTF-16 range `[start_utf16, end_utf16)`
+ * inside `object` from the state named by `step`. `*out_total` is always written;
+ * pass NULL `out` with `capacity == 0` to query the count. When `*out_total > capacity`,
+ * returns `OK` without writing into `out`.
+ */
+NuxStatus nux_player_text_input_selection_rects(const struct NuxPlayer *player,
+                                                const struct NuxPlayerStepResult *step,
+                                                const struct NuxSceneObject *object,
+                                                uint32_t start_utf16,
+                                                uint32_t end_utf16,
+                                                struct NuxTextInputRect *out,
+                                                size_t capacity,
+                                                size_t *out_total);
+
+/**
+ * Read UTF-16 editing and composition state for `object` from the state named
+ * by `step`. Stale or foreign steps return `HANDLE_MISMATCH`.
+ */
+NuxStatus nux_player_text_input_state(const struct NuxPlayer *player,
+                                      const struct NuxPlayerStepResult *step,
+                                      const struct NuxSceneObject *object,
+                                      struct NuxTextInputState *out);
 
 /**
  * Read a root text run's settled geometry from the state named by `step`.

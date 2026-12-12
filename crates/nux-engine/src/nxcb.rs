@@ -1057,15 +1057,121 @@ pub struct CommandIter<'a> {
     index: usize,
 }
 
+/// Fast-path record decoder for a buffer already proven valid by
+/// [`CommandStream::validate`]. Skips redundant framing/padding/error-path
+/// checks while remaining 100% safe Rust.
+#[inline]
+fn read_record_validated<'a>(bytes: &'a [u8], at: &mut usize) -> Option<CommandRecord<'a>> {
+    #[inline(always)]
+    fn u16_at(b: &[u8], off: usize) -> Option<u16> {
+        let s: [u8; 2] = b.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(s))
+    }
+    #[inline(always)]
+    fn u32_at(b: &[u8], off: usize) -> Option<u32> {
+        let s: [u8; 4] = b.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(s))
+    }
+    #[inline(always)]
+    fn u64_at(b: &[u8], off: usize) -> Option<u64> {
+        let s: [u8; 8] = b.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(s))
+    }
+    #[inline(always)]
+    fn opt_ref_at(b: &[u8], off: usize) -> Option<Option<ObjectRef>> {
+        let kind = u32_at(b, off)?;
+        let val = u64_at(b, off + 4)?;
+        Some(match kind {
+            REFERENCE_NONE => None,
+            REFERENCE_LOADED => Some(ObjectRef::Loaded(val as u32)),
+            REFERENCE_ID => Some(ObjectRef::Id(val)),
+            _ => return None,
+        })
+    }
+    #[inline(always)]
+    fn req_ref_at(b: &[u8], off: usize) -> Option<ObjectRef> {
+        opt_ref_at(b, off)?
+    }
+
+    let start = *at;
+    let tag = u16_at(bytes, start)?;
+    let size = u32_at(bytes, start + 4)? as usize;
+    let record_end = start.checked_add(size)?;
+
+    let cmd = match tag {
+        TAG_CREATE => {
+            let id = u64_at(bytes, start + 8)?;
+            let kind = u16_at(bytes, start + 16)?;
+            let parent = opt_ref_at(bytes, start + 20)?;
+            let after = opt_ref_at(bytes, start + 32)?;
+            CommandRecord::Create {
+                id,
+                kind,
+                parent,
+                after,
+            }
+        }
+        TAG_SET => {
+            let object = req_ref_at(bytes, start + 8)?;
+            let property = u16_at(bytes, start + 20)?;
+            let val_kind = *bytes.get(start + 22)?;
+            let voff = start + SET_PREFIX_LEN;
+            let value = match val_kind {
+                VALUE_NUMBER => BorrowedValue::Number(f32::from_bits(u32_at(bytes, voff)?)),
+                VALUE_UNSIGNED => BorrowedValue::Unsigned(u32_at(bytes, voff)?),
+                VALUE_BOOL => BorrowedValue::Bool(u32_at(bytes, voff)? != 0),
+                VALUE_COLOR => BorrowedValue::Color(u32_at(bytes, voff)?),
+                VALUE_ID => BorrowedValue::Id(req_ref_at(bytes, voff)?),
+                VALUE_BYTES => {
+                    let count = u32_at(bytes, voff)? as usize;
+                    BorrowedValue::Bytes(bytes.get(voff + 4..voff + 4 + count)?)
+                }
+                VALUE_TEXT => {
+                    let count = u32_at(bytes, voff)? as usize;
+                    let raw = bytes.get(voff + 4..voff + 4 + count)?;
+                    BorrowedValue::Text(std::str::from_utf8(raw).ok()?)
+                }
+                VALUE_ASSET => {
+                    let count = u32_at(bytes, voff)? as usize;
+                    let raw = bytes.get(voff + 4..voff + 4 + count)?;
+                    BorrowedValue::Asset(std::str::from_utf8(raw).ok()?)
+                }
+                _ => return None,
+            };
+            CommandRecord::Set {
+                object,
+                property,
+                value,
+            }
+        }
+        TAG_MOVE => {
+            let id = req_ref_at(bytes, start + 8)?;
+            let parent = req_ref_at(bytes, start + 20)?;
+            let after = opt_ref_at(bytes, start + 32)?;
+            CommandRecord::Move { id, parent, after }
+        }
+        _ => {
+            // Less frequent records reuse the canonical decoder directly.
+            let mut cursor = start;
+            let rec = read_record(bytes, &mut cursor, 0).ok()?;
+            *at = cursor;
+            return Some(rec);
+        }
+    };
+    *at = record_end;
+    Some(cmd)
+}
+
 impl<'a> Iterator for CommandIter<'a> {
     type Item = (usize, CommandRecord<'a>);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.at >= self.bytes.len() {
             return None;
         }
         let idx = self.index;
-        let record = read_record(self.bytes, &mut self.at, idx).ok()?;
+        let record = read_record_validated(self.bytes, &mut self.at)?;
         self.index = self.index.saturating_add(1);
         Some((idx, record))
     }

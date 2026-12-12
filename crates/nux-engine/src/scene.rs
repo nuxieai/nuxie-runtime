@@ -3,7 +3,7 @@
 //!
 //! Disjoint struct fields replace per-object `RefCell` / `BorrowScope` entirely.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nux_kernels::css_layout::{keys as css_keys, style::CssRole};
@@ -14,9 +14,9 @@ use nuxie_render_api::{Factory, FillRule, RenderImage, Renderer, StrokeCap, Stro
 use crate::draw_order::{DrawOrder, DrawStats};
 use crate::flight::{FlightTable, ResolvedSurfaceFlight, TYPE_LIVE_FLIGHT, WorldRect};
 use crate::id::{
-    BoneId, BoxId, CommandId, ConstraintId, DragId, ImageId, NodeId, NodeIdx, ObjectRef, PaintId,
-    PathId, ScriptId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId, TendonId, TextId,
-    TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
+    BoneId, BoxId, CommandId, ConstraintId, DragId, FastMap, FastSet, ImageId, NodeId, NodeIdx,
+    ObjectRef, PaintId, PathId, ScriptId, ScrollId, SemanticId, ShapeId, SkinId, StackingCtxId,
+    TendonId, TextId, TextInputId, TextRunId, TextStyleId, VertexId, VideoId,
 };
 use crate::input::{InputTable, PointerOutcome};
 use crate::layout::{LayoutRect, LayoutSolveStats, LayoutTable};
@@ -288,8 +288,7 @@ const REFUSED_KINDS: &[(&str, &str)] = &[
 const REFUSED_FAMILIES: &[(&str, &str)] =
     &[("ViewModel", "data binding belongs to legacy view models")];
 
-fn refused_kind(kind: u16) -> Option<&'static str> {
-    let def = nuxie_schema::definition_by_type_key(kind)?;
+fn refused_kind_for_def(def: &nuxie_schema::Definition) -> Option<&'static str> {
     REFUSED_KINDS
         .iter()
         .find(|(name, _)| def.is_a(name))
@@ -301,15 +300,97 @@ fn refused_kind(kind: u16) -> Option<&'static str> {
         .map(|(_, reason)| *reason)
 }
 
-fn is_component_kind(kind: u16) -> bool {
-    nuxie_schema::definition_by_type_key(kind).is_some_and(|def| def.is_a("Component"))
+/// Fast-path classification + validation for `CommandRecord::Create`.
+///
+/// Known non-refused `Component` (plus `ScriptedTransition` / `ScriptedInterpolator`)
+/// type keys resolve in O(1) without walking `nuxie_schema` ancestor lists; every
+/// other key falls back to a single `definition_by_type_key` lookup.
+fn classify_create_kind(kind: u16) -> Result<NodeKind, BatchProblem> {
+    match kind {
+        2 => return Ok(NodeKind::Node),
+        3 => return Ok(NodeKind::Shape),
+        4 | 7 | 8 | 16 | 51 | 52 => return Ok(NodeKind::Path),
+        5 | 6 | 34 | 35 => return Ok(NodeKind::PathVertex),
+        17 | 22 => return Ok(NodeKind::Gradient),
+        18 => return Ok(NodeKind::PaintColor),
+        19 => return Ok(NodeKind::GradientStop),
+        20 | 24 => return Ok(NodeKind::Paint),
+        40 | 41 => return Ok(NodeKind::Bone),
+        42 => return Ok(NodeKind::Clip),
+        43 => return Ok(NodeKind::Skin),
+        44 => return Ok(NodeKind::Tendon),
+        45 | 46 => return Ok(NodeKind::Weight),
+        47 => return Ok(NodeKind::TrimPath),
+        81 | 83 => return Ok(NodeKind::Constraint),
+        100 => return Ok(NodeKind::Image),
+        134 => return Ok(NodeKind::Text),
+        135 => return Ok(NodeKind::TextRun),
+        144 => return Ok(NodeKind::TextStyleAxis),
+        158 => return Ok(NodeKind::TextModifierRange),
+        159 => return Ok(NodeKind::TextModifierGroup),
+        164 => return Ok(NodeKind::TextStyleFeature),
+        409 => return Ok(NodeKind::Box),
+        420 => return Ok(NodeKind::LayoutStyle),
+        506 => return Ok(NodeKind::DashPath),
+        507 => return Ok(NodeKind::Dash),
+        520 | 60007 => return Ok(NodeKind::DraggableConstraint),
+        521 => return Ok(NodeKind::ScrollConstraint),
+        524 | 525 => return Ok(NodeKind::ScrollPhysics),
+        533 => return Ok(NodeKind::Feather),
+        569 => return Ok(NodeKind::TextInput),
+        571 => return Ok(NodeKind::TextInputCursor),
+        572 => return Ok(NodeKind::TextInputText),
+        573 => return Ok(NodeKind::TextStyle),
+        574 => return Ok(NodeKind::TextInputSelection),
+        603 => return Ok(NodeKind::ScriptedDrawable),
+        611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 => return Ok(NodeKind::ScriptInput),
+        637 => return Ok(NodeKind::ScriptedLayout),
+        640 => return Ok(NodeKind::ScriptedPathEffect),
+        647 => return Ok(NodeKind::ScriptedTransition),
+        653 => return Ok(NodeKind::FocusData),
+        668 => return Ok(NodeKind::SemanticData),
+        972 => return Ok(NodeKind::ScriptedInterpolator),
+        1039 => return Ok(NodeKind::ComponentOrigin),
+        1066 => return Ok(NodeKind::LayoutParticipant),
+        60001 => return Ok(NodeKind::Video),
+        60002 => return Ok(NodeKind::TextDecoration),
+        60005 => return Ok(NodeKind::PropertyTransition),
+        css_keys::LAYOUT_CSS_STYLE => return Ok(NodeKind::CssStyle),
+        css_keys::BOX_BORDER => return Ok(NodeKind::BoxBorder),
+        css_keys::BOX_GRADIENT => return Ok(NodeKind::BoxGradient),
+        css_keys::BOX_SHADOW => return Ok(NodeKind::BoxShadow),
+        61005 => return Ok(NodeKind::TextCssText),
+        62001 => return Ok(NodeKind::LiveStep),
+        62002 => return Ok(NodeKind::LiveStepUnit),
+        62003 => return Ok(NodeKind::LiveFlight),
+        _ => {}
+    }
+    let Some(node_kind) = NodeKind::from_schema_type_key(kind) else {
+        return Err(BatchProblem::UnknownKind(kind));
+    };
+    let Some(def) = nuxie_schema::definition_by_type_key(kind) else {
+        return Err(BatchProblem::UnknownKind(kind));
+    };
+    if let Some(reason) = refused_kind_for_def(def) {
+        return Err(BatchProblem::RefusedKind { kind, reason });
+    }
+    if !def.is_a("Component")
+        && !matches!(
+            node_kind,
+            NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
+        )
+    {
+        return Err(BatchProblem::NotAComponent(kind));
+    }
+    Ok(node_kind)
 }
 
-fn value_fits_property(kind: u16, property: u16, value: &BorrowedValue<'_>) -> bool {
-    let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(kind, property) else {
-        return false;
-    };
-    let is_id_prop = prop.declared_type == "Id" && nuxie_schema::is_id_property_key(property);
+#[inline]
+fn value_fits_prop(
+    prop: &nuxie_schema::Property,
+    property: u16,
+    value: &BorrowedValue<'_>,
+) -> bool {
     match value {
         BorrowedValue::Number(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Double),
         BorrowedValue::Unsigned(_) => matches!(
@@ -321,10 +402,63 @@ fn value_fits_property(kind: u16, property: u16, value: &BorrowedValue<'_>) -> b
         BorrowedValue::Text(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::String),
         BorrowedValue::Bytes(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Bytes),
         BorrowedValue::Id(_) => {
-            is_id_prop || matches!(prop.runtime_type, nuxie_schema::FieldKind::Uint)
+            (prop.declared_type == "Id" && nuxie_schema::is_id_property_key(property))
+                || matches!(prop.runtime_type, nuxie_schema::FieldKind::Uint)
         }
         BorrowedValue::Asset(_) => matches!(prop.runtime_type, nuxie_schema::FieldKind::Uint),
     }
+}
+
+/// Validate `(tk, property)` exists and `value` matches its schema field kind,
+/// with an O(1) fast path for `LayoutCssStyle` properties (`61000..=61113`).
+#[inline]
+fn validate_property_value(
+    tk: u16,
+    property: u16,
+    value: &BorrowedValue<'_>,
+) -> Result<(), BatchProblem> {
+    if tk == css_keys::LAYOUT_CSS_STYLE && property >= css_keys::FIRST_KEY {
+        if property == css_keys::FLIGHT_KEY {
+            return if matches!(
+                value,
+                BorrowedValue::Unsigned(_) | BorrowedValue::Id(_) | BorrowedValue::Asset(_)
+            ) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if property == css_keys::PRESS_BACKGROUND_COLOR {
+            return if matches!(value, BorrowedValue::Color(_)) {
+                Ok(())
+            } else {
+                Err(BatchProblem::ValueDoesNotFit { property })
+            };
+        }
+        if css_keys::owner(property) == Some((css_keys::LAYOUT_CSS_STYLE, css_keys::FIRST_KEY)) {
+            if let Some(field) = css_keys::field(property) {
+                let fits = match field {
+                    css_keys::Field::Enum { .. } => matches!(
+                        value,
+                        BorrowedValue::Unsigned(_) | BorrowedValue::Id(_) | BorrowedValue::Asset(_)
+                    ),
+                    css_keys::Field::Number { .. } => matches!(value, BorrowedValue::Number(_)),
+                };
+                return if fits {
+                    Ok(())
+                } else {
+                    Err(BatchProblem::ValueDoesNotFit { property })
+                };
+            }
+        }
+    }
+    let Some((_, prop)) = nuxie_schema::property_by_key_in_hierarchy(tk, property) else {
+        return Err(BatchProblem::PropertyNotOnKind { kind: tk, property });
+    };
+    if !value_fits_prop(prop, property, value) {
+        return Err(BatchProblem::ValueDoesNotFit { property });
+    }
+    Ok(())
 }
 
 /// One clip layer above an island box in root-artboard space.
@@ -443,20 +577,22 @@ pub struct Scene {
     pub rigs: RigTable,
     pub flights: FlightTable,
     pub draw_order: DrawOrder,
-    id_to_node: HashMap<CommandId, NodeId>,
+    id_to_node: FastMap<CommandId, NodeId>,
     id_mark: CommandId,
     revision: u64,
     presentation_tick: u64,
     reduce_motion: bool,
     next_internal_motion_id: CommandId,
     /// Optional manual follow-source overrides `(pos_x, travel_x, pos_y, travel_y)` keyed by source `NodeIdx`.
-    follow_sources: HashMap<NodeIdx, (f32, f32, f32, f32)>,
+    follow_sources: FastMap<NodeIdx, (f32, f32, f32, f32)>,
     /// Sparse component names (`Component.name`, key 4) keyed by `NodeIdx`.
-    node_names: HashMap<NodeIdx, String>,
+    node_names: FastMap<NodeIdx, String>,
     walk_scratch: Vec<(NodeIdx, bool, bool)>,
     retire_scratch: Vec<(NodeIdx, Option<CommandId>)>,
     motion_writes_scratch: Vec<PropertyWrite>,
     completed_exits_scratch: Vec<NodeIdx>,
+    newly_created_stamp: Vec<u32>,
+    newly_created_epoch: u32,
     pending_presses: Vec<PressReport>,
     pending_swipes: Vec<SwipeReport>,
     pending_focus_changed: bool,
@@ -566,18 +702,20 @@ impl Scene {
             rigs: RigTable::new(),
             flights: FlightTable::new(),
             draw_order: DrawOrder::new(),
-            id_to_node: HashMap::new(),
+            id_to_node: FastMap::default(),
             id_mark: 0,
             revision: 0,
             presentation_tick: 1,
             reduce_motion: false,
             next_internal_motion_id: 1u64 << 62,
-            follow_sources: HashMap::new(),
-            node_names: HashMap::new(),
+            follow_sources: FastMap::default(),
+            node_names: FastMap::default(),
             walk_scratch: Vec::new(),
             retire_scratch: Vec::new(),
             motion_writes_scratch: Vec::new(),
             completed_exits_scratch: Vec::new(),
+            newly_created_stamp: Vec::new(),
+            newly_created_epoch: 0,
             pending_presses: Vec::new(),
             pending_swipes: Vec::new(),
             pending_focus_changed: false,
@@ -896,7 +1034,26 @@ impl Scene {
     /// Attach a `LayoutCssStyle` to the root artboard and set a CSS property on it.
     pub fn set_root_css_property(&mut self, key: u16, value: BorrowedValue<'_>) -> bool {
         self.layout.attach_css_style(BoxId::ROOT);
-        self.layout.set_css_property(BoxId::ROOT, key, value)
+        let changed = self.layout.set_css_property(BoxId::ROOT, key, value);
+        if changed {
+            if matches!(key, css_keys::OVERFLOW_X | css_keys::OVERFLOW_Y)
+                && let Some(flags) = self.tree.flags.get_mut(NodeIdx::ROOT.as_usize())
+            {
+                flags.set(
+                    NodeFlags::CLIPS_OVERFLOW,
+                    self.layout.box_clips_overflow(BoxId::ROOT),
+                );
+            } else if key == css_keys::PRESS_BACKGROUND_COLOR
+                && let Some(flags) = self.tree.flags.get_mut(NodeIdx::ROOT.as_usize())
+            {
+                flags.set(
+                    NodeFlags::HAS_BOX_PAINT,
+                    !self.layout.box_paints(BoxId::ROOT).is_empty()
+                        || self.layout.press_bg_color(BoxId::ROOT).is_some(),
+                );
+            }
+        }
+        changed
     }
 
     /// Read the solved border-box layout rectangle for a live box (`Root` or `LayoutComponent`)
@@ -3009,8 +3166,8 @@ impl Scene {
     /// SoA tables in a second zero-alloc pass.
     pub fn apply_command_buffer(&mut self, bytes: &[u8]) -> Result<BatchReceipt, ApplyError> {
         let stream = CommandStream::validate(bytes)?;
-        self.validate_stream(&stream)?;
-        let receipt = self.apply_validated_stream(&stream);
+        let (create_count, box_count) = self.validate_stream(&stream)?;
+        let receipt = self.apply_validated_stream(&stream, create_count, box_count);
         self.scripts.instantiate_pending();
         self.videos.flush_script_video_commands();
         Ok(receipt)
@@ -3242,19 +3399,68 @@ impl Scene {
         }
     }
 
-    fn validate_stream(&self, stream: &CommandStream<'_>) -> Result<(), BatchError> {
+    fn validate_stream(&self, stream: &CommandStream<'_>) -> Result<(usize, usize), BatchError> {
         let mut batch_mark = self.id_mark;
-        // New objects created in this batch: CommandId -> (schema_type_key, NodeKind, parent_ref)
-        let mut batch_created: HashMap<CommandId, (u16, NodeKind, ObjectRef)> = HashMap::new();
-        // New motion definition parts created in this batch: CommandId -> (schema_type_key, MotionPart)
-        let mut batch_defs: HashMap<CommandId, (u16, MotionPart)> = HashMap::new();
+        // New objects created in this batch (strictly ascending CommandId):
+        // (id, schema_type_key, NodeKind, parent_ref)
+        let mut batch_created: Vec<(CommandId, u16, NodeKind, ObjectRef)> = Vec::new();
+        // New motion definition parts created in this batch (strictly ascending CommandId).
+        let mut batch_defs: Vec<(CommandId, u16, MotionPart)> = Vec::new();
         // Motions started in this batch (for validating Bind/Input/Fire/End in the same batch).
-        let mut batch_motions: HashSet<CommandId> = HashSet::new();
+        let mut batch_motions: FastSet<CommandId> = FastSet::default();
         // Existing nodes dropped by this batch (by root NodeIdx and original ObjectRef).
         let mut dropped_roots: Vec<(NodeIdx, ObjectRef)> = Vec::new();
-        let mut dropped_set: HashSet<NodeIdx> = HashSet::new();
+        let mut dropped_set: FastSet<NodeIdx> = FastSet::default();
         // Existing nodes moved by this batch (NodeIdx -> new_parent).
-        let mut moved_parents: HashMap<NodeIdx, ObjectRef> = HashMap::new();
+        let mut moved_parents: FastMap<NodeIdx, ObjectRef> = FastMap::default();
+        let mut box_count = 0usize;
+
+        #[inline]
+        fn lookup_created(
+            created: &[(CommandId, u16, NodeKind, ObjectRef)],
+            id: CommandId,
+        ) -> Option<(u16, NodeKind, ObjectRef)> {
+            let len = created.len();
+            if len == 0 {
+                return None;
+            }
+            // Fast path: Set/Create references most often target one of the most
+            // recently created objects in the batch.
+            let tail_start = len.saturating_sub(4);
+            for &(cid, tk, kind, parent) in created[tail_start..].iter().rev() {
+                if cid == id {
+                    return Some((tk, kind, parent));
+                }
+            }
+            if id > created[tail_start].0 {
+                return None;
+            }
+            created[..tail_start]
+                .binary_search_by_key(&id, |e| e.0)
+                .ok()
+                .map(|i| {
+                    let (_, tk, kind, parent) = created[i];
+                    (tk, kind, parent)
+                })
+        }
+
+        #[inline]
+        fn lookup_def(
+            defs: &[(CommandId, u16, MotionPart)],
+            id: CommandId,
+        ) -> Option<(u16, MotionPart)> {
+            if defs.is_empty() {
+                return None;
+            }
+            if let Some(&(cid, tk, part)) = defs.last()
+                && cid == id
+            {
+                return Some((tk, part));
+            }
+            defs.binary_search_by_key(&id, |e| e.0)
+                .ok()
+                .map(|i| (defs[i].1, defs[i].2))
+        }
 
         let is_dropped =
             |node: NodeIdx, dropped_roots: &[(NodeIdx, ObjectRef)]| -> Option<ObjectRef> {
@@ -3268,18 +3474,18 @@ impl Scene {
 
         let resolve_existing_or_new =
             |reference: ObjectRef,
-             batch_created: &HashMap<CommandId, (u16, NodeKind, ObjectRef)>,
+             batch_created: &[(CommandId, u16, NodeKind, ObjectRef)],
              dropped_roots: &[(NodeIdx, ObjectRef)]|
              -> Result<(Option<NodeIdx>, u16, NodeKind, bool), BatchProblem> {
                 match reference {
                     ObjectRef::Id(id) => {
-                        if let Some(&(tk, kind, _)) = batch_created.get(&id) {
+                        if let Some((tk, kind, _)) = lookup_created(batch_created, id) {
                             return Ok((None, tk, kind, true));
                         }
                         let Some(idx) = self.resolve_ref(reference) else {
                             return Err(BatchProblem::NoSuchObject(reference));
                         };
-                        if is_dropped(idx, dropped_roots).is_some() {
+                        if !dropped_roots.is_empty() && is_dropped(idx, dropped_roots).is_some() {
                             return Err(BatchProblem::BeingDropped(reference));
                         }
                         Ok((
@@ -3293,7 +3499,7 @@ impl Scene {
                         let Some(idx) = self.resolve_ref(reference) else {
                             return Err(BatchProblem::NoSuchObject(reference));
                         };
-                        if is_dropped(idx, dropped_roots).is_some() {
+                        if !dropped_roots.is_empty() && is_dropped(idx, dropped_roots).is_some() {
                             return Err(BatchProblem::BeingDropped(reference));
                         }
                         Ok((
@@ -3325,34 +3531,22 @@ impl Scene {
                         }));
                     }
                     // Motion definition part (`Create` with no parent or parented under a motion part).
-                    let parent_is_motion_def = match parent {
-                        None => true,
-                        Some(ObjectRef::Id(pid)) => {
-                            batch_defs.contains_key(&pid) || self.motions.is_definition_id(pid)
+                    if let Some(part) = MotionPart::from_type_key(kind) {
+                        let parent_is_motion_def = match parent {
+                            None => true,
+                            Some(ObjectRef::Id(pid)) => {
+                                lookup_def(&batch_defs, pid).is_some()
+                                    || self.motions.is_definition_id(pid)
+                            }
+                            Some(ObjectRef::Loaded(_)) => false,
+                        };
+                        if parent_is_motion_def {
+                            batch_mark = id;
+                            batch_defs.push((id, kind, part));
+                            continue;
                         }
-                        Some(ObjectRef::Loaded(_)) => false,
-                    };
-                    if let Some(part) = MotionPart::from_type_key(kind)
-                        && parent_is_motion_def
-                    {
-                        batch_mark = id;
-                        batch_defs.insert(id, (kind, part));
-                        continue;
                     }
-                    let Some(node_kind) = NodeKind::from_schema_type_key(kind) else {
-                        return Err(err(BatchProblem::UnknownKind(kind)));
-                    };
-                    if let Some(reason) = refused_kind(kind) {
-                        return Err(err(BatchProblem::RefusedKind { kind, reason }));
-                    }
-                    if !is_component_kind(kind)
-                        && !matches!(
-                            node_kind,
-                            NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
-                        )
-                    {
-                        return Err(err(BatchProblem::NotAComponent(kind)));
-                    }
+                    let node_kind = classify_create_kind(kind).map_err(err)?;
                     let Some(parent_ref) = parent else {
                         return Err(err(BatchProblem::ParentMissing));
                     };
@@ -3363,6 +3557,7 @@ impl Scene {
                         if !parent_kind.is_layout_box() {
                             return Err(err(BatchProblem::ParentNotLayoutBox(parent_ref)));
                         }
+                        box_count = box_count.saturating_add(1);
                     } else if !parent_is_new
                         && !matches!(
                             node_kind,
@@ -3383,9 +3578,8 @@ impl Scene {
                                 .map_err(err)?;
                         let same_parent = if after_is_new {
                             match after_ref {
-                                ObjectRef::Id(aid) => batch_created
-                                    .get(&aid)
-                                    .is_some_and(|&(_, _, ap)| ap == parent_ref),
+                                ObjectRef::Id(aid) => lookup_created(&batch_created, aid)
+                                    .is_some_and(|(_, _, ap)| ap == parent_ref),
                                 ObjectRef::Loaded(_) => false,
                             }
                         } else if let Some(after_idx) = after_existing {
@@ -3405,7 +3599,7 @@ impl Scene {
                         }
                     }
                     batch_mark = id;
-                    batch_created.insert(id, (kind, node_kind, parent_ref));
+                    batch_created.push((id, kind, node_kind, parent_ref));
                 }
                 CommandRecord::Set {
                     object,
@@ -3413,7 +3607,8 @@ impl Scene {
                     value,
                 } => {
                     if let ObjectRef::Id(cid) = object
-                        && (batch_defs.contains_key(&cid) || self.motions.is_definition_id(cid))
+                        && (lookup_def(&batch_defs, cid).is_some()
+                            || self.motions.is_definition_id(cid))
                     {
                         if let BorrowedValue::Number(v) = value
                             && !v.is_finite()
@@ -3428,12 +3623,7 @@ impl Scene {
                     if property == PROP_PARENT_ID {
                         return Err(err(BatchProblem::ParentIdNotSettable));
                     }
-                    if nuxie_schema::property_by_key_in_hierarchy(tk, property).is_none() {
-                        return Err(err(BatchProblem::PropertyNotOnKind { kind: tk, property }));
-                    }
-                    if !value_fits_property(tk, property, &value) {
-                        return Err(err(BatchProblem::ValueDoesNotFit { property }));
-                    }
+                    validate_property_value(tk, property, &value).map_err(err)?;
                     if let BorrowedValue::Number(v) = value
                         && !v.is_finite()
                     {
@@ -3442,7 +3632,8 @@ impl Scene {
                     if let BorrowedValue::Id(target_ref) = value {
                         let is_motion_def = match target_ref {
                             ObjectRef::Id(cid) => {
-                                batch_defs.contains_key(&cid) || self.motions.is_definition_id(cid)
+                                lookup_def(&batch_defs, cid).is_some()
+                                    || self.motions.is_definition_id(cid)
                             }
                             ObjectRef::Loaded(_) => false,
                         };
@@ -3457,7 +3648,7 @@ impl Scene {
                     if let Some((def_ref, targets)) = exit {
                         let valid_def = match def_ref {
                             ObjectRef::Id(cid) => {
-                                batch_defs.get(&cid).is_some_and(|&(_, p)| {
+                                lookup_def(&batch_defs, cid).is_some_and(|(_, p)| {
                                     matches!(p, MotionPart::Animation | MotionPart::StateMachine)
                                 }) || self.motions.is_playable_definition(cid)
                             }
@@ -3472,7 +3663,7 @@ impl Scene {
                         }
                     }
                     if let ObjectRef::Id(id) = element
-                        && batch_created.contains_key(&id)
+                        && lookup_created(&batch_created, id).is_some()
                     {
                         return Err(err(BatchProblem::DropNewObject(element)));
                     }
@@ -3504,7 +3695,7 @@ impl Scene {
                 }
                 CommandRecord::Move { id, parent, after } => {
                     if let ObjectRef::Id(cid) = id
-                        && batch_created.contains_key(&cid)
+                        && lookup_created(&batch_created, cid).is_some()
                     {
                         return Err(err(BatchProblem::MoveNewObject(id)));
                     }
@@ -3541,9 +3732,8 @@ impl Scene {
                                 .map_err(err)?;
                         let same_parent = if after_is_new {
                             match after_ref {
-                                ObjectRef::Id(aid) => batch_created
-                                    .get(&aid)
-                                    .is_some_and(|&(_, _, ap)| ap == parent),
+                                ObjectRef::Id(aid) => lookup_created(&batch_created, aid)
+                                    .is_some_and(|(_, _, ap)| ap == parent),
                                 ObjectRef::Loaded(_) => false,
                             }
                         } else if let Some(after_idx) = after_existing {
@@ -3577,7 +3767,7 @@ impl Scene {
                     }
                     let valid_def = match definition {
                         ObjectRef::Id(cid) => {
-                            batch_defs.get(&cid).is_some_and(|&(_, p)| {
+                            lookup_def(&batch_defs, cid).is_some_and(|(_, p)| {
                                 matches!(p, MotionPart::Animation | MotionPart::StateMachine)
                             }) || self.motions.is_playable_definition(cid)
                         }
@@ -3588,9 +3778,8 @@ impl Scene {
                     }
                     for target in targets.iter().flatten() {
                         if let ObjectRef::Id(cid) = target
-                            && (batch_defs
-                                .get(&cid)
-                                .is_some_and(|&(_, p)| p == MotionPart::Event)
+                            && (lookup_def(&batch_defs, cid)
+                                .is_some_and(|(_, p)| p == MotionPart::Event)
                                 || self.motions.is_event_definition(cid))
                         {
                             continue;
@@ -3615,9 +3804,8 @@ impl Scene {
                     }
                     let valid_def = match definition {
                         ObjectRef::Id(cid) => {
-                            batch_defs
-                                .get(&cid)
-                                .is_some_and(|&(_, p)| p == MotionPart::Animation)
+                            lookup_def(&batch_defs, cid)
+                                .is_some_and(|(_, p)| p == MotionPart::Animation)
                                 || self.motions.is_playable_definition(cid)
                         }
                         ObjectRef::Loaded(_) => false,
@@ -3631,9 +3819,8 @@ impl Scene {
                     }
                     for target in targets.iter().flatten() {
                         if let ObjectRef::Id(cid) = target
-                            && (batch_defs
-                                .get(&cid)
-                                .is_some_and(|&(_, p)| p == MotionPart::Event)
+                            && (lookup_def(&batch_defs, cid)
+                                .is_some_and(|(_, p)| p == MotionPart::Event)
                                 || self.motions.is_event_definition(cid))
                         {
                             continue;
@@ -3728,12 +3915,31 @@ impl Scene {
             }
         }
 
-        Ok(())
+        Ok((batch_created.len(), box_count))
     }
 
-    fn apply_validated_stream(&mut self, stream: &CommandStream<'_>) -> BatchReceipt {
+    fn apply_validated_stream(
+        &mut self,
+        stream: &CommandStream<'_>,
+        create_count: usize,
+        box_count: usize,
+    ) -> BatchReceipt {
         let mut receipt = BatchReceipt::default();
-        let mut newly_created: HashSet<NodeIdx> = HashSet::new();
+        if create_count > 16 {
+            self.tree.reserve(create_count);
+            self.transforms.reserve(create_count);
+            self.id_to_node.reserve(create_count);
+            receipt.created.reserve(create_count);
+        }
+        if box_count > 16 {
+            self.layout.reserve_boxes(box_count, create_count);
+        }
+        self.newly_created_epoch = self.newly_created_epoch.wrapping_add(1);
+        if self.newly_created_epoch == 0 {
+            self.newly_created_stamp.fill(0);
+            self.newly_created_epoch = 1;
+        }
+        let batch_epoch = self.newly_created_epoch;
 
         for (_, record) in stream.iter() {
             match record {
@@ -3850,6 +4056,11 @@ impl Scene {
                                     }
                                     PaintOwner::Box(box_id) => {
                                         self.layout.attach_box_paint(box_id, paint_id);
+                                        if let Some(flags) =
+                                            self.tree.flags.get_mut(owner_node.as_usize())
+                                        {
+                                            flags.insert(NodeFlags::HAS_BOX_PAINT);
+                                        }
                                     }
                                     PaintOwner::Shape(_) | PaintOwner::Detached => {}
                                 }
@@ -4269,7 +4480,11 @@ impl Scene {
                     if id > self.id_mark {
                         self.id_mark = id;
                     }
-                    newly_created.insert(node_id.idx);
+                    let ni = node_id.idx.as_usize();
+                    if ni >= self.newly_created_stamp.len() {
+                        self.newly_created_stamp.resize(ni + 1, 0);
+                    }
+                    self.newly_created_stamp[ni] = batch_epoch;
                     self.mark_stacking_ctx_dirty(stacking_ctx);
                     receipt.created.push(id);
                     receipt.structural_changed = true;
@@ -4289,7 +4504,12 @@ impl Scene {
                         continue;
                     };
                     let changed = self.apply_property(idx, property, value);
-                    if !newly_created.contains(&idx) {
+                    let is_new = self
+                        .newly_created_stamp
+                        .get(idx.as_usize())
+                        .copied()
+                        .is_some_and(|e| e == batch_epoch);
+                    if !is_new {
                         if changed {
                             receipt.written = receipt.written.saturating_add(1);
                         }
@@ -4552,6 +4772,17 @@ impl Scene {
                             }
                             PaintOwner::Box(box_id) => {
                                 self.layout.detach_box_paint(box_id, paint_id);
+                                let box_node = self.tree.parent(r_idx);
+                                if self.tree.is_idx_alive(box_node)
+                                    && let Some(flags) =
+                                        self.tree.flags.get_mut(box_node.as_usize())
+                                {
+                                    flags.set(
+                                        NodeFlags::HAS_BOX_PAINT,
+                                        !self.layout.box_paints(box_id).is_empty()
+                                            || self.layout.press_bg_color(box_id).is_some(),
+                                    );
+                                }
                             }
                             PaintOwner::Shape(_) | PaintOwner::Detached => {}
                         }
@@ -4758,12 +4989,30 @@ impl Scene {
                     self.mark_stacking_ctx_dirty(ctx);
                 }
                 if changed {
-                    if matches!(
-                        property,
-                        css_keys::OVERFLOW_X
-                            | css_keys::OVERFLOW_Y
-                            | css_keys::PRESS_BACKGROUND_COLOR
-                    ) {
+                    if matches!(property, css_keys::OVERFLOW_X | css_keys::OVERFLOW_Y) {
+                        let owner_node = self.tree.parent(idx);
+                        if owner_node.is_some()
+                            && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
+                        {
+                            flags.set(
+                                NodeFlags::CLIPS_OVERFLOW,
+                                self.layout.box_clips_overflow(owner_box),
+                            );
+                        }
+                        let ctx = self.tree.stacking_ctx(idx);
+                        self.mark_stacking_ctx_dirty(ctx);
+                    }
+                    if property == css_keys::PRESS_BACKGROUND_COLOR {
+                        let owner_node = self.tree.parent(idx);
+                        if owner_node.is_some()
+                            && let Some(flags) = self.tree.flags.get_mut(owner_node.as_usize())
+                        {
+                            flags.set(
+                                NodeFlags::HAS_BOX_PAINT,
+                                !self.layout.box_paints(owner_box).is_empty()
+                                    || self.layout.press_bg_color(owner_box).is_some(),
+                            );
+                        }
                         let ctx = self.tree.stacking_ctx(idx);
                         self.mark_stacking_ctx_dirty(ctx);
                     }
@@ -8099,5 +8348,71 @@ mod tests {
         assert_eq!(down.pressed_node, Some(n20));
         let up = scene.pointer_up(50.0, 20.0);
         assert_eq!(up.clicked_node, Some(n20));
+    }
+
+    #[test]
+    fn fast_schema_classification_and_css_validation_match_schema_table() {
+        // Verify classify_create_kind agrees with full schema ancestor walk on EVERY schema definition.
+        for def in nuxie_schema::generated::DEFINITIONS {
+            let tk = def.type_key.int;
+            let expected_kind = NodeKind::from_schema_type_key(tk).expect("defined");
+            let expected = if let Some(reason) = refused_kind_for_def(def) {
+                Err(BatchProblem::RefusedKind { kind: tk, reason })
+            } else if !def.is_a("Component")
+                && !matches!(
+                    expected_kind,
+                    NodeKind::ScriptedTransition | NodeKind::ScriptedInterpolator
+                )
+            {
+                Err(BatchProblem::NotAComponent(tk))
+            } else {
+                Ok(expected_kind)
+            };
+            assert_eq!(
+                classify_create_kind(tk),
+                expected,
+                "mismatch for schema type {} ({})",
+                def.name,
+                tk
+            );
+        }
+
+        // Verify validate_property_value agrees with nuxie_schema::property_by_key_in_hierarchy
+        // across the entire CSS property band on LayoutCssStyle.
+        let samples = [
+            BorrowedValue::Number(1.0),
+            BorrowedValue::Unsigned(1),
+            BorrowedValue::Bool(true),
+            BorrowedValue::Color(0xFF00_0000),
+            BorrowedValue::Text("x"),
+            BorrowedValue::Bytes(&[]),
+            BorrowedValue::Id(ObjectRef::Id(1)),
+            BorrowedValue::Asset("a"),
+        ];
+        for prop_key in 60990u16..=61130u16 {
+            for sample in &samples {
+                let fast = validate_property_value(css_keys::LAYOUT_CSS_STYLE, prop_key, sample);
+                let slow = match nuxie_schema::property_by_key_in_hierarchy(
+                    css_keys::LAYOUT_CSS_STYLE,
+                    prop_key,
+                ) {
+                    None => Err(BatchProblem::PropertyNotOnKind {
+                        kind: css_keys::LAYOUT_CSS_STYLE,
+                        property: prop_key,
+                    }),
+                    Some((_, prop)) => {
+                        if value_fits_prop(prop, prop_key, sample) {
+                            Ok(())
+                        } else {
+                            Err(BatchProblem::ValueDoesNotFit { property: prop_key })
+                        }
+                    }
+                };
+                assert_eq!(
+                    fast, slow,
+                    "CSS validation mismatch for key {prop_key} with value {sample:?}"
+                );
+            }
+        }
     }
 }

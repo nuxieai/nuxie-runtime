@@ -158,6 +158,7 @@ pub struct LayoutTable {
 
     dirty_styles: Vec<BoxId>,
     dirty_children: Vec<BoxId>,
+    dirty_layout_nodes: Vec<NodeIdx>,
     free_list: Vec<BoxId>,
     children_scratch: Vec<taffy::NodeId>,
     walk_scratch: Vec<NodeIdx>,
@@ -170,6 +171,8 @@ pub struct LayoutTable {
 
     last_root_size: (f32, f32),
     layout_dirty: bool,
+    force_full_rect_sync: bool,
+    has_press_looks: bool,
 }
 
 impl LayoutTable {
@@ -217,6 +220,7 @@ impl LayoutTable {
             css_free_list: Vec::new(),
             dirty_styles: vec![BoxId::ROOT],
             dirty_children: Vec::new(),
+            dirty_layout_nodes: Vec::new(),
             free_list: Vec::new(),
             children_scratch: Vec::new(),
             walk_scratch: Vec::new(),
@@ -225,6 +229,54 @@ impl LayoutTable {
             flight_corner_overrides: Vec::new(),
             last_root_size: (f32::NAN, f32::NAN),
             layout_dirty: true,
+            force_full_rect_sync: true,
+            has_press_looks: false,
+        }
+    }
+
+    /// Pre-reserve box SoA arrays, Taffy arena, leaf tables, and CSS slab space.
+    pub fn reserve_boxes(&mut self, additional_boxes: usize, total_new_nodes: usize) {
+        if self.taffy.total_node_count() <= 1 && additional_boxes > 16 {
+            let cap = additional_boxes.saturating_mul(2).saturating_add(16);
+            let mut taffy = TaffyTree::with_capacity(cap);
+            taffy.disable_rounding();
+            let root_taffy = taffy
+                .new_leaf(Style::default())
+                .unwrap_or_else(|_| unreachable!("taffy root allocation cannot fail"));
+            self.taffy = taffy;
+            if let Some(slot) = self.taffy_node.get_mut(BoxId::ROOT.as_usize()) {
+                *slot = root_taffy;
+            }
+            self.mark_style_dirty(BoxId::ROOT);
+        }
+        let needed = additional_boxes.saturating_sub(self.free_list.len());
+        if needed > 0 {
+            self.alive.reserve(needed);
+            self.node.reserve(needed);
+            self.taffy_node.reserve(needed);
+            self.role.reserve(needed);
+            self.css_slot_idx.reserve(needed);
+            self.flight_key.reserve(needed);
+            self.press_bg_color.reserve(needed);
+            self.press_look.reserve(needed);
+            self.solved_rect.reserve(needed);
+            self.solved_content_rect.reserve(needed);
+            self.style_queued.reserve(needed);
+            self.children_queued.reserve(needed);
+            self.box_paints.reserve(needed);
+            self.box_corner_radii_px.reserve(needed);
+            self.box_link_corner_radius.reserve(needed);
+            self.box_render_path.reserve(needed);
+            self.box_path_dirty.reserve(needed);
+        }
+        let css_needed = additional_boxes.saturating_sub(self.css_free_list.len());
+        if css_needed > 0 && self.css_stride > 0 {
+            self.css_slab
+                .reserve(css_needed.saturating_mul(self.css_stride));
+        }
+        if total_new_nodes > 0 {
+            self.leaf_taffy.reserve(total_new_nodes);
+            self.leaf_solved_rect.reserve(total_new_nodes);
         }
     }
 
@@ -244,6 +296,7 @@ impl LayoutTable {
     #[inline]
     pub fn mark_layout_dirty(&mut self) {
         self.layout_dirty = true;
+        self.force_full_rect_sync = true;
     }
 
     #[inline]
@@ -386,6 +439,9 @@ impl LayoutTable {
         input: &InputTable,
         semantics: &crate::semantics::SemanticsTable,
     ) -> bool {
+        if !self.has_press_looks {
+            return false;
+        }
         let pressed_node = input.pressed_node();
         let mut owes_time = false;
         let len = self.alive.len();
@@ -560,6 +616,7 @@ impl LayoutTable {
             .unwrap_or_else(|_| unreachable!("taffy leaf allocation cannot fail"));
         self.leaf_taffy[ni] = Some(tid);
         self.leaf_solved_rect[ni] = LayoutRect::default();
+        self.dirty_layout_nodes.push(node);
         self.layout_dirty = true;
     }
 
@@ -567,6 +624,7 @@ impl LayoutTable {
     pub fn mark_leaf_dirty(&mut self, node: NodeIdx) {
         if let Some(Some(tid)) = self.leaf_taffy.get(node.as_usize()).copied() {
             let _ = self.taffy.mark_dirty(tid);
+            self.dirty_layout_nodes.push(node);
             self.layout_dirty = true;
         }
     }
@@ -577,6 +635,9 @@ impl LayoutTable {
             && let Some(&tid) = self.taffy_node.get(box_id.as_usize())
         {
             let _ = self.taffy.mark_dirty(tid);
+            if let Some(&owner) = self.node.get(box_id.as_usize()) {
+                self.dirty_layout_nodes.push(owner);
+            }
             self.layout_dirty = true;
         }
     }
@@ -1012,6 +1073,7 @@ impl LayoutTable {
                 && *slot != Some(v)
             {
                 *slot = Some(v);
+                self.has_press_looks = true;
                 return true;
             }
             return false;
@@ -1052,6 +1114,9 @@ impl LayoutTable {
             && cell.to_bits() != numeric.to_bits()
         {
             *cell = numeric;
+            if matches!(key, keys::PRESS_OPACITY | keys::PRESS_SCALE) && numeric >= 0.0 {
+                self.has_press_looks = true;
+            }
             if (keys::RADIUS_TOP_LEFT_PERCENT..keys::RADIUS_TOP_LEFT_PERCENT + 4).contains(&key)
                 && let Some(dirty) = self.box_path_dirty.get_mut(bi)
             {
@@ -1169,6 +1234,7 @@ impl LayoutTable {
         }
 
         let mut stats = LayoutSolveStats::default();
+        let has_pictures = !media.is_empty() || !videos.is_empty();
 
         // 1. Push ONLY dirty styles to Taffy.
         let mut idx = 0usize;
@@ -1190,8 +1256,9 @@ impl LayoutTable {
             let Some(&owner_node) = self.node.get(bi) else {
                 continue;
             };
+            tree.mark_layout_subtree_dirty(owner_node);
             let mut style = self.build_taffy_style(tree, box_id, root_w, root_h);
-            if single_picture_child(tree, owner_node).is_some() {
+            if has_pictures && single_picture_child(tree, owner_node).is_some() {
                 style.item_is_replaced = true;
             }
             let _ = self.taffy.set_style(tid, style);
@@ -1219,8 +1286,9 @@ impl LayoutTable {
             let Some(&owner_node) = self.node.get(bi) else {
                 continue;
             };
+            tree.mark_layout_subtree_dirty(owner_node);
 
-            let is_pic_host = single_picture_child(tree, owner_node).is_some();
+            let is_pic_host = has_pictures && single_picture_child(tree, owner_node).is_some();
             if let Ok(existing) = self.taffy.style(tid)
                 && existing.item_is_replaced != is_pic_host
             {
@@ -1269,6 +1337,13 @@ impl LayoutTable {
             stats.children_synced = stats.children_synced.saturating_add(1);
         }
         self.dirty_children.clear();
+        for i in 0..self.dirty_layout_nodes.len() {
+            let node = self.dirty_layout_nodes[i];
+            if tree.is_idx_alive(node) {
+                tree.mark_layout_subtree_dirty(node);
+            }
+        }
+        self.dirty_layout_nodes.clear();
 
         // 3. Solve layout (Taffy's built-in cache skips clean sibling subtrees).
         let Some(&root_tid) = self.taffy_node.get(BoxId::ROOT.as_usize()) else {
@@ -1300,7 +1375,7 @@ impl LayoutTable {
                 };
                 match tree.kind(node) {
                     NodeKind::Box => {
-                        if let Some(pic) = single_picture_child(tree, node) {
+                        if has_pictures && let Some(pic) = single_picture_child(tree, node) {
                             match tree.kind(pic) {
                                 NodeKind::Image => {
                                     LayoutOutput::from_outer_size(media.measure_for_taffy(
@@ -1470,7 +1545,10 @@ impl LayoutTable {
             }
         }
 
-        // 4. Write back solved rects; only mark TransformTable dirty where (x, y) moved.
+        // 4. Write back solved rects; only mark TransformTable dirty where (x, y) moved,
+        // and prune subtrees whose box size did not change and had no dirty descendants.
+        let full_sync = self.force_full_rect_sync || root_size_changed;
+        self.force_full_rect_sync = false;
         self.walk_scratch.clear();
         self.walk_scratch.push(NodeIdx::ROOT);
         while let Some(node) = self.walk_scratch.pop() {
@@ -1481,10 +1559,18 @@ impl LayoutTable {
             {
                 continue;
             }
+            let had_layout_subtree = if let Some(slot) = tree.dirty.get_mut(node.as_usize()) {
+                let had = slot.contains(DirtyBits::LAYOUT_SUBTREE);
+                slot.remove(DirtyBits::LAYOUT_SUBTREE);
+                had
+            } else {
+                false
+            };
             let kind = tree.kind(node);
             if kind.is_layout_box() {
                 let box_id = BoxId(tree.payload(node));
                 let bi = box_id.as_usize();
+                let mut size_changed = false;
                 if self.is_alive(box_id)
                     && let Some(&tid) = self.taffy_node.get(bi)
                     && let Ok(layout) = self.taffy.layout(tid)
@@ -1504,6 +1590,7 @@ impl LayoutTable {
                         if prev.width.to_bits() != new_rect.width.to_bits()
                             || prev.height.to_bits() != new_rect.height.to_bits()
                         {
+                            size_changed = true;
                             if let Some(dirty) = self.box_path_dirty.get_mut(bi) {
                                 *dirty = true;
                             }
@@ -1568,7 +1655,11 @@ impl LayoutTable {
                     }
                 }
 
-                let pic_child = single_picture_child(tree, node);
+                let pic_child = if has_pictures {
+                    single_picture_child(tree, node)
+                } else {
+                    None
+                };
                 if let Some(pic) = pic_child {
                     let c_rect = self.solved_content_rect(box_id);
                     let pi = pic.as_usize();
@@ -1606,7 +1697,7 @@ impl LayoutTable {
                             _ => {}
                         }
                     }
-                } else {
+                } else if full_sync || had_layout_subtree || size_changed {
                     let mut child = tree.last_child(node);
                     while child.is_some() {
                         if matches!(

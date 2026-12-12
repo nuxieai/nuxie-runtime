@@ -93,6 +93,11 @@ impl MediaTable {
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
     /// Register a decoded GPU `RenderImage` under `asset_id`.
     pub fn register_image(&mut self, asset_id: u32, image: Rc<dyn RenderImage>) {
         self.assets.insert(asset_id, image);

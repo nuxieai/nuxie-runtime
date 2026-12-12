@@ -74,28 +74,60 @@ impl NodeKind {
     /// Classify a schema type key into a compact [`NodeKind`].
     pub fn from_schema_type_key(type_key: u16) -> Option<Self> {
         match type_key {
-            nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE => return Some(Self::CssStyle),
-            nux_kernels::css_layout::keys::BOX_BORDER => return Some(Self::BoxBorder),
-            nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
-            nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
+            1 => return Some(Self::Root),
+            2 => return Some(Self::Node),
+            3 => return Some(Self::Shape),
+            4 | 7 | 8 | 12 | 15 | 16 | 51 | 52 | 619 | 620 => return Some(Self::Path),
+            5 | 6 | 14 | 34 | 35 | 36 => return Some(Self::PathVertex),
+            17 | 22 => return Some(Self::Gradient),
+            18 => return Some(Self::PaintColor),
+            19 => return Some(Self::GradientStop),
+            20 | 21 | 24 => return Some(Self::Paint),
+            40 | 41 => return Some(Self::Bone),
+            42 => return Some(Self::Clip),
+            43 => return Some(Self::Skin),
+            44 => return Some(Self::Tendon),
+            45 | 46 => return Some(Self::Weight),
+            47 => return Some(Self::TrimPath),
+            81 | 83 => return Some(Self::Constraint),
+            100 => return Some(Self::Image),
+            134 => return Some(Self::Text),
+            135 => return Some(Self::TextRun),
+            144 => return Some(Self::TextStyleAxis),
             158 => return Some(Self::TextModifierRange),
             159 => return Some(Self::TextModifierGroup),
+            164 => return Some(Self::TextStyleFeature),
+            409 => return Some(Self::Box),
+            420 => return Some(Self::LayoutStyle),
+            506 => return Some(Self::DashPath),
+            507 => return Some(Self::Dash),
+            520 | 60007 => return Some(Self::DraggableConstraint),
+            521 => return Some(Self::ScrollConstraint),
             524 | 525 => return Some(Self::ScrollPhysics),
+            533 => return Some(Self::Feather),
+            569 => return Some(Self::TextInput),
             571 => return Some(Self::TextInputCursor),
             572 => return Some(Self::TextInputText),
+            573 => return Some(Self::TextStyle),
             574 => return Some(Self::TextInputSelection),
-            61005 => return Some(Self::TextCssText),
             603 => return Some(Self::ScriptedDrawable),
             611 | 618 | 621 | 626 | 627 | 631 | 60008 | 60009 => return Some(Self::ScriptInput),
             637 => return Some(Self::ScriptedLayout),
             640 => return Some(Self::ScriptedPathEffect),
             647 => return Some(Self::ScriptedTransition),
             653 => return Some(Self::FocusData),
+            668 => return Some(Self::SemanticData),
             972 => return Some(Self::ScriptedInterpolator),
             1039 => return Some(Self::ComponentOrigin),
+            1066 => return Some(Self::LayoutParticipant),
             60001 => return Some(Self::Video),
             60002 => return Some(Self::TextDecoration),
             60005 => return Some(Self::PropertyTransition),
+            nux_kernels::css_layout::keys::LAYOUT_CSS_STYLE => return Some(Self::CssStyle),
+            nux_kernels::css_layout::keys::BOX_BORDER => return Some(Self::BoxBorder),
+            nux_kernels::css_layout::keys::BOX_GRADIENT => return Some(Self::BoxGradient),
+            nux_kernels::css_layout::keys::BOX_SHADOW => return Some(Self::BoxShadow),
+            61005 => return Some(Self::TextCssText),
             62001 => return Some(Self::LiveStep),
             62002 => return Some(Self::LiveStepUnit),
             62003 => return Some(Self::LiveFlight),
@@ -205,6 +237,31 @@ impl NodeKind {
     pub const fn is_layout_box(self) -> bool {
         matches!(self, Self::Root | Self::Box)
     }
+
+    /// Whether this node participates in hierarchical world-transform / opacity
+    /// propagation (either holds a spatial transform or can host spatial children).
+    #[inline]
+    pub const fn participates_in_transform_tree(self) -> bool {
+        matches!(
+            self,
+            Self::Root
+                | Self::Box
+                | Self::Node
+                | Self::Shape
+                | Self::Path
+                | Self::Text
+                | Self::TextInput
+                | Self::Image
+                | Self::Video
+                | Self::Bone
+                | Self::ScriptedDrawable
+                | Self::ScriptedLayout
+                | Self::ScriptedPathEffect
+                | Self::ScriptedTransition
+                | Self::ScriptedInterpolator
+                | Self::Other
+        )
+    }
 }
 
 /// Packed per-node behavioral flags (`u32`).
@@ -226,6 +283,8 @@ impl NodeFlags {
     pub const HAS_FOCUS: Self = Self(1 << 9);
     pub const HAS_SEMANTICS: Self = Self(1 << 10);
     pub const VISIBILITY_EXPLICIT_VISIBLE: Self = Self(1 << 11);
+    pub const CLIPS_OVERFLOW: Self = Self(1 << 12);
+    pub const HAS_BOX_PAINT: Self = Self(1 << 13);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -274,6 +333,7 @@ impl DirtyBits {
     pub const TEXT_SHAPE: Self = Self(1 << 7);
     pub const STACKING_ORDER: Self = Self(1 << 8);
     pub const SUBTREE_DIRTY: Self = Self(1 << 9);
+    pub const LAYOUT_SUBTREE: Self = Self(1 << 10);
 
     pub const TRANSFORM_MASK: Self = Self(
         Self::LOCAL_TRANSFORM.0 | Self::WORLD_TRANSFORM.0 | Self::OPACITY.0 | Self::SUBTREE_DIRTY.0,
@@ -355,6 +415,28 @@ impl TreeTable {
     #[inline]
     pub fn slot_count(&self) -> usize {
         self.alive.len()
+    }
+
+    /// Pre-reserve space across all SoA column vectors for `additional` new nodes.
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = additional.saturating_sub(self.free_list.len());
+        if needed == 0 {
+            return;
+        }
+        self.alive.reserve(needed);
+        self.generation.reserve(needed);
+        self.parent.reserve(needed);
+        self.first_child.reserve(needed);
+        self.last_child.reserve(needed);
+        self.prev_sibling.reserve(needed);
+        self.next_sibling.reserve(needed);
+        self.kind.reserve(needed);
+        self.schema_type_key.reserve(needed);
+        self.command_id.reserve(needed);
+        self.payload.reserve(needed);
+        self.flags.reserve(needed);
+        self.dirty.reserve(needed);
+        self.stacking_ctx.reserve(needed);
     }
 
     #[inline]
@@ -529,6 +611,21 @@ impl TreeTable {
         }
     }
 
+    /// Bubble `LAYOUT_SUBTREE` from `idx` up to the root in O(depth) so
+    /// `LayoutTable::solve` can prune clean subtrees during rect writeback.
+    pub fn mark_layout_subtree_dirty(&mut self, mut cursor: NodeIdx) {
+        while cursor.is_some() {
+            let Some(slot) = self.dirty.get_mut(cursor.as_usize()) else {
+                break;
+            };
+            if slot.contains(DirtyBits::LAYOUT_SUBTREE) {
+                break;
+            }
+            slot.insert(DirtyBits::LAYOUT_SUBTREE);
+            cursor = self.parent(cursor);
+        }
+    }
+
     /// Returns `true` if `idx` or any of its ancestors has at least one bit in `mask` set.
     #[inline]
     pub fn any_in_ancestry_has_flag(&self, idx: NodeIdx, mask: NodeFlags) -> bool {
@@ -596,9 +693,13 @@ impl TreeTable {
         command_id: CommandId,
         stacking_ctx: StackingCtxId,
     ) -> NodeId {
-        let initial_dirty = DirtyBits::LOCAL_TRANSFORM
-            .union(DirtyBits::WORLD_TRANSFORM)
-            .union(DirtyBits::OPACITY);
+        let initial_dirty = if kind.participates_in_transform_tree() {
+            DirtyBits::LOCAL_TRANSFORM
+                .union(DirtyBits::WORLD_TRANSFORM)
+                .union(DirtyBits::OPACITY)
+        } else {
+            DirtyBits::NONE
+        };
 
         let (idx, generation) = if let Some(reused) = self.free_list.pop() {
             let i = reused.as_usize();
@@ -665,7 +766,9 @@ impl TreeTable {
         self.live_count = self.live_count.saturating_add(1);
         let effective_after = self.resolve_seat_after(parent, after, kind);
         self.link_child(idx, parent, effective_after);
-        self.mark_dirty(idx, initial_dirty);
+        if initial_dirty.0 != 0 {
+            self.mark_dirty(idx, initial_dirty);
+        }
         if parent.is_some() {
             self.mark_dirty(parent, DirtyBits::LAYOUT_CHILDREN);
         }

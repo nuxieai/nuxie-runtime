@@ -6,8 +6,6 @@
 //! ordering, `ClippingShape`, `BoxShadow` spread, `Feather` offsets, and
 //! `TrimPath`/`DashPath` per-paint effect paths.
 
-use std::collections::HashMap;
-
 use nux_kernels::css_layout::paint::{
     BorderStyle, add_overflow_clip, border_marks, box_border, inner_radii,
 };
@@ -19,8 +17,8 @@ use nuxie_render_api::{
 
 use crate::flight::FlightTable;
 use crate::id::{
-    BoxId, ImageId, NodeIdx, PaintId, ScriptId, ShapeId, StackingCtxId, TextId, TextInputId,
-    TextStyleId, VideoId,
+    BoxId, FastMap, ImageId, NodeIdx, PaintId, ScriptId, ShapeId, StackingCtxId, TextId,
+    TextInputId, TextStyleId, VideoId,
 };
 use crate::input::InputTable;
 use crate::layout::LayoutTable;
@@ -113,7 +111,10 @@ pub struct DrawOrder {
     dirty_ctxs: Vec<StackingCtxId>,
     clips: Vec<ClipEntry>,
     free_clips: Vec<u32>,
-    owner_to_clips: HashMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: FastMap<NodeIdx, Vec<u32>>,
+    scratch_neg: Vec<(i32, usize, StackingCtxId)>,
+    scratch_pos: Vec<(bool, i32, f32, usize, StackingCtxId)>,
+    scratch_flow: Vec<DrawOp>,
     pressed_overlay_paint: Option<Box<dyn RenderPaint>>,
     flight_shadow_paint: Option<Box<dyn RenderPaint>>,
     border_paint: Option<Box<dyn RenderPaint>>,
@@ -141,7 +142,10 @@ impl DrawOrder {
             dirty_ctxs: vec![StackingCtxId::ROOT],
             clips: Vec::new(),
             free_clips: Vec::new(),
-            owner_to_clips: HashMap::new(),
+            owner_to_clips: FastMap::default(),
+            scratch_neg: Vec::new(),
+            scratch_pos: Vec::new(),
+            scratch_flow: Vec::new(),
             pressed_overlay_paint: None,
             flight_shadow_paint: None,
             border_paint: None,
@@ -370,37 +374,33 @@ impl DrawOrder {
                 Some(ctx) => std::mem::take(&mut ctx.items),
                 None => continue,
             };
-            let mut neg_ctxs: Vec<(i32, usize, StackingCtxId)> = Vec::new();
-            let mut pos_ctxs: Vec<(bool, i32, f32, usize, StackingCtxId)> = Vec::new();
-            let mut flow_items: Vec<DrawOp> = Vec::new();
+            self.scratch_neg.clear();
+            self.scratch_pos.clear();
 
             // If this stacking context is a non-root Box, emit its own BoxPaint / clip first.
             let mut pushed_owner_clip = false;
             if owner != NodeIdx::ROOT && tree.kind(owner) == NodeKind::Box {
                 let box_id = BoxId(tree.payload(owner));
                 let flags = tree.flags(owner);
-                if !layout.box_paints(box_id).is_empty() || layout.press_bg_color(box_id).is_some()
-                {
-                    flow_items.push(DrawOp::BoxPaint {
+                if flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                    items.push(DrawOp::BoxPaint {
                         node: owner,
                         box_id,
                     });
                 }
-                if flags.contains(NodeFlags::CLIPS) || layout.box_clips_overflow(box_id) {
-                    flow_items.push(DrawOp::PushClipBox {
+                if flags.intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0)) {
+                    items.push(DrawOp::PushClipBox {
                         node: owner,
                         box_id,
                     });
                     pushed_owner_clip = true;
                 }
             }
-            let owner_shape_clips = push_node_shape_clips(
-                &self.owner_to_clips,
-                &self.clips,
-                tree,
-                owner,
-                &mut flow_items,
-            );
+            let owner_shape_clips = if self.owner_to_clips.is_empty() {
+                0
+            } else {
+                push_node_shape_clips(&self.owner_to_clips, &self.clips, tree, owner, &mut items)
+            };
 
             collect_subtree_ops(
                 tree,
@@ -411,32 +411,42 @@ impl DrawOrder {
                 &self.clips,
                 owner,
                 ctx_id,
-                &mut flow_items,
-                &mut neg_ctxs,
-                &mut pos_ctxs,
+                &mut items,
+                &mut self.scratch_neg,
+                &mut self.scratch_pos,
             );
 
             for _ in 0..owner_shape_clips {
-                flow_items.push(DrawOp::PopClip);
+                items.push(DrawOp::PopClip);
             }
             if pushed_owner_clip {
-                flow_items.push(DrawOp::PopClip);
+                items.push(DrawOp::PopClip);
             }
 
             // Assemble CSS paint order: negative z-index -> in-flow/z:0 -> positive z-index / aboveRank.
-            neg_ctxs.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            pos_ctxs.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then(a.1.cmp(&b.1))
-                    .then(a.2.total_cmp(&b.2))
-                    .then(a.3.cmp(&b.3))
-            });
-            for (_, _, cid) in neg_ctxs {
-                items.push(DrawOp::ChildCtx(cid));
+            if !self.scratch_neg.is_empty() {
+                self.scratch_neg
+                    .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                self.scratch_flow.clear();
+                self.scratch_flow
+                    .reserve(self.scratch_neg.len().saturating_add(items.len()));
+                for &(_, _, cid) in &self.scratch_neg {
+                    self.scratch_flow.push(DrawOp::ChildCtx(cid));
+                }
+                self.scratch_flow.extend_from_slice(&items);
+                std::mem::swap(&mut items, &mut self.scratch_flow);
             }
-            items.extend(flow_items);
-            for (_, _, _, _, cid) in pos_ctxs {
-                items.push(DrawOp::ChildCtx(cid));
+            if !self.scratch_pos.is_empty() {
+                self.scratch_pos.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then(a.1.cmp(&b.1))
+                        .then(a.2.total_cmp(&b.2))
+                        .then(a.3.cmp(&b.3))
+                });
+                items.reserve(self.scratch_pos.len());
+                for &(_, _, _, _, cid) in &self.scratch_pos {
+                    items.push(DrawOp::ChildCtx(cid));
+                }
             }
 
             if let Some(ctx) = self.ctxs.get_mut(ci) {
@@ -1341,13 +1351,17 @@ fn apply_feather_offset(world: Mat2D, feather: Option<crate::shape::FeatherSpec>
     world
 }
 
+#[inline]
 fn push_node_shape_clips(
-    owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
     tree: &TreeTable,
     node: NodeIdx,
     out: &mut Vec<DrawOp>,
 ) -> usize {
+    if owner_to_clips.is_empty() {
+        return 0;
+    }
     let Some(list) = owner_to_clips.get(&node) else {
         return 0;
     };
@@ -1396,7 +1410,7 @@ fn collect_subtree_ops(
     layout: &LayoutTable,
     flights: &FlightTable,
     ctxs: &[StackingCtx],
-    owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
     parent: NodeIdx,
     current_ctx: StackingCtxId,
@@ -1427,18 +1441,13 @@ fn collect_subtree_ops(
             } else {
                 let kind = tree.kind(child);
                 let pushed_clip = kind == NodeKind::Box
-                    && (flags.contains(NodeFlags::CLIPS)
-                        || layout.box_clips_overflow(BoxId(tree.payload(child))));
-                if kind == NodeKind::Box {
-                    let box_id = BoxId(tree.payload(child));
-                    if !layout.box_paints(box_id).is_empty()
-                        || layout.press_bg_color(box_id).is_some()
-                    {
-                        out.push(DrawOp::BoxPaint {
-                            node: child,
-                            box_id,
-                        });
-                    }
+                    && flags
+                        .intersects(NodeFlags(NodeFlags::CLIPS.0 | NodeFlags::CLIPS_OVERFLOW.0));
+                if kind == NodeKind::Box && flags.contains(NodeFlags::HAS_BOX_PAINT) {
+                    out.push(DrawOp::BoxPaint {
+                        node: child,
+                        box_id: BoxId(tree.payload(child)),
+                    });
                 }
                 if pushed_clip {
                     out.push(DrawOp::PushClipBox {
@@ -1446,7 +1455,11 @@ fn collect_subtree_ops(
                         box_id: BoxId(tree.payload(child)),
                     });
                 }
-                let shape_clips = push_node_shape_clips(owner_to_clips, clips, tree, child, out);
+                let shape_clips = if owner_to_clips.is_empty() {
+                    0
+                } else {
+                    push_node_shape_clips(owner_to_clips, clips, tree, child, out)
+                };
                 match kind {
                     NodeKind::Shape => {
                         out.push(DrawOp::Shape {
@@ -1491,6 +1504,7 @@ fn collect_subtree_ops(
                     kind,
                     NodeKind::CssStyle
                         | NodeKind::LayoutStyle
+                        | NodeKind::LayoutParticipant
                         | NodeKind::Path
                         | NodeKind::Paint
                         | NodeKind::PaintColor
@@ -1514,10 +1528,22 @@ fn collect_subtree_ops(
                         | NodeKind::TextStyleAxis
                         | NodeKind::TextStyleFeature
                         | NodeKind::TextDecoration
+                        | NodeKind::TextCssText
+                        | NodeKind::TextModifierGroup
+                        | NodeKind::TextModifierRange
                         | NodeKind::Image
+                        | NodeKind::Video
                         | NodeKind::ScrollConstraint
+                        | NodeKind::ScrollPhysics
                         | NodeKind::DraggableConstraint
                         | NodeKind::SemanticData
+                        | NodeKind::FocusData
+                        | NodeKind::ComponentOrigin
+                        | NodeKind::ScriptInput
+                        | NodeKind::PropertyTransition
+                        | NodeKind::LiveStep
+                        | NodeKind::LiveStepUnit
+                        | NodeKind::LiveFlight
                         | NodeKind::Skin
                         | NodeKind::Tendon
                         | NodeKind::Weight
@@ -1553,7 +1579,7 @@ fn collect_subtree_ops(
 fn collect_lifted_node_ops(
     tree: &TreeTable,
     layout: &LayoutTable,
-    owner_to_clips: &HashMap<NodeIdx, Vec<u32>>,
+    owner_to_clips: &FastMap<NodeIdx, Vec<u32>>,
     clips: &[ClipEntry],
     node: NodeIdx,
     out: &mut Vec<DrawOp>,

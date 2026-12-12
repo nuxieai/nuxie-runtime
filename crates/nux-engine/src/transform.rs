@@ -6,7 +6,7 @@
 use nux_kernels::math::mat2d::Mat2D;
 
 use crate::id::NodeIdx;
-use crate::tree::{DirtyBits, NodeFlags, NodeKind, TreeTable};
+use crate::tree::{DirtyBits, NodeFlags, TreeTable};
 
 /// Contiguous Structure-of-Arrays transform inputs and outputs.
 pub struct TransformTable {
@@ -51,10 +51,47 @@ impl TransformTable {
         table
     }
 
+    /// Pre-reserve space across all SoA transform arrays for `additional` slots.
+    pub fn reserve(&mut self, additional: usize) {
+        self.x.reserve(additional);
+        self.y.reserve(additional);
+        self.rotation.reserve(additional);
+        self.scale_x.reserve(additional);
+        self.scale_y.reserve(additional);
+        self.origin_x.reserve(additional);
+        self.origin_y.reserve(additional);
+        self.width.reserve(additional);
+        self.height.reserve(additional);
+        self.layout_x.reserve(additional);
+        self.layout_y.reserve(additional);
+        self.opacity.reserve(additional);
+        self.local.reserve(additional);
+        self.world.reserve(additional);
+        self.render_opacity.reserve(additional);
+    }
+
     /// Ensure slot `idx` exists and reset it to identity defaults.
+    #[inline]
     pub fn ensure_and_reset_slot(&mut self, idx: NodeIdx) {
         let i = idx.as_usize();
-        if i >= self.x.len() {
+        let len = self.x.len();
+        if i == len {
+            self.x.push(0.0);
+            self.y.push(0.0);
+            self.rotation.push(0.0);
+            self.scale_x.push(1.0);
+            self.scale_y.push(1.0);
+            self.origin_x.push(0.0);
+            self.origin_y.push(0.0);
+            self.width.push(0.0);
+            self.height.push(0.0);
+            self.layout_x.push(0.0);
+            self.layout_y.push(0.0);
+            self.opacity.push(1.0);
+            self.local.push(Mat2D::default());
+            self.world.push(Mat2D::default());
+            self.render_opacity.push(1.0);
+        } else if i > len {
             let new_len = i.saturating_add(1);
             self.x.resize(new_len, 0.0);
             self.y.resize(new_len, 0.0);
@@ -171,7 +208,7 @@ impl TransformTable {
             let flags = tree.flags(idx);
             if flags.intersects(NodeFlags::ASLEEP)
                 || flags.intersects(NodeFlags::COLLAPSED)
-                || matches!(tree.kind(idx), NodeKind::CssStyle | NodeKind::LayoutStyle)
+                || !tree.kind(idx).participates_in_transform_tree()
             {
                 continue;
             }
@@ -275,14 +312,15 @@ impl TransformTable {
             }
 
             if world_dirty || opacity_dirty || subtree_dirty {
-                // Push children in reverse sibling order so the stack visits them
-                // in forward sibling order.
+                // Push spatial children in reverse sibling order so the stack
+                // visits them in forward sibling order.
                 let mut child = tree.last_child(idx);
                 while child.is_some() {
                     let prev = tree.prev_sibling(child);
-                    if world_dirty
-                        || opacity_dirty
-                        || tree.dirty(child).intersects(DirtyBits::TRANSFORM_MASK)
+                    if tree.kind(child).participates_in_transform_tree()
+                        && (world_dirty
+                            || opacity_dirty
+                            || tree.dirty(child).intersects(DirtyBits::TRANSFORM_MASK))
                     {
                         stack.push((child, world_dirty, opacity_dirty));
                     }

@@ -428,3 +428,66 @@ impl ScriptId {
         self.0 as usize
     }
 }
+
+/// Fast non-cryptographic hasher for internal integer-keyed tables (`CommandId`,
+/// `NodeIdx`, `BoxId`, etc.), avoiding SipHash overhead on hot scene paths.
+#[derive(Default)]
+pub(crate) struct FastHasher {
+    hash: u64,
+}
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let (head, rest) = bytes.split_at(8);
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(head);
+            self.mix(u64::from_ne_bytes(buf));
+            bytes = rest;
+        }
+        if bytes.len() >= 4 {
+            let (head, rest) = bytes.split_at(4);
+            let mut buf = [0u8; 4];
+            buf.copy_from_slice(head);
+            self.mix(u64::from(u32::from_ne_bytes(buf)));
+            bytes = rest;
+        }
+        for &b in bytes {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub(crate) type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+pub(crate) type FastSet<K> = std::collections::HashSet<K, FastBuildHasher>;
